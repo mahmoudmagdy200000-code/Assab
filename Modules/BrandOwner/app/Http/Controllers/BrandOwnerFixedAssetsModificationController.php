@@ -24,7 +24,7 @@ class BrandOwnerFixedAssetsModificationController extends BaseController
             return $this->forbiddenResponse('Brand owner role required.');
         }
 
-        $data = $this->service->list();
+        $data = $this->service->list(auth()->user());
 
         return $this->successResponse(
             BrandOwnerFixedAssetsModificationListResource::collection($data)->resolve(),
@@ -39,7 +39,7 @@ class BrandOwnerFixedAssetsModificationController extends BaseController
         }
 
         try {
-            $req = $this->service->find($id);
+            $req = $this->service->find($id, auth()->user());
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Modification request not found');
         }

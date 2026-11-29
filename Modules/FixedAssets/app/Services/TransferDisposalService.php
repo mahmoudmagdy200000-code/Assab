@@ -84,6 +84,7 @@ class TransferDisposalService
                         ->whereHas('request', fn ($q) => $q
                             ->whereIn('kind', [TransferDisposalKind::TRANSFER_TO_BRANCH->value, TransferDisposalKind::EXTERNAL_TRANSFER->value])
                             ->whereIn('status', [RequestStatus::PENDING->value, RequestStatus::APPROVED->value]))
+                        ->whereNull('received_at')
                         ->whereNotIn('status', [RequestStatus::REJECTED->value])
                         ->lockForUpdate()
                         ->first();

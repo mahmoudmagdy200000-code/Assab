@@ -438,8 +438,50 @@ class ReceiveAssetsService
         $reqStatus = $request->status?->value ?? $request->status ?? null;
         $itemStatus = $item->status?->value ?? null;
 
-        if ($reqStatus !== RequestStatus::APPROVED->value || $itemStatus !== RequestStatus::APPROVED->value) {
-            throw new \RuntimeException('Transfer must complete source, destination, and owner approval before receipt.', 409);
+        if ($item->received_at !== null || $item->received_by_id !== null || $item->received_branch_id !== null) {
+            throw new \RuntimeException('Transfer receipt has already been recorded.', 409);
+        }
+
+        $sourceApproval = \Modules\FixedAssets\Models\Timeline::query()
+            ->where('timelineable_type', $request->getMorphClass())
+            ->where('timelineable_id', (string) $request->id)
+            ->where('event_type', TimelineEventType::APPROVED->value)
+            ->whereNotNull('actor_id')
+            ->whereNotNull('occurred_at')
+            ->lockForUpdate()
+            ->first();
+        $itemApprovals = \Modules\FixedAssets\Models\Timeline::query()
+            ->where('timelineable_type', $item->getMorphClass())
+            ->where('timelineable_id', (string) $item->id)
+            ->where('event_type', TimelineEventType::APPROVED->value)
+            ->whereNotNull('actor_id')
+            ->whereNotNull('occurred_at')
+            ->lockForUpdate()
+            ->get();
+        $destinationApproval = $itemApprovals->first(fn ($timeline) => (string) $timeline->actor_id === (string) $item->dest_decided_by_id);
+        $ownerApproval = $item->bo_decided_by_id !== null && $item->dest_decided_at !== null
+            ? $itemApprovals->first(fn ($timeline) => (string) $timeline->actor_id === (string) $item->bo_decided_by_id
+                && $timeline->occurred_at >= $item->dest_decided_at)
+            : null;
+
+        $approvalEvidenceValid = $reqStatus === RequestStatus::APPROVED->value
+            && $itemStatus === RequestStatus::APPROVED->value
+            && $request->approved_at !== null
+            && ! $request->auto_approve
+            && $sourceApproval !== null
+            && $item->dest_decided_by_id !== null
+            && $item->dest_decided_at !== null
+            && $sourceApproval->occurred_at <= $item->dest_decided_at
+            && $destinationApproval !== null
+            && $item->bo_decided_by_id !== null
+            && $item->bo_decided_at !== null
+            && $destinationApproval->occurred_at >= $request->approved_at
+            && $destinationApproval->occurred_at <= $item->bo_decided_at
+            && $ownerApproval !== null
+            && $ownerApproval->occurred_at <= $item->bo_decided_at;
+
+        if (! $approvalEvidenceValid) {
+            throw new \RuntimeException('Transfer is missing durable source, destination, or owner approval evidence.', 409);
         }
 
         if ((string) $asset->branch_id === (string) $manager->branch_id) {
@@ -513,6 +555,9 @@ class ReceiveAssetsService
             // Keep the approved terminal item state so a replay cannot create a
             // second receipt session or move the asset again.
             'status' => RequestStatus::APPROVED->value,
+            'received_at' => now(),
+            'received_by_id' => (string) $manager->id,
+            'received_branch_id' => (string) $manager->branch_id,
         ]);
 
         $this->timelineService->log(

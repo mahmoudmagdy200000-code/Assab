@@ -12,19 +12,24 @@ use Modules\FixedAssets\Models\ModificationRequest;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\Timeline;
 use RuntimeException;
+use Modules\Admin\Services\MobileBranchScopeService;
 
 class BrandOwnerFixedAssetsModificationService
 {
-    public function list(): Collection
+    public function list(BrandOwner $actor): Collection
     {
+        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
+
         return ModificationRequest::query()
             ->with(['asset:id,name,image', 'branch:id,name'])
+            ->whereIn('branch_id', $branchIds)
             ->orderByDesc('created_at')
             ->get();
     }
 
-    public function find(string $id): ModificationRequest
+    public function find(string $id, BrandOwner $actor): ModificationRequest
     {
+        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
         $req = ModificationRequest::query()
             ->with([
                 'asset.zone',
@@ -34,7 +39,9 @@ class BrandOwnerFixedAssetsModificationService
                 'attachment',
                 'timelines' => fn ($q) => $q->orderBy('occurred_at'),
             ])
-            ->find($id);
+            ->whereKey($id)
+            ->whereIn('branch_id', $branchIds)
+            ->first();
 
         if (! $req) {
             throw new ModelNotFoundException;
@@ -46,7 +53,7 @@ class BrandOwnerFixedAssetsModificationService
     public function approve(string $id, BrandOwner $actor): ModificationRequest
     {
         return DB::transaction(function () use ($id, $actor) {
-            $req = ModificationRequest::query()->lockForUpdate()->findOrFail($id);
+            $req = $this->scopedRequestQuery($actor)->lockForUpdate()->findOrFail($id);
 
             $this->guardTerminal($req);
 
@@ -87,7 +94,7 @@ class BrandOwnerFixedAssetsModificationService
     public function reject(string $id, BrandOwner $actor, string $reason): ModificationRequest
     {
         return DB::transaction(function () use ($id, $actor, $reason) {
-            $req = ModificationRequest::query()->lockForUpdate()->findOrFail($id);
+            $req = $this->scopedRequestQuery($actor)->lockForUpdate()->findOrFail($id);
 
             $this->guardTerminal($req);
 
@@ -103,6 +110,14 @@ class BrandOwnerFixedAssetsModificationService
 
             return $req->fresh(['asset', 'branch', 'timelines']);
         });
+    }
+
+    private function scopedRequestQuery(BrandOwner $actor): \Illuminate\Database\Eloquent\Builder
+    {
+        return ModificationRequest::query()->whereIn(
+            'branch_id',
+            app(MobileBranchScopeService::class)->visibleBranchIds($actor),
+        );
     }
 
     private function guardTerminal(ModificationRequest $req): void

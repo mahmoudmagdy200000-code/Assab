@@ -9,16 +9,28 @@ use Modules\FixedAssets\Enums\TransferDisposalKind;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\ModificationRequest;
 use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\Admin\Models\AssetCustodyTransfer;
+use Modules\BranchManagers\Models\BranchManager;
 
 class AssetHistoryService
 {
     public function findForBranch(string $assetId, string $branchId): ?FixedAsset
     {
-        return FixedAsset::query()
+        $query = FixedAsset::query()
             ->with(['zone', 'assetType', 'branch'])
             ->where('id', $assetId)
-            ->where('branch_id', $branchId)
-            ->first();
+            ->where(function ($q) use ($branchId, $assetId) {
+                $q->where('branch_id', $branchId)
+                    ->orWhereHas('transferDisposalItems', fn ($items) => $items
+                        ->where('asset_id', $assetId)
+                        ->whereNotNull('received_at')
+                        ->whereHas('request', fn ($request) => $request
+                            ->where(fn ($branches) => $branches
+                                ->where('branch_id', $branchId)
+                                ->orWhere('recipient_branch_id', $branchId))));
+            });
+
+        return $query->first();
     }
 
     public function buildPayload(FixedAsset $asset): array
@@ -136,28 +148,63 @@ class AssetHistoryService
                     TransferDisposalKind::EXTERNAL_TRANSFER->value,
                 ])->where('status', RequestStatus::APPROVED->value);
             })
+            ->whereNotNull('received_at')
+            ->whereNotNull('received_by_id')
+            ->whereNotNull('received_branch_id')
             ->get();
 
-        if ($items->isEmpty()) {
-            return null;
-        }
+        $sourceIds = $items->pluck('id')->map(fn ($id) => (string) $id)->all();
+        $custodyRows = $asset->asab_asset_id
+            ? AssetCustodyTransfer::query()->where('asset_id', $asset->asab_asset_id)->orderBy('transferred_at')->get()
+            : collect();
+        $custodyBySource = $custodyRows->filter(fn ($row) => $row->source_transfer_item_id !== null)
+            ->keyBy(fn ($row) => (string) $row->source_transfer_item_id);
 
-        $transfers = $items
-            ->sortByDesc(fn ($i) => $i->request?->approved_at)
-            ->values()
-            ->map(function (TransferDisposalItem $item) {
+        $transfers = $items->map(function (TransferDisposalItem $item) use ($custodyBySource) {
                 $req = $item->request;
-                $approvedAt = $req?->approved_at;
+                $custody = $custodyBySource->get((string) $item->id);
+                $receiver = $item->received_by_id ? BranchManager::query()->find($item->received_by_id) : null;
 
                 return [
                     'id' => (string) $item->id,
-                    'date' => optional($approvedAt)->toIso8601String() ?? '',
+                    'date' => optional($item->received_at)->toIso8601String() ?? '',
+                    'timestamp' => optional($item->received_at)->toIso8601String() ?? '',
                     'label' => 'Transfer',
                     'fromLocation' => (string) ($req?->branch?->name ?? ''),
                     'toLocation' => (string) ($req?->recipientBranch?->name ?? ''),
+                    'fromEmployeeId' => $custody?->from_employee_id ? (string) $custody->from_employee_id : null,
+                    'fromEmployeeName' => (string) ($custody?->from_name ?? ''),
+                    'toEmployeeId' => $custody?->to_employee_id ? (string) $custody->to_employee_id : null,
+                    'toEmployeeName' => (string) ($custody?->to_name ?? $receiver?->name ?? ''),
+                    'reason' => (string) ($custody?->reason ?? $item->transfer_reason ?? ''),
+                    'actorId' => (string) ($custody?->actor_id ?? $item->received_by_id),
+                    'actorName' => (string) ($custody?->actor_name ?? $receiver?->name ?? ''),
                 ];
-            })
-            ->all();
+            });
+
+        $transfers = $transfers->concat($custodyRows
+            ->filter(fn ($row) => $row->source_transfer_item_id === null)
+            ->map(fn ($row) => [
+                'id' => (string) $row->id,
+                'date' => optional($row->transferred_at)->toIso8601String() ?? '',
+                'timestamp' => optional($row->transferred_at)->toIso8601String() ?? '',
+                'label' => 'Custody transfer',
+                'fromLocation' => '',
+                'toLocation' => '',
+                'fromEmployeeId' => $row->from_employee_id ? (string) $row->from_employee_id : null,
+                'fromEmployeeName' => (string) ($row->from_name ?? ''),
+                'toEmployeeId' => $row->to_employee_id ? (string) $row->to_employee_id : null,
+                'toEmployeeName' => (string) $row->to_name,
+                'reason' => (string) $row->reason,
+                'actorId' => (string) $row->actor_id,
+                'actorName' => (string) ($row->actor_name ?? ''),
+            ]));
+
+        if ($transfers->isEmpty()) {
+            return null;
+        }
+
+        $transfers = $transfers->sortBy('timestamp')->values()->all();
 
         return [
             'transfers' => $transfers,

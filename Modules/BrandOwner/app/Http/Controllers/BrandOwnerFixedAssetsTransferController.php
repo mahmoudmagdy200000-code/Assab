@@ -25,7 +25,7 @@ class BrandOwnerFixedAssetsTransferController extends BaseController
         }
 
         return $this->successResponse(
-            BrandOwnerFixedAssetsTransferListResource::collection($this->service->list())->resolve(),
+            BrandOwnerFixedAssetsTransferListResource::collection($this->service->list(auth()->user()))->resolve(),
             'Transfer requests retrieved successfully',
         );
     }
@@ -37,7 +37,7 @@ class BrandOwnerFixedAssetsTransferController extends BaseController
         }
 
         try {
-            $item = $this->service->find($id);
+            $item = $this->service->find($id, auth()->user());
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Transfer request not found');
         }

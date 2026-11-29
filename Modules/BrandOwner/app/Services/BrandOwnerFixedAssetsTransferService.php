@@ -12,12 +12,15 @@ use Modules\FixedAssets\Enums\TransferDisposalKind;
 use Modules\FixedAssets\Models\Timeline;
 use Modules\FixedAssets\Models\TransferDisposalRequest;
 use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\Admin\Services\MobileBranchScopeService;
 use RuntimeException;
 
 class BrandOwnerFixedAssetsTransferService
 {
-    public function list(): Collection
+    public function list(BrandOwner $actor): Collection
     {
+        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
+
         return TransferDisposalItem::query()
             ->with([
                 'asset:id,name,image',
@@ -28,6 +31,7 @@ class BrandOwnerFixedAssetsTransferService
             ->whereHas('request', function ($q) {
                 $q->where('kind', TransferDisposalKind::TRANSFER_TO_BRANCH->value);
             })
+            ->whereHas('request', fn ($q) => $q->whereIn('branch_id', $branchIds))
             ->whereIn('status', [
                 RequestStatus::PENDING_FINAL_APPROVAL->value,
                 RequestStatus::APPROVED->value,
@@ -37,8 +41,9 @@ class BrandOwnerFixedAssetsTransferService
             ->get();
     }
 
-    public function find(string $itemId): TransferDisposalItem
+    public function find(string $itemId, BrandOwner $actor): TransferDisposalItem
     {
+        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
         $item = TransferDisposalItem::query()
             ->with([
                 'asset.zone',
@@ -49,7 +54,11 @@ class BrandOwnerFixedAssetsTransferService
                 'timelines' => fn ($q) => $q->orderBy('occurred_at'),
                 'documentationPhoto',
             ])
-            ->find($itemId);
+            ->whereKey($itemId)
+            ->whereHas('request', fn ($q) => $q
+                ->where('kind', TransferDisposalKind::TRANSFER_TO_BRANCH->value)
+                ->whereIn('branch_id', $branchIds))
+            ->first();
 
         if (! $item) {
             throw new ModelNotFoundException;
@@ -61,7 +70,7 @@ class BrandOwnerFixedAssetsTransferService
     public function approve(string $itemId, BrandOwner $actor): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $actor) {
-            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $item = $this->scopedItemQuery($actor)->lockForUpdate()->findOrFail($itemId);
 
             $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->firstOrFail();
             if ($request->status?->value !== RequestStatus::APPROVED->value) {
@@ -87,7 +96,7 @@ class BrandOwnerFixedAssetsTransferService
     public function reject(string $itemId, BrandOwner $actor, string $reason): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $actor, $reason) {
-            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $item = $this->scopedItemQuery($actor)->lockForUpdate()->findOrFail($itemId);
 
             $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->firstOrFail();
             if ($request->status?->value !== RequestStatus::APPROVED->value) {
@@ -109,6 +118,15 @@ class BrandOwnerFixedAssetsTransferService
 
             return $item->fresh(['asset', 'request']);
         });
+    }
+
+    private function scopedItemQuery(BrandOwner $actor): \Illuminate\Database\Eloquent\Builder
+    {
+        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
+
+        return TransferDisposalItem::query()->whereHas('request', fn ($q) => $q
+            ->where('kind', TransferDisposalKind::TRANSFER_TO_BRANCH->value)
+            ->whereIn('branch_id', $branchIds));
     }
 
     private function logTimeline(TransferDisposalItem $item, TimelineEventType $type, string $name, BrandOwner $actor): void
