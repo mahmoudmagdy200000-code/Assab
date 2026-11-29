@@ -10,11 +10,13 @@ use Modules\FixedAssets\Http\Requests\ReceiveAssetsConfirmRequest;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\TransferDisposalItem;
 use Modules\FixedAssets\Services\ReceiveAssetsService;
+use Modules\FixedAssets\Services\TransferReceiptEvidence;
 
 class ReceiveAssetsController extends BaseController
 {
     public function __construct(
         private readonly ReceiveAssetsService $service,
+        private readonly TransferReceiptEvidence $receipts,
     ) {}
 
     public function index(): JsonResponse
@@ -155,7 +157,7 @@ class ReceiveAssetsController extends BaseController
 
         /** @var TransferDisposalItem $i */
         $i = $incoming['model'];
-        $asset = $i->asset;
+        $asset = $this->receipts->allowsCurrentAsset($i, $viewerBranchId) ? $i->asset : null;
         $req = $i->request;
 
         $senderBranchId = (string) ($req?->branch_id ?? '');

@@ -81,13 +81,14 @@ class BrandOwnerFixedAssetsTransferService
                 throw new RuntimeException('Brand owner can only act when status is pending_final_approval.');
             }
 
+            $decidedAt = now();
             $item->update([
                 'status' => RequestStatus::APPROVED->value,
                 'bo_decided_by_id' => $actor->id,
-                'bo_decided_at' => now(),
+                'bo_decided_at' => $decidedAt,
             ]);
 
-            $this->logTimeline($item, TimelineEventType::APPROVED, 'Approved by brand owner', $actor);
+            $this->logTimeline($item, TimelineEventType::APPROVED, 'Approved by brand owner', $actor, $decidedAt);
 
             return $item->fresh(['asset', 'request']);
         });
@@ -107,14 +108,15 @@ class BrandOwnerFixedAssetsTransferService
                 throw new RuntimeException('Brand owner can only act when status is pending_final_approval.');
             }
 
+            $decidedAt = now();
             $item->update([
                 'status' => RequestStatus::REJECTED->value,
                 'rejection_reason' => $reason,
                 'bo_decided_by_id' => $actor->id,
-                'bo_decided_at' => now(),
+                'bo_decided_at' => $decidedAt,
             ]);
 
-            $this->logTimeline($item, TimelineEventType::REJECTED, 'Rejected by brand owner', $actor);
+            $this->logTimeline($item, TimelineEventType::REJECTED, 'Rejected by brand owner', $actor, $decidedAt);
 
             return $item->fresh(['asset', 'request']);
         });
@@ -129,7 +131,7 @@ class BrandOwnerFixedAssetsTransferService
             ->whereIn('branch_id', $branchIds));
     }
 
-    private function logTimeline(TransferDisposalItem $item, TimelineEventType $type, string $name, BrandOwner $actor): void
+    private function logTimeline(TransferDisposalItem $item, TimelineEventType $type, string $name, BrandOwner $actor, \DateTimeInterface $decidedAt): void
     {
         Timeline::create([
             'timelineable_type' => $item->getMorphClass(),
@@ -137,7 +139,7 @@ class BrandOwnerFixedAssetsTransferService
             'event_type' => $type->value,
             'name' => $name,
             'actor_id' => (string) $actor->id,
-            'occurred_at' => now(),
+            'occurred_at' => $decidedAt,
         ]);
     }
 }

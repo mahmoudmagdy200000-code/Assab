@@ -224,11 +224,11 @@ class FixedAssetsStage2TransferTest extends TestCase
         $this->assertSame((string) $destinationManager->id, $movement['actorId']);
         $this->assertNotEmpty($movement['timestamp']);
         $historyService = app(\Modules\FixedAssets\Services\AssetHistoryService::class);
-        $this->assertNotNull($historyService->findForBranch((string) $mobileAsset->id, (string) $source->id));
+        $this->assertNull($historyService->findForBranch((string) $mobileAsset->id, (string) $source->id));
         $this->assertNotNull($historyService->findForBranch((string) $mobileAsset->id, (string) $third->id));
         $this->actingAs($sourceManager, 'sanctum')
             ->getJson('/api/v1/branch-manager/fixed-assets/assets/'.$mobileAsset->id.'/history')
-            ->assertOk()->assertJsonCount(2, 'data.data.transfers.transfers');
+            ->assertOk()->assertJsonCount(1, 'data.data.transfers.transfers');
         $this->actingAs($thirdManager, 'sanctum')
             ->getJson('/api/v1/branch-manager/fixed-assets/assets/'.$mobileAsset->id.'/history')
             ->assertOk()->assertJsonCount(2, 'data.data.transfers.transfers');

@@ -26,6 +26,8 @@ class ReceiveAssetsService
 {
     public function __construct(
         private readonly TimelineService $timelineService,
+        private readonly FixedAssetLinkResolver $links,
+        private readonly TransferReceiptEvidence $receipts,
     ) {}
 
     public function pendingList(string $branchId): Collection
@@ -48,13 +50,16 @@ class ReceiveAssetsService
             ]);
 
         $transfers = TransferDisposalItem::query()
-            ->with(['request.branch:id,name', 'asset:id,name,code,image,branch_id'])
+            ->with(['request.branch:id,name', 'asset:id,name,code,image,branch_id,asab_asset_id'])
             ->whereHas('request', fn ($q) => $q->where('recipient_branch_id', $branchId)
                 ->where('status', RequestStatus::APPROVED->value))
             ->where('status', RequestStatus::APPROVED->value)
             ->orderBy('created_at')
             ->get()
-            ->filter(fn (TransferDisposalItem $i) => $i->asset && (string) $i->asset->branch_id !== $branchId)
+            ->filter(fn (TransferDisposalItem $i) => $i->asset
+                && $i->asset->branch_id === $i->request->branch_id
+                && $i->asset->branch_id !== $branchId
+                && ! $this->receipts->hasReceiptEvidence($i, $i->asset))
             ->map(fn (TransferDisposalItem $i) => [
                 'id' => (string) $i->id,
                 'source_type' => 'transfer',
@@ -82,7 +87,7 @@ class ReceiveAssetsService
         }
 
         $item = TransferDisposalItem::query()
-            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id'])
+            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id,asab_asset_id'])
             ->where('id', $requestId)
             ->whereHas('request', function ($q) use ($branchId, $recipientOnly) {
                 if ($recipientOnly) {
@@ -122,7 +127,7 @@ class ReceiveAssetsService
     private function resolveIncomingFallback(string $id, string $branchId, bool $recipientOnly = true): ?array
     {
         $byRequest = TransferDisposalItem::query()
-            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id'])
+            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id,asab_asset_id'])
             ->where('request_id', $id)
             ->whereHas('request', function ($q) use ($branchId, $recipientOnly) {
                 if ($recipientOnly) {
@@ -155,7 +160,7 @@ class ReceiveAssetsService
         }
 
         $byAsset = TransferDisposalItem::query()
-            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id'])
+            ->with(['request.branch:id,name', 'request.recipientBranch:id,name', 'asset:id,name,code,image,branch_id,zone_id,asset_type_id,asab_asset_id'])
             ->where('asset_id', $id)
             ->whereHas('request', function ($q) use ($branchId, $recipientOnly) {
                 $q->where('status', '!=', RequestStatus::REJECTED->value);
@@ -410,13 +415,12 @@ class ReceiveAssetsService
 
     private function confirmTransfer(TransferDisposalItem $item, string $type, array $itemPayload, BranchManager $manager): array
     {
-        // Re-read and lock both lifecycle records. The list/details read happens
-        // before this transaction's decisive transition and cannot authorize it.
+        // Take the asset lock first, in the same order as transfer creation.
+        $asset = FixedAsset::query()->whereKey($item->asset_id)->lockForUpdate()->first();
         $item = TransferDisposalItem::query()->whereKey($item->id)->lockForUpdate()->firstOrFail();
         $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->first();
-        $asset = FixedAsset::query()->whereKey($item->asset_id)->lockForUpdate()->first();
 
-        if (! $asset || ! $request) {
+        if (! $asset || ! $request || $item->asset_id !== $asset->id) {
             throw new \RuntimeException('Transfer item has no linked asset.');
         }
 
@@ -438,7 +442,7 @@ class ReceiveAssetsService
         $reqStatus = $request->status?->value ?? $request->status ?? null;
         $itemStatus = $item->status?->value ?? null;
 
-        if ($item->received_at !== null || $item->received_by_id !== null || $item->received_branch_id !== null) {
+        if ($this->receipts->hasReceiptEvidence($item, $asset)) {
             throw new \RuntimeException('Transfer receipt has already been recorded.', 409);
         }
 
@@ -446,6 +450,7 @@ class ReceiveAssetsService
             ->where('timelineable_type', $request->getMorphClass())
             ->where('timelineable_id', (string) $request->id)
             ->where('event_type', TimelineEventType::APPROVED->value)
+            ->where('name', 'Transfer approved')
             ->whereNotNull('actor_id')
             ->whereNotNull('occurred_at')
             ->lockForUpdate()
@@ -458,11 +463,10 @@ class ReceiveAssetsService
             ->whereNotNull('occurred_at')
             ->lockForUpdate()
             ->get();
-        $destinationApproval = $itemApprovals->first(fn ($timeline) => (string) $timeline->actor_id === (string) $item->dest_decided_by_id);
-        $ownerApproval = $item->bo_decided_by_id !== null && $item->dest_decided_at !== null
-            ? $itemApprovals->first(fn ($timeline) => (string) $timeline->actor_id === (string) $item->bo_decided_by_id
-                && $timeline->occurred_at >= $item->dest_decided_at)
-            : null;
+        $destinationApproval = $itemApprovals->first(fn ($timeline) => $timeline->actor_id === $item->dest_decided_by_id
+            && $timeline->name === 'Destination branch manager approved item');
+        $ownerApproval = $itemApprovals->first(fn ($timeline) => $timeline->actor_id === $item->bo_decided_by_id
+            && $timeline->name === 'Approved by brand owner');
 
         $approvalEvidenceValid = $reqStatus === RequestStatus::APPROVED->value
             && $itemStatus === RequestStatus::APPROVED->value
@@ -471,14 +475,15 @@ class ReceiveAssetsService
             && $sourceApproval !== null
             && $item->dest_decided_by_id !== null
             && $item->dest_decided_at !== null
+            && $sourceApproval->occurred_at >= $request->approved_at
             && $sourceApproval->occurred_at <= $item->dest_decided_at
             && $destinationApproval !== null
             && $item->bo_decided_by_id !== null
             && $item->bo_decided_at !== null
-            && $destinationApproval->occurred_at >= $request->approved_at
+            && $destinationApproval->occurred_at >= $item->dest_decided_at
             && $destinationApproval->occurred_at <= $item->bo_decided_at
             && $ownerApproval !== null
-            && $ownerApproval->occurred_at <= $item->bo_decided_at;
+            && $ownerApproval->occurred_at >= $item->bo_decided_at;
 
         if (! $approvalEvidenceValid) {
             throw new \RuntimeException('Transfer is missing durable source, destination, or owner approval evidence.', 409);
@@ -488,11 +493,12 @@ class ReceiveAssetsService
             throw new \RuntimeException('Transfer has already been received.', 409);
         }
 
+        $receivedAt = now();
         $session = ReceiveSession::create([
             'recipient_branch_id' => $manager->branch_id,
             'received_by_id' => $manager->id,
             'type' => $type,
-            'received_at' => now(),
+            'received_at' => $receivedAt,
         ]);
 
         $imagePath = $this->storeImage($itemPayload['image'] ?? null);
@@ -512,12 +518,7 @@ class ReceiveAssetsService
         // Mirror the approved receipt to the Dashboard's stable ASAB asset row
         // in this same transaction. Mobile and web must continue to share one
         // asset identity after a cross-branch move.
-        $asabAssetId = $asset->asab_asset_id;
-        if ($asabAssetId === null) {
-            $receiveItem = ReceiveItem::query()->where('fixed_asset_id', $asset->id)
-                ->whereNotNull('pending_receipt_id')->first();
-            $asabAssetId = $receiveItem?->pendingReceipt?->asab_asset_id;
-        }
+        $asabAssetId = $this->links->asabAssetId($asset);
         if ($asabAssetId !== null) {
             $asabAsset = \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
                 ->whereKey($asabAssetId)->lockForUpdate()->first();
@@ -547,7 +548,7 @@ class ReceiveAssetsService
                 'actor_type' => 'branch_manager',
                 'actor_name' => $manager->name,
                 'request_key' => $item->id,
-                'transferred_at' => now(),
+                'transferred_at' => $receivedAt,
             ]);
         }
 
@@ -555,7 +556,7 @@ class ReceiveAssetsService
             // Keep the approved terminal item state so a replay cannot create a
             // second receipt session or move the asset again.
             'status' => RequestStatus::APPROVED->value,
-            'received_at' => now(),
+            'received_at' => $receivedAt,
             'received_by_id' => (string) $manager->id,
             'received_branch_id' => (string) $manager->branch_id,
         ]);
@@ -563,8 +564,9 @@ class ReceiveAssetsService
         $this->timelineService->log(
             $asset,
             TimelineEventType::RECEIVED,
-            'Asset received at branch via transfer',
+            TransferReceiptEvidence::LEGACY_EVENT,
             $manager,
+            $receivedAt,
         );
 
         return [

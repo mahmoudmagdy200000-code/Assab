@@ -20,6 +20,7 @@ class TransferDisposalService
     public function __construct(
         private readonly AttachmentService $attachmentService,
         private readonly TimelineService $timelineService,
+        private readonly TransferReceiptEvidence $receipts,
     ) {}
 
     public function create(array $payload, BranchManager $manager): TransferDisposalRequest
@@ -79,17 +80,13 @@ class TransferDisposalService
                     ->firstOrFail();
 
                 if ($kind === TransferDisposalKind::TRANSFER_TO_BRANCH->value) {
-                    $activeTransfer = TransferDisposalItem::query()
-                        ->where('asset_id', $fixedAsset->id)
-                        ->whereHas('request', fn ($q) => $q
-                            ->whereIn('kind', [TransferDisposalKind::TRANSFER_TO_BRANCH->value, TransferDisposalKind::EXTERNAL_TRANSFER->value])
-                            ->whereIn('status', [RequestStatus::PENDING->value, RequestStatus::APPROVED->value]))
-                        ->whereNull('received_at')
-                        ->whereNotIn('status', [RequestStatus::REJECTED->value])
-                        ->lockForUpdate()
-                        ->first();
+                    $items = $this->receipts->items($fixedAsset, lock: true);
+                    $completed = $this->receipts->completed($fixedAsset, $items, $this->receipts->custodyRows($fixedAsset));
+                    $active = $items->contains(fn ($item) => ! $completed->has($item->id)
+                        && $item->status !== RequestStatus::REJECTED
+                        && in_array($item->request->status, [RequestStatus::PENDING, RequestStatus::APPROVED], true));
 
-                    if ($activeTransfer !== null) {
+                    if ($active) {
                         throw new \RuntimeException('Asset already has an active transfer request.', 409);
                     }
                 }
@@ -150,7 +147,7 @@ class TransferDisposalService
     {
         return TransferDisposalItem::query()
             ->with([
-                'asset:id,name,status,image',
+                'asset:id,name,status,image,branch_id,asab_asset_id',
                 'request:id,kind,branch_id,recipient_branch_id,status,direction,created_at',
                 'request.branch:id,name',
                 'request.recipientBranch:id,name',
@@ -165,7 +162,8 @@ class TransferDisposalService
                 ]);
             })
             ->orderByDesc('created_at')
-            ->paginate(perPage: $perPage, page: $page);
+            ->paginate(perPage: $perPage, page: $page)
+            ->through(fn ($item) => $this->hideCurrentAssetFromFormerBranch($item, $branchId));
     }
 
     public function paginateDisposals(string $branchId, int $page = 1, int $perPage = 15): LengthAwarePaginator
@@ -201,9 +199,10 @@ class TransferDisposalService
                 throw new \RuntimeException('Only a pending transfer request can be approved.', 409);
             }
 
+            $decidedAt = now();
             $request->update([
                 'status' => RequestStatus::APPROVED->value,
-                'approved_at' => now(),
+                'approved_at' => $decidedAt,
             ]);
 
             $this->timelineService->log(
@@ -211,6 +210,7 @@ class TransferDisposalService
                 TimelineEventType::APPROVED,
                 'Transfer approved',
                 $manager,
+                $decidedAt,
             );
 
             return $request->fresh();
@@ -235,10 +235,11 @@ class TransferDisposalService
                 throw new \RuntimeException('Item is no longer pending at destination.');
             }
 
+            $decidedAt = now();
             $item->update([
                 'status' => RequestStatus::PENDING_FINAL_APPROVAL->value,
                 'dest_decided_by_id' => (string) $manager->id,
-                'dest_decided_at' => now(),
+                'dest_decided_at' => $decidedAt,
             ]);
 
             $this->timelineService->log(
@@ -246,6 +247,7 @@ class TransferDisposalService
                 TimelineEventType::APPROVED,
                 'Destination branch manager approved item',
                 $manager,
+                $decidedAt,
             );
 
             return $item->fresh(['request', 'asset']);
@@ -270,11 +272,12 @@ class TransferDisposalService
                 throw new \RuntimeException('Item is no longer pending at destination.');
             }
 
+            $decidedAt = now();
             $item->update([
                 'status' => RequestStatus::REJECTED->value,
                 'rejection_reason' => $reason,
                 'dest_decided_by_id' => (string) $manager->id,
-                'dest_decided_at' => now(),
+                'dest_decided_at' => $decidedAt,
             ]);
 
             $this->timelineService->log(
@@ -282,6 +285,7 @@ class TransferDisposalService
                 TimelineEventType::REJECTED,
                 'Destination branch manager rejected item',
                 $manager,
+                $decidedAt,
             );
 
             return $item->fresh(['request', 'asset']);
@@ -290,7 +294,7 @@ class TransferDisposalService
 
     public function transferDetails(string $itemId, string $branchId): ?TransferDisposalItem
     {
-        return TransferDisposalItem::query()
+        $item = TransferDisposalItem::query()
             ->with([
                 'asset.zone',
                 'asset.assetType',
@@ -312,6 +316,17 @@ class TransferDisposalService
                 ]);
             })
             ->first();
+
+        return $item ? $this->hideCurrentAssetFromFormerBranch($item, $branchId) : null;
+    }
+
+    private function hideCurrentAssetFromFormerBranch(TransferDisposalItem $item, string $branchId): TransferDisposalItem
+    {
+        if (! $this->receipts->allowsCurrentAsset($item, $branchId)) {
+            $item->setRelation('asset', null);
+        }
+
+        return $item;
     }
 
     public function disposalDetails(string $itemId, string $branchId): ?TransferDisposalItem

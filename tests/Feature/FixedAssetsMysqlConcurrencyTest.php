@@ -2,121 +2,181 @@
 
 namespace Tests\Feature;
 
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use Modules\Admin\Models\AsabBrand;
-use Modules\Admin\Models\AsabCompany;
+use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\Asset;
-use Modules\Branch\Models\Branch;
-use Modules\BranchManagers\Models\BranchManager;
-use Modules\FixedAssets\Models\FixedAsset;
-use Modules\FixedAssets\Services\TransferDisposalService;
+use Modules\Admin\Models\AssetCustodyTransfer;
+use Modules\Admin\Models\CompanyUser;
+use Modules\Admin\Models\Employee;
+use Modules\FixedAssets\Models\ReceiveSession;
+use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\FixedAssets\Models\TransferDisposalRequest;
+use Modules\FixedAssets\Services\ReceiveAssetsService;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Concerns\BuildsFixedAssetsTransfer;
+use Tests\Support\FixedAssetsMysqlTestDatabase;
 use Tests\TestCase;
 
 class FixedAssetsMysqlConcurrencyTest extends TestCase
 {
-    protected function setUp(): void
-    {
-        parent::setUp();
+    use BuildsFixedAssetsTransfer;
 
-        if (Artisan::call('migrate:fresh', ['--force' => true]) !== 0) {
-            throw new \RuntimeException('Could not initialize the disposable MySQL 8.4 concurrency schema.');
+    #[DataProvider('unsafeDatabases')]
+    public function test_rejects_unsafe_test_database_configuration(array $override, string $environment): void
+    {
+        $schema = 'assab_fa_r3_test_0123456789ab';
+        $config = $override + ['driver' => 'mysql', 'host' => '127.0.0.1', 'port' => 3321, 'database' => $schema, 'username' => $schema];
+
+        $this->expectException(\RuntimeException::class);
+        FixedAssetsMysqlTestDatabase::verify($config, $environment, $schema, 'a12f0f44-5555-aaaa-aaaa-123456789abc');
+    }
+
+    public static function unsafeDatabases(): array
+    {
+        return [
+            'application environment' => [[], 'production'],
+            'other schema' => [['database' => 'assab'], 'testing'],
+            'unscoped login' => [['username' => 'root'], 'testing'],
+            'remote host' => [['host' => 'db.internal'], 'testing'],
+            'override URL' => [['url' => 'mysql://localhost/assab'], 'testing'],
+            'split connection' => [['write' => ['host' => 'db.internal']], 'testing'],
+            'sqlite file' => [['driver' => 'sqlite'], 'testing'],
+        ];
+    }
+
+    public function test_mysql_production_paths_serialize_retries_and_rollback(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable R3 MySQL 8.4 schema.');
         }
+        // Schema provisioning is external and guarded. This test never runs migrate:fresh.
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        [$asset, $sender, $recipient, , $owner, $brand, $receiptPayload] = $this->transferFixture();
+        $transferPayload = [
+            'type' => 'transfer_to_branch', 'branchId' => $recipient->branch_id,
+            'assets' => [['assetId' => $asset->id, 'transferReason' => 'Concurrent creation']],
+        ];
+        [$item, $duplicate] = $this->race(
+            fn () => $this->createTransfer($asset, $sender, $recipient),
+            ['transfer', $sender->id, $asset->id, $transferPayload],
+        );
+        $this->assertSame('conflict', $duplicate);
+        $this->assertSame(1, TransferDisposalItem::where('asset_id', $asset->id)->count());
+        $this->assertSame(1, TransferDisposalRequest::where('requested_by_id', $sender->id)->count());
+
+        $web = Asset::create([
+            'company_id' => $brand->company_id, 'public_id' => 'R3-'.Str::random(10),
+            'name' => 'R3 custody asset', 'branch_id' => $sender->branch_id, 'status' => 'confirmed',
+        ]);
+        $employee = Employee::create([
+            'company_id' => $brand->company_id, 'branch_id' => $sender->branch_id,
+            'emp_number' => 'R3-01', 'name' => 'Receiver', 'role' => 'staff', 'status' => 'active',
+        ]);
+        $accountant = AsabUser::create([
+            'company_id' => $brand->company_id, 'name' => 'R3 Accountant', 'email' => fake()->unique()->safeEmail(),
+            'password' => 'test-password', 'status' => 'active',
+        ]);
+        AsabUserRole::create(['user_id' => $accountant->id, 'role_key' => 'accountant', 'scope' => 'all']);
+        CompanyUser::create([
+            'company_id' => $brand->company_id, 'user_id' => $accountant->id, 'role_key' => 'accountant', 'status' => 'active',
+        ]);
+        $custodyPayload = [
+            'fromEmployeeId' => null, 'employeeId' => $employee->id,
+            'reason' => 'Concurrent custody', 'requestKey' => (string) Str::uuid(),
+        ];
+        [$firstMovement, $retriedMovement] = $this->race(
+            fn () => $this->actingAs($accountant, 'sanctum')
+                ->postJson("/api/v1/accountant/assets/{$web->id}/custody-transfer", $custodyPayload)
+                ->assertCreated()->json('id'),
+            ['custody', $accountant->id, $web->id, $custodyPayload],
+        );
+        $this->assertSame($firstMovement, $retriedMovement);
+        $this->assertSame($firstMovement, AssetCustodyTransfer::where('asset_id', $web->id)->sole()->id);
+        $this->assertSame($employee->id, $web->fresh()->custodian_employee_id);
+        $this->assertSame(1, $web->timelines()->where('event_type', 'transferred')->count());
+
+        $asset->update(['asab_asset_id' => $web->id]);
+        $this->approveTransfer($item, $sender, $recipient, $owner);
+        [$firstSession, $replay] = $this->race(
+            fn () => app(ReceiveAssetsService::class)->confirmSingle($item->id, 'from_branch', $receiptPayload, $recipient)['session_id'],
+            ['receipt', $recipient->id, $item->id, $receiptPayload],
+        );
+        $this->assertSame('conflict', $replay);
+        $this->assertSame($firstSession, ReceiveSession::where('received_by_id', $recipient->id)->sole()->id);
+        $this->assertSame($recipient->id, $item->fresh()->received_by_id);
+        $this->assertSame($recipient->branch_id, $asset->fresh()->branch_id);
+        $this->assertSame($recipient->branch_id, $web->fresh()->branch_id);
+        $this->assertSame($employee->id, AssetCustodyTransfer::where('source_transfer_item_id', $item->id)->sole()->from_employee_id);
+        $this->assertSame(1, $asset->timelines()->where('event_type', 'received')->count());
+
+        [$asset, $sender, $recipient, , $owner, , $receiptPayload] = $this->transferFixture();
+        $item = $this->createTransfer($asset, $sender, $recipient);
+        $this->approveTransfer($item, $sender, $recipient, $owner);
+        [$rolledBackSession, $committedSession] = $this->race(
+            fn () => app(ReceiveAssetsService::class)->confirmSingle($item->id, 'from_branch', $receiptPayload, $recipient)['session_id'],
+            ['receipt', $recipient->id, $item->id, $receiptPayload],
+            rollback: true,
+        );
+        $this->assertNotSame($rolledBackSession, $committedSession);
+        $this->assertNull(ReceiveSession::find($rolledBackSession));
+        $this->assertSame($committedSession, ReceiveSession::where('received_by_id', $recipient->id)->sole()->id);
+        $this->assertSame($recipient->branch_id, $asset->fresh()->branch_id);
+        $this->assertSame($recipient->id, $item->fresh()->received_by_id);
+        $this->assertSame(1, $asset->timelines()->where('event_type', 'received')->count());
     }
 
-    public function test_mysql_serializes_concurrent_transfer_creation_and_custody_replay_on_two_connections(): void
+    /** @return array{mixed, string} */
+    private function race(callable $first, array $arguments, bool $rollback = false): array
     {
-        $this->assertSame('mysql', DB::connection()->getDriverName(), 'This test is an InnoDB verification, not a SQLite substitute.');
-
-        $company = AsabCompany::create(['name' => 'FA R2 concurrent', 'plan' => 'Basic', 'status' => 'active']);
-        $brand = AsabBrand::create(['company_id' => $company->id, 'name' => 'FA R2 concurrent', 'status' => 'active']);
-        $source = Branch::factory()->create(['asab_company_id' => $company->id, 'asab_brand_id' => $brand->id]);
-        $destination = Branch::factory()->create(['asab_company_id' => $company->id, 'asab_brand_id' => $brand->id]);
-        $manager = BranchManager::factory()->create(['branch_id' => $source->id]);
-        $asset = FixedAsset::create([
-            'asab_asset_id' => (string) Str::uuid(), 'name' => 'Concurrent transfer asset',
-            'code' => 'FA-MYSQL-R2-'.Str::upper(Str::random(6)), 'branch_id' => $source->id,
-            'status' => 'excellent', 'value' => '25.00',
-        ]);
-        app(TransferDisposalService::class)->create([
-            'type' => 'transfer_to_branch', 'branchId' => $destination->id,
-            'assets' => [['assetId' => $asset->id, 'transferReason' => 'Original active request']],
-        ], $manager);
-
-        $this->assertConcurrentWorkerBlocksAndReturns(
-            ['transfer', $manager->id, $asset->id, $destination->id],
-            'transfer_conflict',
-            fn () => DB::table('fixed_assets')->where('id', $asset->id)->lockForUpdate()->first(),
-        );
-
-        $dashboardAsset = Asset::create([
-            'company_id' => $company->id, 'public_id' => 'FA-CR2-'.Str::upper(Str::random(6)),
-            'name' => 'Concurrent custody asset', 'category' => 'equipment', 'branch_id' => $source->id,
-            'cost' => 2500, 'status' => 'confirmed', 'custodian' => 'Original custodian',
-        ]);
-        $requestKey = (string) Str::uuid();
-        $this->assertConcurrentWorkerBlocksAndReturns(
-            ['custody', $company->id, $dashboardAsset->id, $source->id, $manager->id, $requestKey],
-            'duplicate_custody_key',
-            function () use ($company, $dashboardAsset, $source, $manager, $requestKey) {
-                DB::table('asab_asset_custody_transfers')->insert([
-                    'id' => (string) Str::uuid(), 'company_id' => $company->id, 'asset_id' => $dashboardAsset->id,
-                    'from_branch_id' => $source->id, 'to_branch_id' => $source->id,
-                    'from_name' => 'Original custodian', 'to_name' => 'First custodian',
-                    'reason' => 'Concurrent idempotency regression', 'actor_id' => $manager->id,
-                    'actor_type' => 'branch_manager', 'actor_name' => 'Test actor', 'request_key' => $requestKey,
-                    'transferred_at' => now(), 'created_at' => now(), 'updated_at' => now(),
-                ]);
-            },
-        );
-    }
-
-    /** @param list<string> $arguments */
-    private function assertConcurrentWorkerBlocksAndReturns(array $arguments, string $expectedResult, callable $lockAndSeed): void
-    {
+        $arguments[3] = base64_encode(json_encode($arguments[3], JSON_THROW_ON_ERROR));
         DB::beginTransaction();
         $process = null;
         $pipes = [];
-
         try {
-            $lockAndSeed();
+            $firstResult = $first();
             $process = proc_open(
                 [PHP_BINARY, base_path('tests/Support/fixed_assets_mysql_concurrency_worker.php'), ...$arguments],
                 [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
                 $pipes,
                 base_path(),
             );
-            $this->assertIsResource($process, 'The second MySQL client process must start.');
+            $this->assertIsResource($process);
             fclose($pipes[0]);
             stream_set_timeout($pipes[1], 10);
             $connectionLine = fgets($pipes[1]);
             $this->assertMatchesRegularExpression('/^CONNECTION_ID=\d+/', (string) $connectionLine);
-            $connectionId = (int) substr(trim((string) $connectionLine), strlen('CONNECTION_ID='));
+            $connectionId = (int) substr(trim($connectionLine), strlen('CONNECTION_ID='));
+            $this->assertNotSame((int) DB::selectOne('SELECT CONNECTION_ID() AS id')->id, $connectionId);
 
-            $lockWaitObserved = false;
+            $waiting = false;
             for ($attempt = 0; $attempt < 100; $attempt++) {
-                $lockWaitObserved = (int) DB::table('performance_schema.data_lock_waits as w')
-                    ->join('performance_schema.threads as t', 't.thread_id', '=', 'w.requesting_thread_id')
-                    ->where('t.processlist_id', $connectionId)
-                    ->count() > 0;
-                if ($lockWaitObserved) {
+                $waiting = DB::table('performance_schema.data_lock_waits as w')
+                    ->join('performance_schema.threads as waiting', 'waiting.thread_id', '=', 'w.requesting_thread_id')
+                    ->join('performance_schema.threads as holding', 'holding.thread_id', '=', 'w.blocking_thread_id')
+                    ->where('waiting.processlist_id', $connectionId)
+                    ->whereRaw('holding.processlist_id = CONNECTION_ID()')->exists();
+                if ($waiting) {
                     break;
                 }
                 usleep(50000);
             }
-            $this->assertTrue($lockWaitObserved, 'MySQL must report the second independent connection waiting on the held row/unique-key lock.');
+            $this->assertTrue($waiting, 'Worker did not wait for the first connection in InnoDB.');
+            $rollback ? DB::rollBack() : DB::commit();
 
-            DB::commit();
             $stdout = stream_get_contents($pipes[1]);
             $stderr = stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
             $exitCode = proc_close($process);
             $process = null;
-
             $this->assertSame(0, $exitCode, (string) $stderr);
-            $this->assertStringContainsString('RESULT='.$expectedResult, (string) $stdout);
+            $this->assertMatchesRegularExpression('/^RESULT=\S+/m', (string) $stdout);
+            preg_match('/^RESULT=(\S+)/m', $stdout, $matches);
+
+            return [$firstResult, $matches[1]];
         } finally {
             if (DB::transactionLevel() > 0) {
                 DB::rollBack();
@@ -124,7 +184,9 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
             if (is_resource($process)) {
                 proc_terminate($process);
                 foreach ($pipes as $pipe) {
-                    if (is_resource($pipe)) fclose($pipe);
+                    if (is_resource($pipe)) {
+                        fclose($pipe);
+                    }
                 }
                 proc_close($process);
             }

@@ -20,12 +20,15 @@ class AssetHistoryController extends BaseController
         $manager = auth()->user();
 
         $asset = $this->history->findForBranch($assetId, $manager->branch_id);
-        if (! $asset) {
+        $payload = $asset
+            ? $this->history->buildPayload($asset)
+            : $this->history->movementHistoryForFormerBranch($assetId, $manager->branch_id);
+        if ($payload === null) {
             return $this->notFoundResponse('Asset not found');
         }
 
         return $this->successResponse(
-            ['data' => $this->history->buildPayload($asset)],
+            ['data' => $payload],
             'Asset history retrieved successfully',
         );
     }
