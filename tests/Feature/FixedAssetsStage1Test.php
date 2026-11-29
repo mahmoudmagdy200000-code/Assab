@@ -84,6 +84,41 @@ class FixedAssetsStage1Test extends TestCase
         return $user;
     }
 
+    /** @return array{0: Asset, 1: AsabUser, 2: PendingReceipt, 3: ReceiveItem, 4: FixedAsset} */
+    private function receivedFinanceAsset(string $name = 'R5 finance asset'): array
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $created = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/accountant/assets', [
+            'name' => $name,
+            'category' => 'kitchen',
+            'branchId' => $this->branchA->id,
+            'cost' => 12345,
+        ])->assertCreated();
+        $assetId = (string) $created->json('id');
+        $receipt = PendingReceipt::where('asab_asset_id', $assetId)->firstOrFail();
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/receive-assets/confirm', [
+                'type' => 'from_finance',
+                'items' => [[
+                    'assetId' => $receipt->id,
+                    'assignedZoneId' => $this->zoneA->id,
+                    'assetTypeId' => $this->assetType->id,
+                    'assetCount' => 1,
+                    'excellentCount' => 1,
+                    'needAttentionCount' => 0,
+                    'problemCount' => 0,
+                    'image' => UploadedFile::fake()->image('r5-receipt.jpg'),
+                ]],
+            ])->assertCreated();
+
+        $asset = Asset::withoutGlobalScope('tenant')->findOrFail($assetId);
+        $item = ReceiveItem::where('pending_receipt_id', $receipt->id)->firstOrFail();
+        $fixedAsset = FixedAsset::findOrFail($item->fixed_asset_id);
+
+        return [$asset, $accountant, $receipt->fresh(), $item, $fixedAsset];
+    }
+
     public function test_uat_fa_01_and_05_accountant_creates_and_branch_receives_preserving_code_and_value(): void
     {
         $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
@@ -141,6 +176,283 @@ class FixedAssetsStage1Test extends TestCase
             ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
             ->assertOk()
             ->assertJsonPath('status', 'confirmed');
+    }
+
+    public function test_r5_01_valid_new_finance_origin_receipt_can_be_confirmed(): void
+    {
+        [$asset, $accountant] = $this->receivedFinanceAsset();
+
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$asset->id}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'confirmed');
+    }
+
+    public function test_r5_01_valid_historical_receipt_without_direct_fixed_asset_id_can_be_confirmed(): void
+    {
+        [$asset, $accountant, , $item, $fixedAsset] = $this->receivedFinanceAsset('R5 historical asset');
+        $fixedAsset->update(['asab_asset_id' => null]);
+
+        $this->assertSame($item->fixed_asset_id, $fixedAsset->id);
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$asset->id}", ['status' => 'confirmed'])
+            ->assertOk();
+        $this->assertSame('confirmed', $asset->fresh()->status);
+    }
+
+    public function test_r5_01_unrelated_fixed_asset_cannot_satisfy_receipt_verification(): void
+    {
+        [$asset, $accountant, , $item] = $this->receivedFinanceAsset('R5 mismatched fixed asset');
+        $otherAsabAsset = Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'R5-OTHER-ASAB-ASSET',
+            'name' => 'Different ASAB asset',
+            'category' => 'kitchen',
+            'branch_id' => $this->branchA->id,
+            'cost' => 500,
+            'case_type' => 'branch_upload',
+            'status' => 'active',
+        ]);
+        $other = FixedAsset::create([
+            'asab_asset_id' => $otherAsabAsset->id,
+            'name' => 'Unrelated fixed asset',
+            'code' => 'R5-UNRELATED',
+            'branch_id' => $this->branchA->id,
+            'zone_id' => $this->zoneA->id,
+            'asset_type_id' => $this->assetType->id,
+            'assigned_to_type' => BranchManager::class,
+            'assigned_to_id' => $this->managerA->id,
+            'status' => 'excellent',
+            'value' => 0,
+        ]);
+        $item->update(['fixed_asset_id' => $other->id]);
+
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$asset->id}/confirm")
+            ->assertStatus(422);
+        $this->assertSame('pending_accountant', $asset->fresh()->status);
+    }
+
+    public function test_r5_01_mismatched_receipt_session_branch_is_rejected_without_state_change(): void
+    {
+        [$asset, $accountant, , $item] = $this->receivedFinanceAsset('R5 wrong session branch');
+        ReceiveSession::whereKey($item->receive_session_id)->update(['recipient_branch_id' => $this->branchB->id]);
+
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$asset->id}", ['status' => 'confirmed'])
+            ->assertStatus(422);
+        $this->assertSame('pending_accountant', $asset->fresh()->status);
+    }
+
+    public function test_r5_01_mismatched_receipt_actor_is_rejected_without_state_change(): void
+    {
+        [$asset, $accountant, , $item] = $this->receivedFinanceAsset('R5 wrong receipt actor');
+        $replacementActor = BranchManager::withoutEvents(fn () => BranchManager::factory()->create(['branch_id' => $this->branchA->id]));
+        ReceiveSession::whereKey($item->receive_session_id)->update(['received_by_id' => $replacementActor->id]);
+
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$asset->id}/confirm")
+            ->assertStatus(422);
+        $this->assertSame('pending_accountant', $asset->fresh()->status);
+    }
+
+    public function test_r5_01_branch_origin_registration_confirmation_keeps_existing_behavior(): void
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $registered = $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/register', [
+                'name' => 'R5 branch-origin asset',
+                'category' => 'kitchen',
+                'assetImage' => UploadedFile::fake()->image('r5-branch-photo.jpg'),
+                'invoiceImage' => UploadedFile::fake()->image('r5-branch-invoice.jpg'),
+            ])->assertCreated();
+        $assetId = $registered->json('data.id');
+
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'confirmed');
+    }
+
+    public function test_r5_02_branch_report_uses_documented_original_values_across_pages_and_scope(): void
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $rows = [
+            ['NULL historical value', 12500, null],
+            ['Explicitly documented', 25000, true],
+            ['Explicitly undocumented', 33300, false],
+            ['Documented zero', 0, true],
+            ['Second historical value', 9000, null],
+            ['Missing value', 0, false],
+        ];
+        foreach ($rows as [$name, $cost, $documented]) {
+            Asset::withoutGlobalScope('tenant')->create([
+                'company_id' => $this->company->id,
+                'public_id' => 'R5-'.str_replace(' ', '-', $name),
+                'name' => $name,
+                'category' => 'tech',
+                'branch_id' => $this->branchA->id,
+                'cost' => $cost,
+                'original_value_documented' => $documented,
+                'book_value' => 7000,
+                'case_type' => 'acc_register',
+                'status' => 'active',
+                'purchased_at' => '2025-02-10 00:00:00',
+            ]);
+        }
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'R5-OOS-BRANCH',
+            'name' => 'Other assigned branch is out of scope',
+            'category' => 'tech',
+            'branch_id' => $this->branchB->id,
+            'cost' => 999000,
+            'original_value_documented' => true,
+            'book_value' => 999000,
+            'case_type' => 'acc_register',
+            'status' => 'active',
+            'purchased_at' => '2025-02-10 00:00:00',
+        ]);
+        $otherCompany = AsabCompany::create(['name' => 'Other R5 Co', 'plan' => 'Basic', 'status' => 'active']);
+        $otherBranch = Branch::factory()->create(['asab_company_id' => $otherCompany->id, 'name' => 'Other R5 branch']);
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $otherCompany->id,
+            'public_id' => 'R5-OOS-TENANT',
+            'name' => 'Other tenant is out of scope',
+            'category' => 'tech',
+            'branch_id' => $otherBranch->id,
+            'cost' => 888000,
+            'original_value_documented' => true,
+            'book_value' => 888000,
+            'case_type' => 'acc_register',
+            'status' => 'active',
+            'purchased_at' => '2025-02-10 00:00:00',
+        ]);
+
+        $reports = [];
+        foreach ([1, 2, 3] as $page) {
+            $response = $this->actingAs($accountant, 'sanctum')
+                ->getJson("/api/v1/accountant/assets?category=tech&branchId={$this->branchA->id}&status=active&year=2025&page={$page}&pageSize=2")
+                ->assertOk();
+            $this->assertSame(6, $response->json('meta.total'));
+            $report = collect($response->json('meta.branchReport'))->firstWhere('branchId', $this->branchA->id);
+            $this->assertNotNull($report);
+            $reports[] = $report;
+        }
+        $this->assertSame($reports[0], $reports[1]);
+        $this->assertSame($reports[0], $reports[2]);
+        $this->assertSame(6, $reports[0]['count']);
+        $this->assertSame(46500, $reports[0]['totalCostHalalas']);
+        $this->assertSame(2, $reports[0]['undocumentedCount']);
+        $this->assertCount(1, $response->json('meta.branchReport'));
+    }
+
+    public function test_r5_03_category_filters_support_legacy_arabic_english_aliases_and_keep_scope(): void
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $categories = [
+            ['kitchen', 'Kitchen canonical'],
+            ['معدات', 'Kitchen Arabic short'],
+            ['معدات مطبخ', 'Kitchen Arabic long'],
+            ['Kitchen Equipment', 'Kitchen English alias'],
+            ['tech', 'Tech canonical'],
+            ['تقنية', 'Tech Arabic short'],
+            ['تقنية وأجهزة', 'Tech Arabic long'],
+            ['POS & IT Equipment', 'Tech English alias'],
+            ['POS and IT Equipment', 'Tech alternate English alias'],
+            ['furniture', 'Furniture canonical'],
+            ['أثاث', 'Furniture Arabic short'],
+            ['أثاث ومفروشات', 'Furniture Arabic long'],
+            ['Furniture & Fixtures', 'Furniture English alias'],
+            ['Furniture and Fixtures', 'Furniture alternate English alias'],
+            ['electrical', 'Electrical canonical'],
+            ['Electrical Equipment', 'Electrical English alias'],
+            ['construction', 'Construction canonical'],
+            ['Leasehold Improvements', 'Construction English alias'],
+            ['smallwares', 'Smallwares canonical'],
+            ['Smallwares & Operating Equipment', 'Smallwares English alias'],
+            ['Smallwares and Operating Equipment', 'Smallwares alternate English alias'],
+            ['software', 'Software canonical'],
+            ['Software & Licenses', 'Software English alias'],
+            ['Software and Licenses', 'Software alternate English alias'],
+            ['vehicles', 'Vehicles canonical'],
+            ['legacy custom category', 'Unknown free-text category'],
+        ];
+        foreach ($categories as $index => [$category, $name]) {
+            Asset::withoutGlobalScope('tenant')->create([
+                'company_id' => $this->company->id,
+                'public_id' => "R5-CAT-{$index}",
+                'name' => $name,
+                'category' => $category,
+                'branch_id' => $this->branchA->id,
+                'cost' => 1000,
+                'original_value_documented' => true,
+                'case_type' => 'acc_register',
+                'status' => 'active',
+                'purchased_at' => '2025-02-10 00:00:00',
+            ]);
+        }
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'R5-CAT-OOS',
+            'name' => 'Out of scope Arabic kitchen',
+            'category' => 'معدات',
+            'branch_id' => $this->branchB->id,
+            'cost' => 1000,
+            'original_value_documented' => true,
+            'case_type' => 'acc_register',
+            'status' => 'active',
+            'purchased_at' => '2025-02-10 00:00:00',
+        ]);
+        $otherCompany = AsabCompany::create(['name' => 'R5 category other tenant', 'plan' => 'Basic', 'status' => 'active']);
+        $otherBranch = Branch::factory()->create(['asab_company_id' => $otherCompany->id, 'name' => 'R5 category other tenant branch']);
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $otherCompany->id,
+            'public_id' => 'R5-CAT-OOS-TENANT',
+            'name' => 'Other tenant kitchen',
+            'category' => 'معدات مطبخ',
+            'branch_id' => $otherBranch->id,
+            'cost' => 1000,
+            'original_value_documented' => true,
+            'case_type' => 'acc_register',
+            'status' => 'active',
+            'purchased_at' => '2025-02-10 00:00:00',
+        ]);
+
+        $canonicalKitchen = $this->actingAs($accountant, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?category=kitchen&pageSize=20')->assertOk();
+        $arabicKitchen = $this->actingAs($accountant, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?category=%D9%85%D8%B9%D8%AF%D8%A7%D8%AA%20%D9%85%D8%B7%D8%A8%D8%AE&pageSize=20')->assertOk();
+        $this->assertSame(4, $canonicalKitchen->json('meta.total'));
+        $this->assertSame(4, $arabicKitchen->json('meta.total'));
+
+        $combined = $this->actingAs($accountant, 'sanctum')
+            ->getJson("/api/v1/accountant/assets?category=tech&branchId={$this->branchA->id}&status=active&year=2025&pageSize=20")
+            ->assertOk();
+        $this->assertSame(5, $combined->json('meta.total'));
+        $expectedAliases = [
+            'kitchen equipment' => 4,
+            'electrical equipment' => 2,
+            'leasehold improvements' => 2,
+            'furniture and fixtures' => 5,
+            'smallwares & operating equipment' => 3,
+            'smallwares and operating equipment' => 3,
+            'pos & it equipment' => 5,
+            'pos and it equipment' => 5,
+            'software & licenses' => 3,
+            'software and licenses' => 3,
+            'vehicles' => 1,
+        ];
+        foreach ($expectedAliases as $alias => $expectedCount) {
+            $response = $this->actingAs($accountant, 'sanctum')->getJson(
+                '/api/v1/accountant/assets?'.http_build_query(['category' => $alias, 'pageSize' => 20]),
+            )->assertOk();
+            $this->assertSame($expectedCount, $response->json('meta.total'), "Alias {$alias} must retain its existing category semantics.");
+        }
+        $this->assertSame(1, $this->actingAs($accountant, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?category=legacy%20custom%20category&pageSize=20')
+            ->assertOk()->json('meta.total'));
+        $this->assertSame(5, $combined->json('meta.total'), 'Out-of-scope branch data must not leak into filtered results.');
     }
 
     public function test_uat_fa_04_role_and_fr06_transition_enforcement(): void
@@ -781,7 +1093,7 @@ class FixedAssetsStage1Test extends TestCase
 
         // Brand + branch + status + year combination
         $comboRes = $this->actingAs($accountant, 'sanctum')
-            ->getJson("/api/v1/accountant/assets?brandId={$brand2->id}&branchId={$this->branchB->id}&status=pending_accountant&year=2025&page=1&pageSize=5")
+            ->getJson("/api/v1/accountant/assets?brandId={$brand2->id}&branchId={$this->branchB->id}&category=tech&status=pending_accountant&year=2025&page=1&pageSize=5")
             ->assertOk();
         $this->assertSame(10, $comboRes->json('meta.total'));
         $this->assertCount(5, $comboRes->json('data'));

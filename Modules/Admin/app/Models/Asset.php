@@ -43,24 +43,51 @@ class Asset extends Model
             return;
         }
 
-        $hasReceivedPending = \Modules\FixedAssets\Models\PendingReceipt::query()
+        $pending = \Modules\FixedAssets\Models\PendingReceipt::query()
             ->where('asab_asset_id', $this->id)
+            ->where('recipient_branch_id', $this->branch_id)
             ->where('status', 'received')
             ->whereNotNull('received_at')
-            ->exists();
+            ->first();
 
-        $hasReceiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
-            ->whereHas('pendingReceipt', fn ($q) => $q
-                ->where('asab_asset_id', $this->id)
-                ->where('status', 'received')
-                ->whereNotNull('received_at'))
-            ->exists();
+        $item = $pending === null
+            ? null
+            : \Modules\FixedAssets\Models\ReceiveItem::query()
+                ->where('pending_receipt_id', $pending->id)
+                ->whereNotNull('fixed_asset_id')
+                ->first();
 
-        $hasFixedAsset = \Modules\FixedAssets\Models\FixedAsset::query()
-            ->where('asab_asset_id', $this->id)
-            ->exists();
+        $session = $item === null
+            ? null
+            : \Modules\FixedAssets\Models\ReceiveSession::query()
+                ->whereKey($item->receive_session_id)
+                ->where('recipient_branch_id', $this->branch_id)
+                ->whereNotNull('received_at')
+                ->first();
 
-        if (! $hasReceivedPending || ! $hasReceiveItem || ! $hasFixedAsset || $this->received_by_id === null || $this->received_at === null) {
+        $fixedAsset = $item === null
+            ? null
+            : \Modules\FixedAssets\Models\FixedAsset::query()
+                ->whereKey($item->fixed_asset_id)
+                ->where('branch_id', $this->branch_id)
+                ->where(function ($query) {
+                    // Historical receipts are authoritatively linked through
+                    // ReceiveItem -> PendingReceipt -> asab_asset_id. New rows
+                    // may additionally carry the direct bridge, which must agree.
+                    $query->whereNull('asab_asset_id')->orWhere('asab_asset_id', $this->id);
+                })
+                ->first();
+
+        $actorIsValid = $session !== null
+            && $this->received_by_id !== null
+            && (string) $session->received_by_id === (string) $this->received_by_id
+            && \Modules\BranchManagers\Models\BranchManager::query()
+                ->whereKey($session->received_by_id)
+                ->where('branch_id', $this->branch_id)
+                ->exists();
+
+        if ($pending === null || $item === null || $session === null || $fixedAsset === null
+            || ! $actorIsValid || $this->received_at === null) {
             throw new \Modules\Admin\Exceptions\AsabException(
                 'RECEIPT_VERIFICATION_REQUIRED',
                 'Finance-origin asset cannot be confirmed without a verified branch receipt record (FR-06).',

@@ -277,12 +277,12 @@ class AssetController extends AsabController
     /**
      * Authoritative scoped counts and totals per branch across all matching records.
      *
-     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: int, totalBookHalalas: int}>
+     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: int, totalBookHalalas: int, undocumentedCount: int}>
      */
     private function branchReport(\Illuminate\Database\Eloquent\Builder $query): array
     {
         $rows = $query->selectRaw(
-            'branch_id, COUNT(*) as cnt, COALESCE(SUM(CASE WHEN original_value_documented = 1 THEN cost ELSE 0 END), 0) as total_cost, COALESCE(SUM(book_value), 0) as total_book',
+            'branch_id, COUNT(*) as cnt, COALESCE(SUM(CASE WHEN original_value_documented = 1 OR (original_value_documented IS NULL AND cost IS NOT NULL) THEN cost ELSE 0 END), 0) as total_cost, COALESCE(SUM(book_value), 0) as total_book, COALESCE(SUM(CASE WHEN original_value_documented = 0 OR (original_value_documented IS NULL AND cost IS NULL) THEN 1 ELSE 0 END), 0) as undocumented_count',
         )
             ->groupBy('branch_id')
             ->get();
@@ -298,6 +298,7 @@ class AssetController extends AsabController
             'count' => (int) $row->cnt,
             'totalCostHalalas' => (int) $row->total_cost,
             'totalBookHalalas' => (int) $row->total_book,
+            'undocumentedCount' => (int) $row->undocumented_count,
         ])->values()->all();
     }
 
