@@ -444,20 +444,37 @@ class BranchDashboardController extends AsabController
                 );
             }
 
+            $user = $request->user();
+            $legacyManagerId = $user !== null
+                ? app(\Modules\Admin\Services\IdentityMapService::class)->legacyIdFor(
+                    \Modules\Admin\Models\AsabIdentityMap::ENTITY_BRANCH_MANAGER,
+                    (string) $user->id,
+                )
+                : null;
+
+            $manager = $legacyManagerId !== null
+                ? \Modules\BranchManagers\Models\BranchManager::query()->find($legacyManagerId)
+                : null;
+
+            if ($manager === null || ! $manager->isActive() || (string) $manager->branch_id !== (string) $branchId) {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'RECEIPT_ACTOR_INVALID',
+                    'Authenticated user is not linked to an active branch manager for this branch.',
+                    'المستخدم الحالي غير مرتبط بمدير فرع نشط لهذا الفرع.',
+                    403,
+                );
+            }
+
             $pending = \Modules\FixedAssets\Models\PendingReceipt::query()
                 ->where('asab_asset_id', $asset->id)
                 ->where('recipient_branch_id', $branchId)
                 ->first();
 
-            $manager = \Modules\BranchManagers\Models\BranchManager::query()
-                ->where('branch_id', $branchId)
-                ->first();
-
-            if (! $pending || ! $manager) {
+            if (! $pending) {
                 throw new \Modules\Admin\Exceptions\AsabException(
                     'RECEIPT_CONTEXT_UNAVAILABLE',
-                    'Pending receipt or branch manager profile not found for this branch.',
-                    'طلب الاستلام أو ملف مدير الفرع غير متاح لهذا الفرع.',
+                    'Pending receipt not found for this branch.',
+                    'طلب الاستلام غير متاح لهذا الفرع.',
                     422,
                 );
             }

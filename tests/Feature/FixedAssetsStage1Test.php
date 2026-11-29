@@ -7,13 +7,16 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Modules\Admin\Events\AssetAssignedToBranch;
 use Modules\Admin\Models\AsabCompany;
+use Modules\Admin\Models\AsabIdentityMap;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\CompanyUser;
+use Modules\Admin\Services\IdentityMapService;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Models\AssetType;
+use Modules\FixedAssets\Models\Timeline;
 use Modules\FixedAssets\Models\AssetZone;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\PendingReceipt;
@@ -370,6 +373,16 @@ class FixedAssetsStage1Test extends TestCase
 
         // Legacy BranchDashboardController::confirmAsset WITHOUT receipt evidence must be rejected and leave state unchanged
         $branchUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        app(IdentityMapService::class)->link(
+            AsabIdentityMap::ENTITY_BRANCH_MANAGER,
+            'asab_user',
+            (string) $branchUser->id,
+            'branch_manager',
+            (string) $this->managerA->id,
+            $this->company->id,
+            'email',
+            $branchUser->email,
+        );
         $this->actingAs($branchUser, 'sanctum')
             ->postJson("/api/v1/branch/assets/{$assetId}/confirm")
             ->assertStatus(422);
@@ -562,5 +575,227 @@ class FixedAssetsStage1Test extends TestCase
             ->assertOk();
         $this->assertCount(2, $p2->json('data'));
         $this->assertFalse(collect($p2->json('data'))->contains('name', 'Foreign Asset'));
+    }
+
+    public function test_r4_receipt_actor_identity_and_verified_receipt_guards(): void
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id, $this->branchB->id]);
+        $identityMap = app(IdentityMapService::class);
+
+        // Create an inactive historical manager in branchA + reuse active managerA from setUp
+        $historicalInactive = BranchManager::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'is_active' => false,
+            'status' => 'active',
+        ]);
+        $activeMappedManager = $this->managerA;
+
+        $createRes = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/accountant/assets', [
+            'name' => 'Actor Identity Asset',
+            'category' => 'kitchen',
+            'branchId' => $this->branchA->id,
+            'cost' => 25000,
+        ])->assertStatus(201);
+        $assetId = $createRes->json('id');
+
+        $evidencePayload = [
+            'assignedZoneId' => $this->zoneA->id,
+            'assetTypeId' => $this->assetType->id,
+            'assetCount' => 1,
+            'excellentCount' => 1,
+            'needAttentionCount' => 0,
+            'problemCount' => 0,
+            'image' => UploadedFile::fake()->image('actor_receipt.jpg'),
+        ];
+
+        // B1. Missing identity link -> rejected (403) with no persisted receipt effects
+        $unlinkedUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        $this->actingAs($unlinkedUser, 'sanctum')
+            ->post("/api/v1/branch/assets/{$assetId}/confirm", $evidencePayload)
+            ->assertStatus(403);
+        $this->assertSame(0, ReceiveSession::count());
+
+        // B2. Inactive linked manager -> rejected (403) with no persisted receipt effects
+        $inactiveUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        $identityMap->link(AsabIdentityMap::ENTITY_BRANCH_MANAGER, 'asab_user', (string) $inactiveUser->id, 'branch_manager', (string) $historicalInactive->id, $this->company->id, 'email', $inactiveUser->email);
+        $this->actingAs($inactiveUser, 'sanctum')
+            ->post("/api/v1/branch/assets/{$assetId}/confirm", $evidencePayload)
+            ->assertStatus(403);
+        $this->assertSame(0, ReceiveSession::count());
+
+        // B3. Mismatched branch identity (mapped to managerB in branchB) -> rejected (403)
+        $mismatchedUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        $identityMap->link(AsabIdentityMap::ENTITY_BRANCH_MANAGER, 'asab_user', (string) $mismatchedUser->id, 'branch_manager', (string) $this->managerB->id, $this->company->id, 'email', $mismatchedUser->email);
+        $this->actingAs($mismatchedUser, 'sanctum')
+            ->post("/api/v1/branch/assets/{$assetId}/confirm", $evidencePayload)
+            ->assertStatus(403);
+        $this->assertSame(0, ReceiveSession::count());
+        $this->assertSame('pending_branch', Asset::withoutGlobalScope('tenant')->findOrFail($assetId)->status);
+
+        // Pending registration branch reassignment via generic PATCH is rejected
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$assetId}", ['branchId' => $this->branchB->id])
+            ->assertStatus(422);
+
+        // A. Active mapped manager confirms -> received_by_id, ReceiveSession, and Timeline record activeMappedManager
+        $activeUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        $identityMap->link(AsabIdentityMap::ENTITY_BRANCH_MANAGER, 'asab_user', (string) $activeUser->id, 'branch_manager', (string) $activeMappedManager->id, $this->company->id, 'email', $activeUser->email);
+        $this->actingAs($activeUser, 'sanctum')
+            ->post("/api/v1/branch/assets/{$assetId}/confirm", $evidencePayload)
+            ->assertOk()
+            ->assertJsonPath('status', 'pending_accountant');
+
+        $persistedAsset = Asset::withoutGlobalScope('tenant')->findOrFail($assetId);
+        $this->assertSame((string) $activeMappedManager->id, (string) $persistedAsset->received_by_id);
+        $session = ReceiveSession::firstOrFail();
+        $this->assertSame((string) $activeMappedManager->id, (string) $session->received_by_id);
+        $timeline = Timeline::firstOrFail();
+        $this->assertSame((string) $activeMappedManager->id, (string) $timeline->actor_id);
+
+        // D1. Properly received finance-origin asset can be confirmed by accountant
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'confirmed');
+
+        // C. Finance-origin asset manually marked pending_accountant WITHOUT a valid receipt -> rejected by both entry points
+        $tamperedAsset = Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'FA-TAMPER-001',
+            'name' => 'No Receipt Finance Asset',
+            'category' => 'kitchen',
+            'branch_id' => $this->branchA->id,
+            'cost' => 10000,
+            'original_value_documented' => true,
+            'book_value' => 10000,
+            'useful_life_months' => 60,
+            'case_type' => 'acc_register',
+            'status' => 'pending_accountant',
+        ]);
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$tamperedAsset->id}/confirm")
+            ->assertStatus(422);
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$tamperedAsset->id}", ['status' => 'confirmed'])
+            ->assertStatus(422);
+
+        // D2. Branch-origin asset (case_type = branch_upload) still confirms cleanly via both paths
+        $branchUploadAsset = Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'FA-BR-UP-001',
+            'name' => 'Branch Upload Asset',
+            'category' => 'kitchen',
+            'branch_id' => $this->branchA->id,
+            'cost' => 0,
+            'original_value_documented' => false,
+            'book_value' => 0,
+            'useful_life_months' => 60,
+            'case_type' => 'branch_upload',
+            'status' => 'pending_accountant',
+            'submitted_by_id' => $activeMappedManager->id,
+            'received_by_id' => $activeMappedManager->id,
+            'received_at' => now(),
+        ]);
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$branchUploadAsset->id}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'confirmed');
+    }
+
+    public function test_r4_dashboard_query_contract_filters_brand_year_category_and_branch_report(): void
+    {
+        $brand1 = \Modules\Admin\Models\AsabBrand::create([
+            'company_id' => $this->company->id,
+            'name' => 'Brand One',
+            'status' => 'active',
+        ]);
+        $brand2 = \Modules\Admin\Models\AsabBrand::create([
+            'company_id' => $this->company->id,
+            'name' => 'Brand Two',
+            'status' => 'active',
+        ]);
+        $outOfScopeBranch = Branch::factory()->create([
+            'asab_company_id' => $this->company->id,
+            'asab_brand_id' => $brand2->id,
+            'name' => 'Out Of Scope Branch',
+        ]);
+        $this->branchA->update(['asab_brand_id' => $brand1->id]);
+        $this->branchB->update(['asab_brand_id' => $brand2->id]);
+
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id, $this->branchB->id]);
+
+        // Create 22 assets across branchA (brand1) and branchB (brand2), plus 2 out-of-scope
+        for ($i = 1; $i <= 12; $i++) {
+            Asset::withoutGlobalScope('tenant')->create([
+                'company_id' => $this->company->id,
+                'public_id' => sprintf('FA-Q-A%02d', $i),
+                'name' => "Kitchen A {$i}",
+                'category' => $i % 2 === 0 ? 'kitchen' : 'معدات مطبخ',
+                'branch_id' => $this->branchA->id,
+                'cost' => 10000,
+                'original_value_documented' => true,
+                'book_value' => 8000,
+                'useful_life_months' => 60,
+                'case_type' => 'acc_register',
+                'status' => 'active',
+                'purchased_at' => '2024-06-15 00:00:00',
+            ]);
+        }
+        for ($i = 1; $i <= 10; $i++) {
+            Asset::withoutGlobalScope('tenant')->create([
+                'company_id' => $this->company->id,
+                'public_id' => sprintf('FA-Q-B%02d', $i),
+                'name' => "Tech B {$i}",
+                'category' => 'tech',
+                'branch_id' => $this->branchB->id,
+                'cost' => $i === 1 ? 0 : 20000,
+                'original_value_documented' => $i !== 1,
+                'book_value' => 15000,
+                'useful_life_months' => 48,
+                'case_type' => 'branch_upload',
+                'status' => 'pending_accountant',
+                'purchased_at' => '2025-02-10 00:00:00',
+            ]);
+        }
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'FA-Q-OOS',
+            'name' => 'Out Of Scope Kitchen',
+            'category' => 'kitchen',
+            'branch_id' => $outOfScopeBranch->id,
+            'cost' => 99900,
+            'original_value_documented' => true,
+            'book_value' => 99900,
+            'useful_life_months' => 60,
+            'case_type' => 'acc_register',
+            'status' => 'active',
+            'purchased_at' => '2024-06-15 00:00:00',
+        ]);
+
+        // Category=kitchen matches both 'kitchen' and 'معدات مطبخ', excludes out-of-scope
+        $kitchenRes = $this->actingAs($accountant, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?category=kitchen&page=1&pageSize=20')
+            ->assertOk();
+        $this->assertSame(12, $kitchenRes->json('meta.total'));
+        $this->assertCount(12, $kitchenRes->json('data'));
+
+        // Brand + branch + status + year combination
+        $comboRes = $this->actingAs($accountant, 'sanctum')
+            ->getJson("/api/v1/accountant/assets?brandId={$brand2->id}&branchId={$this->branchB->id}&status=pending_accountant&year=2025&page=1&pageSize=5")
+            ->assertOk();
+        $this->assertSame(10, $comboRes->json('meta.total'));
+        $this->assertCount(5, $comboRes->json('data'));
+
+        // meta.branchReport reflects all 10 matching records in branchB (9 * 20000 = 180000), not just the 5 on page 1
+        $branchBReport = collect($comboRes->json('meta.branchReport'))->firstWhere('branchId', $this->branchB->id);
+        $this->assertNotNull($branchBReport);
+        $this->assertSame(10, $branchBReport['count']);
+        $this->assertSame(180000, $branchBReport['totalCostHalalas']);
+        $this->assertSame(150000, $branchBReport['totalBookHalalas']);
+
+        // meta.brands includes only authorized brands
+        $brandIds = collect($comboRes->json('meta.brands'))->pluck('id')->all();
+        $this->assertContains((string) $brand1->id, $brandIds);
+        $this->assertContains((string) $brand2->id, $brandIds);
     }
 }

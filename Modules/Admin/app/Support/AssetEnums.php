@@ -77,6 +77,37 @@ final class AssetEnums
         return trim($label);
     }
 
+    /**
+     * All stored category values that correspond to a filter input (canonical key,
+     * Arabic label, English aliases, and the raw input itself for legacy rows).
+     *
+     * @return array<int, string>
+     */
+    public static function categoryQueryValues(string $category): array
+    {
+        $raw = trim($category);
+        if ($raw === '') {
+            return [];
+        }
+
+        $canonical = self::canonicalCategory($raw);
+        $values = [$raw];
+
+        if ($canonical !== null) {
+            $values[] = $canonical;
+            if (isset(self::CATEGORIES[$canonical])) {
+                $values[] = self::CATEGORIES[$canonical]['labelAr'];
+                foreach (self::CATEGORY_ALIASES as $alias => $target) {
+                    if ($target === $canonical) {
+                        $values[] = $alias;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($values));
+    }
+
     /** The conversion wizard's «العمر الإنتاجي» dropdown: 2–7 years. */
     public const USEFUL_LIFE_MONTHS = [24, 36, 48, 60, 72, 84];
 

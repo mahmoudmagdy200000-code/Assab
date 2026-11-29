@@ -376,6 +376,18 @@ class AccountantCompanyController extends AsabController
                     ->lockForUpdate()
                     ->findOrFail($id);
 
+                if (array_key_exists('branch_id', $patch)
+                    && (string) $patch['branch_id'] !== (string) $asset->branch_id
+                    && in_array($asset->status, ['pending_branch', 'pending_accountant'], true)) {
+                    throw new AsabException(
+                        'INVALID_STATUS_TRANSITION',
+                        'Cannot reassign branch while asset registration or receipt is pending (FR-06).',
+                        'لا يمكن تغيير فرع الأصل أثناء انتظار الاستلام أو التأكيد.',
+                        422,
+                        ['status' => $asset->status, 'branchId' => $asset->branch_id, 'targetBranchId' => $patch['branch_id']],
+                    );
+                }
+
                 if (array_key_exists('status', $patch)) {
                     $target = $patch['status'];
                     if ($target !== $asset->status) {
@@ -396,6 +408,9 @@ class AccountantCompanyController extends AsabController
                                 422,
                                 ['status' => $asset->status, 'target' => $target],
                             );
+                        }
+                        if ($asset->status === 'pending_accountant' && $target === 'confirmed') {
+                            $asset->assertHasVerifiedBranchReceiptForConfirmation();
                         }
                         if (in_array($target, ['pending_branch', 'pending_accountant'], true)) {
                             throw new AsabException(

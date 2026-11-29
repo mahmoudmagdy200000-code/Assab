@@ -34,9 +34,11 @@ class AssetController extends AsabController
         return $this->run(function () use ($request) {
             $request->validate([
                 'search' => 'sometimes|string|max:120',
-                'category' => 'sometimes|string|max:32',
+                'category' => 'sometimes|string|max:64',
                 'status' => 'sometimes|string|max:24',
                 'branchId' => 'sometimes|string',
+                'brandId' => 'sometimes|string',
+                'year' => 'sometimes|integer|min:1900|max:2100',
                 'page' => 'sometimes|integer|min:1',
                 'pageSize' => 'sometimes|integer|min:1|max:100',
             ]);
@@ -46,16 +48,35 @@ class AssetController extends AsabController
                 $q->where('status', $status);
             }
             if (($category = $request->query('category')) && $category !== 'all') {
-                $q->where('category', $category);
+                $categoryValues = AssetEnums::categoryQueryValues((string) $category);
+                if ($categoryValues !== []) {
+                    $q->whereIn('category', $categoryValues);
+                }
             }
-            if ($branch = $request->query('branchId')) {
+            if (($brandId = $request->query('brandId')) && $brandId !== 'all') {
+                $brandBranchIds = \Modules\Branch\Models\Branch::query()
+                    ->where('asab_brand_id', $brandId)
+                    ->pluck('id')
+                    ->all();
+                $q->whereIn('branch_id', $brandBranchIds ?: ['__none__']);
+            }
+            if (($branch = $request->query('branchId')) && $branch !== 'all') {
                 $q->where('branch_id', $branch);
+            }
+            if ($year = $request->query('year')) {
+                $yearInt = (int) $year;
+                $q->where(function ($w) use ($yearInt) {
+                    $w->whereYear('purchased_at', $yearInt)
+                        ->orWhere(fn ($n) => $n->whereNull('purchased_at')->whereYear('created_at', $yearInt));
+                });
             }
             if ($search = $request->query('search')) {
                 $q->where(fn ($w) => $w->where('name', 'like', "%{$search}%")
                     ->orWhere('public_id', 'like', "%{$search}%")
                     ->orWhere('custodian', 'like', "%{$search}%"));
             }
+
+            $branchReport = $this->branchReport(clone $q);
 
             $p = $q->orderByDesc('created_at')->paginate(
                 min((int) $request->query('pageSize', 20), 100), ['*'], 'page', (int) $request->query('page', 1),
@@ -67,6 +88,8 @@ class AssetController extends AsabController
                 'summary' => $this->summary(),
                 'drafts' => $this->visibleDrafts($request)->map([$this->drafts, 'present'])->all(),
                 'branches' => $this->assignedBranchesList($request),
+                'brands' => $this->assignedBrandsList($request),
+                'branchReport' => $branchReport,
             ]);
         });
     }
@@ -156,6 +179,8 @@ class AssetController extends AsabController
                     );
                 }
 
+                $asset->assertHasVerifiedBranchReceiptForConfirmation();
+
                 $asset->update(['status' => 'confirmed']);
 
                 return $asset->fresh();
@@ -205,7 +230,7 @@ class AssetController extends AsabController
         }
     }
 
-    /** @return array<int, array{id: string, name: string}> */
+    /** @return array<int, array{id: string, name: string, brandId: ?string}> */
     private function assignedBranchesList(Request $request): array
     {
         $branchIds = app(\Modules\Admin\Services\TenantBranchResolver::class)
@@ -218,9 +243,62 @@ class AssetController extends AsabController
             $query->where('asab_company_id', $companyId);
         }
 
-        return $query->get(['id', 'name'])
+        return $query->get(['id', 'name', 'asab_brand_id'])
+            ->map(fn ($b) => [
+                'id' => (string) $b->id,
+                'name' => (string) $b->name,
+                'brandId' => $b->asab_brand_id ? (string) $b->asab_brand_id : null,
+            ])
+            ->all();
+    }
+
+    /** @return array<int, array{id: string, name: string}> */
+    private function assignedBrandsList(Request $request): array
+    {
+        $brandIds = collect($this->assignedBranchesList($request))
+            ->pluck('brandId')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($brandIds === []) {
+            return [];
+        }
+
+        return \Modules\Admin\Models\AsabBrand::query()
+            ->whereIn('id', $brandIds)
+            ->orderBy('name')
+            ->get(['id', 'name'])
             ->map(fn ($b) => ['id' => (string) $b->id, 'name' => (string) $b->name])
             ->all();
+    }
+
+    /**
+     * Authoritative scoped counts and totals per branch across all matching records.
+     *
+     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: int, totalBookHalalas: int}>
+     */
+    private function branchReport(\Illuminate\Database\Eloquent\Builder $query): array
+    {
+        $rows = $query->selectRaw(
+            'branch_id, COUNT(*) as cnt, COALESCE(SUM(CASE WHEN original_value_documented = 1 THEN cost ELSE 0 END), 0) as total_cost, COALESCE(SUM(book_value), 0) as total_book',
+        )
+            ->groupBy('branch_id')
+            ->get();
+
+        $branchIds = $rows->pluck('branch_id')->filter()->unique()->all();
+        $names = $branchIds !== []
+            ? \Modules\Branch\Models\Branch::whereIn('id', $branchIds)->pluck('name', 'id')->all()
+            : [];
+
+        return $rows->map(fn ($row) => [
+            'branchId' => $row->branch_id ? (string) $row->branch_id : null,
+            'branchName' => $row->branch_id ? (string) ($names[$row->branch_id] ?? $row->branch_id) : 'غير معين لفرع',
+            'count' => (int) $row->cnt,
+            'totalCostHalalas' => (int) $row->total_cost,
+            'totalBookHalalas' => (int) $row->total_book,
+        ])->values()->all();
     }
 
     /** @return array<string, int> the register's KPI tiles */

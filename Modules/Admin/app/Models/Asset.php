@@ -32,4 +32,42 @@ class Asset extends Model
         'qty_problem' => 'integer',
         'received_at' => 'datetime',
     ];
+
+    /**
+     * Ensure finance-origin assets have a persisted branch receipt relationship
+     * before administrative confirmation (FR-06). Branch-origin uploads skip this check.
+     */
+    public function assertHasVerifiedBranchReceiptForConfirmation(): void
+    {
+        if (in_array($this->case_type, ['branch_upload', 'brand_upload'], true)) {
+            return;
+        }
+
+        $hasReceivedPending = \Modules\FixedAssets\Models\PendingReceipt::query()
+            ->where('asab_asset_id', $this->id)
+            ->where('status', 'received')
+            ->whereNotNull('received_at')
+            ->exists();
+
+        $hasReceiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
+            ->whereHas('pendingReceipt', fn ($q) => $q
+                ->where('asab_asset_id', $this->id)
+                ->where('status', 'received')
+                ->whereNotNull('received_at'))
+            ->exists();
+
+        $hasFixedAsset = \Modules\FixedAssets\Models\FixedAsset::query()
+            ->where('asab_asset_id', $this->id)
+            ->exists();
+
+        if (! $hasReceivedPending || ! $hasReceiveItem || ! $hasFixedAsset || $this->received_by_id === null || $this->received_at === null) {
+            throw new \Modules\Admin\Exceptions\AsabException(
+                'RECEIPT_VERIFICATION_REQUIRED',
+                'Finance-origin asset cannot be confirmed without a verified branch receipt record (FR-06).',
+                'لا يمكن تأكيد أصل مسجل من المالية بدون سجل استلام فعلي موثق من الفرع.',
+                422,
+                ['assetId' => $this->id, 'status' => $this->status, 'caseType' => $this->case_type],
+            );
+        }
+    }
 }
