@@ -5,6 +5,8 @@ namespace Modules\Admin\Http\Controllers\Accountant;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetDraft;
@@ -64,6 +66,7 @@ class AssetController extends AsabController
             return $this->paginated($p, array_map([$this, 'present'], $p->items()), [
                 'summary' => $this->summary(),
                 'drafts' => $this->visibleDrafts($request)->map([$this->drafts, 'present'])->all(),
+                'branches' => $this->assignedBranchesList($request),
             ]);
         });
     }
@@ -71,6 +74,7 @@ class AssetController extends AsabController
     public function store(Request $request, RealtimeBroadcaster $rt): JsonResponse
     {
         return $this->run(function () use ($request, $rt) {
+            $this->assertCanWriteAssets();
             $data = $request->validate([
                 'name' => 'required|string|max:200',
                 'category' => 'required|string|max:32',
@@ -121,8 +125,29 @@ class AssetController extends AsabController
     public function confirm(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
-            $asset->update(['status' => 'confirmed']);
+            $this->assertCanWriteAssets();
+
+            $asset = DB::transaction(function () use ($id) {
+                $asset = $this->scopeToAssignedBranches(Asset::query())->lockForUpdate()->findOrFail($id);
+
+                if ($asset->status === 'confirmed') {
+                    return $asset;
+                }
+
+                if ($asset->status !== 'pending_accountant') {
+                    throw new AsabException(
+                        'INVALID_STATUS_TRANSITION',
+                        'Asset must be received by the branch before accountant confirmation.',
+                        'يجب استلام الأصل من الفرع أولاً قبل التأكيد الإداري.',
+                        422,
+                        ['status' => $asset->status],
+                    );
+                }
+
+                $asset->update(['status' => 'confirmed']);
+
+                return $asset->fresh();
+            });
 
             return $this->ok($this->present($asset));
         });
@@ -138,6 +163,7 @@ class AssetController extends AsabController
     public function confirmDraft(Request $request, string $draftId): JsonResponse
     {
         return $this->run(function () use ($request, $draftId) {
+            $this->assertCanWriteAssets();
             $created = $this->drafts->confirm($this->findDraft($request, $draftId));
 
             return $this->created(['createdAssets' => array_map([$this, 'present'], $created)]);
@@ -147,10 +173,42 @@ class AssetController extends AsabController
     public function discardDraft(Request $request, string $draftId): JsonResponse
     {
         return $this->run(function () use ($request, $draftId) {
+            $this->assertCanWriteAssets();
             $this->drafts->discard($this->findDraft($request, $draftId));
 
             return $this->noContent();
         });
+    }
+
+    private function assertCanWriteAssets(): void
+    {
+        $ctx = app(\Modules\Admin\Support\TenantContext::class);
+        if ($ctx->roleKey === 'head' && ! $ctx->isAdmin) {
+            throw new AsabException(
+                'ROLE_FORBIDDEN',
+                'Head accountant has read-only access to fixed assets.',
+                'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                403,
+            );
+        }
+    }
+
+    /** @return array<int, array{id: string, name: string}> */
+    private function assignedBranchesList(Request $request): array
+    {
+        $branchIds = app(\Modules\Admin\Services\TenantBranchResolver::class)
+            ->legacyBranchIds(app(\Modules\Admin\Support\TenantContext::class));
+
+        $query = \Modules\Branch\Models\Branch::query()->orderBy('name');
+        if ($branchIds !== null) {
+            $query->whereIn('id', $branchIds);
+        } elseif ($companyId = $request->user()?->company_id) {
+            $query->where('asab_company_id', $companyId);
+        }
+
+        return $query->get(['id', 'name'])
+            ->map(fn ($b) => ['id' => (string) $b->id, 'name' => (string) $b->name])
+            ->all();
     }
 
     /** @return array<string, int> the register's KPI tiles */
@@ -247,14 +305,18 @@ class AssetController extends AsabController
             // `cost` verbatim, so the cost column rendered 100× too large beside
             // a correct book value (which does have its halalas alias).
             'costHalalas' => $cost,
+            'originalValueHalalas' => $a->cost !== null ? (int) $a->cost : null,
             'bookValue' => $a->book_value,
             'bookValueHalalas' => $a->book_value,
             'usefulLifeMonths' => $a->useful_life_months,
+            'caseType' => $a->case_type,
             'status' => $a->status,
             'statusLabelAr' => AssetEnums::statusLabelAr($a->status),
             'invNum' => $a->inv_num,
             'serial' => $a->serial,
             'purchaseDate' => optional($a->purchased_at)->toIso8601String(),
+            'receivedById' => $a->received_by_id,
+            'receivedAt' => optional($a->received_at)->toIso8601String(),
             'custodian' => $a->custodian,
             'notes' => $a->notes,
         ];

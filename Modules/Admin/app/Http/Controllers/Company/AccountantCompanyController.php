@@ -337,6 +337,15 @@ class AccountantCompanyController extends AsabController
     public function updateAsset(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
+            $ctx = app(\Modules\Admin\Support\TenantContext::class);
+            if ($ctx->roleKey === 'head' && ! $ctx->isAdmin) {
+                throw new AsabException(
+                    'ROLE_FORBIDDEN',
+                    'Head accountant has read-only access to fixed assets.',
+                    'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                    403,
+                );
+            }
             $asset = $this->scopeToAssignedBranches(Asset::whereIn('company_id', $this->tenantCompanyIdsFor($request->user())))->findOrFail($id);
             $data = $request->validate([
                 'name' => 'sometimes|string|max:200', 'category' => 'sometimes|string|max:32', 'custodian' => 'sometimes|nullable|string|max:200',

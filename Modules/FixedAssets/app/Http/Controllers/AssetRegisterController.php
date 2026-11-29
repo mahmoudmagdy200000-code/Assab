@@ -5,7 +5,19 @@ namespace Modules\FixedAssets\Http\Controllers;
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\Asset;
+use Modules\Admin\Services\AssetSequence;
+use Modules\Branch\Models\Branch;
+use Modules\BranchManagers\Models\BranchManager;
+use Modules\FixedAssets\Enums\AssetStatus;
+use Modules\FixedAssets\Models\AssetType;
+use Modules\FixedAssets\Models\AssetZone;
+use Modules\FixedAssets\Models\Attachment;
+use Modules\FixedAssets\Models\FixedAsset;
 
 /**
  * Mobile register of the DASHBOARD-owned assets of the manager's branch
@@ -56,5 +68,182 @@ class AssetRegisterController extends BaseController
         ]);
 
         return $this->paginatedResponse($assets, 'Branch asset register retrieved successfully');
+    }
+
+    /**
+     * Branch Manager submission of an existing branch asset with photo + invoice
+     * evidence (FA-11). Creates asab_assets in pending_accountant + FixedAsset +
+     * 2 attachments so the assigned Accountant can review and confirm.
+     */
+    public function store(Request $request): JsonResponse
+    {
+        /** @var BranchManager|null $manager */
+        $manager = auth()->user();
+        if (! $manager || ! $manager->branch_id) {
+            return $this->errorResponse('Branch not assigned', 400);
+        }
+
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:200'],
+            'category' => ['nullable', 'string', 'max:32'],
+            'assignedZoneId' => ['nullable', 'uuid'],
+            'assetTypeId' => ['nullable', 'uuid'],
+            'costHalalas' => ['nullable', 'integer', 'min:0'],
+            'cost' => ['nullable', 'numeric', 'min:0'],
+            'invNum' => ['nullable', 'string', 'max:64'],
+            'serial' => ['nullable', 'string', 'max:64'],
+            'notes' => ['nullable', 'string', 'max:1000'],
+            'assetImage' => ['required', 'file', 'image', 'max:10240'],
+            'invoiceImage' => ['required', 'file', 'mimes:jpg,jpeg,png,webp,pdf', 'max:10240'],
+        ]);
+
+        if (! empty($data['assignedZoneId'])) {
+            $zoneOk = AssetZone::query()
+                ->where('id', $data['assignedZoneId'])
+                ->where('branch_id', $manager->branch_id)
+                ->where('is_active', true)
+                ->exists();
+            if (! $zoneOk) {
+                return $this->errorResponse('Selected zone is not valid for this branch.', 422);
+            }
+        }
+
+        if (! empty($data['assetTypeId'])) {
+            $typeOk = AssetType::query()
+                ->where('id', $data['assetTypeId'])
+                ->where('is_active', true)
+                ->exists();
+            if (! $typeOk) {
+                return $this->errorResponse('Selected asset type is not valid.', 422);
+            }
+        }
+
+        $companyId = $this->resolveBranchCompanyId($manager->branch_id);
+        if ($companyId === null) {
+            return $this->errorResponse('Branch is not linked to a company.', 422);
+        }
+
+        $costHalalas = array_key_exists('costHalalas', $data) && $data['costHalalas'] !== null
+            ? (int) $data['costHalalas']
+            : (array_key_exists('cost', $data) && $data['cost'] !== null ? (int) round(((float) $data['cost']) * 100) : 0);
+
+        $storedPaths = [];
+        try {
+            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, &$storedPaths) {
+                $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/branch-uploads', 'public');
+                $storedPaths[] = $assetPhotoPath;
+                $invoicePath = $request->file('invoiceImage')->store('fixed-assets/branch-uploads', 'public');
+                $storedPaths[] = $invoicePath;
+
+                $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::withoutGlobalScope('tenant')->create([
+                    'company_id' => $companyId,
+                    'public_id' => $publicId,
+                    'name' => $data['name'],
+                    'category' => $data['category'] ?? 'other',
+                    'branch_id' => $manager->branch_id,
+                    'cost' => $costHalalas,
+                    'book_value' => $costHalalas,
+                    'useful_life_months' => 60,
+                    'case_type' => 'branch_upload',
+                    'status' => 'pending_accountant',
+                    'inv_num' => $data['invNum'] ?? null,
+                    'serial' => $data['serial'] ?? null,
+                    'submitted_by_id' => $manager->id,
+                    'received_by_id' => $manager->id,
+                    'received_at' => now(),
+                    'custodian' => $manager->name ?? null,
+                    'notes' => $data['notes'] ?? null,
+                    'purchased_at' => now(),
+                ]));
+
+                $fixedAsset = FixedAsset::create([
+                    'name' => $asset->name,
+                    'code' => $asset->public_id,
+                    'image' => $assetPhotoPath,
+                    'branch_id' => $manager->branch_id,
+                    'zone_id' => $data['assignedZoneId'] ?? null,
+                    'asset_type_id' => $data['assetTypeId'] ?? null,
+                    'assigned_to_type' => BranchManager::class,
+                    'assigned_to_id' => $manager->id,
+                    'status' => AssetStatus::EXCELLENT,
+                    'value' => round($costHalalas / 100, 2),
+                    'acquired_at' => now(),
+                    'custody_started_at' => now(),
+                    'last_updated_at' => now(),
+                ]);
+
+                $assetFile = $request->file('assetImage');
+                $invoiceFile = $request->file('invoiceImage');
+
+                Attachment::create([
+                    'attachable_type' => FixedAsset::class,
+                    'attachable_id' => $fixedAsset->id,
+                    'kind' => 'asset_photo',
+                    'file_name' => $assetFile->getClientOriginalName(),
+                    'file_type' => $assetFile->getClientMimeType(),
+                    'file_size' => $assetFile->getSize(),
+                    'path' => $assetPhotoPath,
+                    'uploaded_by_id' => $manager->id,
+                    'uploaded_at' => now(),
+                ]);
+
+                Attachment::create([
+                    'attachable_type' => FixedAsset::class,
+                    'attachable_id' => $fixedAsset->id,
+                    'kind' => 'invoice',
+                    'file_name' => $invoiceFile->getClientOriginalName(),
+                    'file_type' => $invoiceFile->getClientMimeType(),
+                    'file_size' => $invoiceFile->getSize(),
+                    'path' => $invoicePath,
+                    'uploaded_by_id' => $manager->id,
+                    'uploaded_at' => now(),
+                ]);
+
+                return [
+                    'id' => $asset->id,
+                    'publicId' => $asset->public_id,
+                    'fixedAssetId' => $fixedAsset->id,
+                    'status' => $asset->status,
+                    'caseType' => $asset->case_type,
+                    'costHalalas' => $costHalalas,
+                    'attachments' => [
+                        ['kind' => 'asset_photo', 'path' => $assetPhotoPath],
+                        ['kind' => 'invoice', 'path' => $invoicePath],
+                    ],
+                ];
+            });
+        } catch (\Throwable $e) {
+            foreach ($storedPaths as $p) {
+                if ($p) {
+                    Storage::disk('public')->delete($p);
+                }
+            }
+            throw $e;
+        }
+
+        return $this->createdResponse($result, 'Branch asset submitted for accountant review');
+    }
+
+    private function resolveBranchCompanyId(string $branchId): ?string
+    {
+        $branch = Branch::query()->find($branchId);
+        if (! $branch) {
+            return null;
+        }
+        if ($branch->asab_company_id) {
+            return (string) $branch->asab_company_id;
+        }
+        if ($branch->asab_restaurant_id) {
+            return AsabRestaurant::withoutGlobalScope('tenant')
+                ->whereKey($branch->asab_restaurant_id)
+                ->value('company_id');
+        }
+        if ($branch->asab_brand_id) {
+            return AsabBrand::withoutGlobalScope('tenant')
+                ->whereKey($branch->asab_brand_id)
+                ->value('company_id');
+        }
+
+        return null;
     }
 }

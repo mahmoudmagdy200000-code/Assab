@@ -82,12 +82,22 @@ class ReceiveAssetsController extends BaseController
                 report($e);
                 $errors[] = ['assetId' => $assetId, 'message' => 'Could not save the receipt — check that the selected zone and asset type exist.'];
             } catch (\RuntimeException $e) {
-                $errors[] = ['assetId' => $assetId, 'message' => $e->getMessage()];
+                $errors[] = [
+                    'assetId' => $assetId,
+                    'message' => $e->getMessage(),
+                    'code' => $e->getCode() === 409 ? 409 : 422,
+                ];
             }
         }
 
         if ($errors !== [] && $results === []) {
-            return $this->errorResponse('Failed to receive assets', 422, $errors);
+            $status = collect($errors)->contains(fn ($err) => ($err['code'] ?? 422) === 409) ? 409 : 422;
+
+            return $this->errorResponse(
+                $status === 409 ? 'Receipt conflict' : 'Failed to receive assets',
+                $status,
+                $errors,
+            );
         }
 
         return $this->createdResponse([

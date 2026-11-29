@@ -12,6 +12,8 @@ use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
+use Modules\FixedAssets\Models\AssetType;
+use Modules\FixedAssets\Models\AssetZone;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\ReceiveItem;
@@ -206,6 +208,8 @@ class ReceiveAssetsService
 
         try {
             return DB::transaction(function () use ($requestId, $type, $itemPayload, $manager) {
+                $this->assertValidZoneAndType($itemPayload, $manager->branch_id);
+
                 $incoming = $this->findIncoming($requestId, $manager->branch_id);
 
                 return $incoming['type'] === 'transfer'
@@ -223,8 +227,56 @@ class ReceiveAssetsService
         }
     }
 
+    private function assertValidZoneAndType(array $itemPayload, string $branchId): void
+    {
+        $zoneId = (string) ($itemPayload['assignedZoneId'] ?? '');
+        $typeId = (string) ($itemPayload['assetTypeId'] ?? '');
+
+        $zoneValid = AssetZone::query()
+            ->where('id', $zoneId)
+            ->where('branch_id', $branchId)
+            ->where('is_active', true)
+            ->exists();
+
+        if (! $zoneValid) {
+            throw new \RuntimeException('Selected zone is not valid for this branch.', 422);
+        }
+
+        $typeValid = AssetType::query()
+            ->where('id', $typeId)
+            ->where('is_active', true)
+            ->exists();
+
+        if (! $typeValid) {
+            throw new \RuntimeException('Selected asset type is not valid.', 422);
+        }
+    }
+
     private function confirmPending(PendingReceipt $pending, string $type, array $itemPayload, BranchManager $manager): array
     {
+        /** @var PendingReceipt $locked */
+        $locked = PendingReceipt::query()
+            ->where('id', $pending->id)
+            ->where('recipient_branch_id', $manager->branch_id)
+            ->lockForUpdate()
+            ->firstOrFail();
+
+        if ($locked->status === 'received' || $locked->received_at !== null) {
+            $existingItem = ReceiveItem::query()
+                ->where('pending_receipt_id', $locked->id)
+                ->first();
+
+            if ($existingItem !== null && $this->payloadMatchesReceiveItem($itemPayload, $existingItem)) {
+                return [
+                    'session_id' => (string) $existingItem->receive_session_id,
+                    'received_count' => 1,
+                    'idempotent_replay' => true,
+                ];
+            }
+
+            throw new \RuntimeException('Pending receipt has already been received with different details.', 409);
+        }
+
         $session = ReceiveSession::create([
             'recipient_branch_id' => $manager->branch_id,
             'received_by_id' => $manager->id,
@@ -234,25 +286,38 @@ class ReceiveAssetsService
 
         $imagePath = $this->storeImage($itemPayload['image'] ?? null);
 
+        $asabAsset = $locked->asab_asset_id !== null
+            ? \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')->find($locked->asab_asset_id)
+            : null;
+
+        $documentedValueSar = $asabAsset !== null && $asabAsset->cost !== null
+            ? round(((int) $asabAsset->cost) / 100, 2)
+            : 0;
+
+        $preferredCode = trim((string) $locked->asset_code);
+        $assetCode = ($preferredCode !== '' && ! FixedAsset::where('code', $preferredCode)->exists())
+            ? $preferredCode
+            : ($preferredCode !== '' ? $preferredCode.'-'.Str::upper(Str::random(4)) : 'FA-'.Str::upper(Str::random(6)));
+
         $fixedAsset = FixedAsset::create([
-            'name' => $pending->asset_name,
-            'code' => $pending->asset_code.'-'.Str::upper(Str::random(4)),
-            'image' => $imagePath ?? $pending->asset_image,
+            'name' => $locked->asset_name,
+            'code' => $assetCode,
+            'image' => $imagePath ?? $locked->asset_image,
             'branch_id' => $manager->branch_id,
             'zone_id' => $itemPayload['assignedZoneId'],
             'asset_type_id' => $itemPayload['assetTypeId'],
             'assigned_to_type' => BranchManager::class,
             'assigned_to_id' => $manager->id,
             'status' => $this->resolveStatusFromCounts($itemPayload),
-            'value' => 0,
-            'acquired_at' => now(),
+            'value' => $documentedValueSar,
+            'acquired_at' => $asabAsset?->purchased_at ?? now(),
             'custody_started_at' => now(),
             'last_updated_at' => now(),
         ]);
 
         ReceiveItem::create([
             'receive_session_id' => $session->id,
-            'pending_receipt_id' => $pending->id,
+            'pending_receipt_id' => $locked->id,
             'fixed_asset_id' => $fixedAsset->id,
             'assigned_zone_id' => $itemPayload['assignedZoneId'],
             'asset_type_id' => $itemPayload['assetTypeId'],
@@ -263,7 +328,7 @@ class ReceiveAssetsService
             'image_path' => $imagePath,
         ]);
 
-        $pending->update([
+        $locked->update([
             'status' => 'received',
             'received_at' => now(),
         ]);
@@ -271,9 +336,10 @@ class ReceiveAssetsService
         // Close the loop with the dashboard: stamp the asab_assets row so the
         // accountant's register flips to pending_accountant with the receiver
         // recorded. withoutGlobalScope: mobile requests carry no asab tenant.
-        if ($pending->asab_asset_id !== null) {
+        if ($locked->asab_asset_id !== null) {
             \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
-                ->whereKey($pending->asab_asset_id)
+                ->whereKey($locked->asab_asset_id)
+                ->where('status', 'pending_branch')
                 ->update([
                     'status' => 'pending_accountant',
                     'received_by_id' => $manager->id,
@@ -292,6 +358,16 @@ class ReceiveAssetsService
             'session_id' => (string) $session->id,
             'received_count' => 1,
         ];
+    }
+
+    private function payloadMatchesReceiveItem(array $payload, ReceiveItem $item): bool
+    {
+        return (string) ($payload['assignedZoneId'] ?? '') === (string) $item->assigned_zone_id
+            && (string) ($payload['assetTypeId'] ?? '') === (string) $item->asset_type_id
+            && (int) ($payload['assetCount'] ?? 0) === (int) $item->asset_count
+            && (int) ($payload['excellentCount'] ?? 0) === (int) $item->excellent_count
+            && (int) ($payload['needAttentionCount'] ?? 0) === (int) $item->need_attention_count
+            && (int) ($payload['problemCount'] ?? 0) === (int) $item->problem_count;
     }
 
     private function confirmTransfer(TransferDisposalItem $item, string $type, array $itemPayload, BranchManager $manager): array

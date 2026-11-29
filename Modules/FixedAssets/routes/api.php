@@ -42,6 +42,8 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
         // — literal route, declared before the assets/{assetId} wildcard.
         Route::get('register', [\Modules\FixedAssets\Http\Controllers\AssetRegisterController::class, 'index'])
             ->name('register');
+        Route::post('register', [\Modules\FixedAssets\Http\Controllers\AssetRegisterController::class, 'store'])
+            ->name('register.store');
 
         Route::get('assets/{assetId}', [AssetController::class, 'show'])
             ->name('assets.show');

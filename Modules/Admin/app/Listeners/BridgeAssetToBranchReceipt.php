@@ -2,6 +2,7 @@
 
 namespace Modules\Admin\Listeners;
 
+use Illuminate\Support\Facades\DB;
 use Modules\Admin\Events\AssetAssignedToBranch;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\Notification\Contracts\NotificationServiceInterface;
@@ -30,21 +31,33 @@ class BridgeAssetToBranchReceipt
         }
 
         try {
-            // Keyed on asab_asset_id — idempotent under retries/re-dispatch.
-            $receipt = PendingReceipt::updateOrCreate(
-                ['asab_asset_id' => $asset->id],
-                [
+            $created = DB::transaction(function () use ($asset) {
+                $existing = PendingReceipt::query()
+                    ->where('asab_asset_id', $asset->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existing !== null) {
+                    return null;
+                }
+
+                return PendingReceipt::create([
+                    'asab_asset_id' => $asset->id,
                     'asset_name' => $asset->name,
                     'asset_code' => $asset->public_id,
                     'recipient_branch_id' => $asset->branch_id,
                     'source' => 'finance',
                     'status' => 'pending',
-                ],
-            );
+                ]);
+            });
+
+            if ($created === null) {
+                return;
+            }
 
             $this->notifications->sendToRole('branch_manager', NotificationType::ASSET_RECEIVE_REQUESTED, [
                 'asab_asset_id' => $asset->id,
-                'pending_receipt_id' => $receipt->id,
+                'pending_receipt_id' => $created->id,
                 'branch_id' => $asset->branch_id,
                 'asset_name' => $asset->name,
                 'public_id' => $asset->public_id,
