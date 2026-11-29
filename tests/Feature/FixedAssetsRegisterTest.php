@@ -8,6 +8,7 @@ use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\Asset;
+use Modules\Admin\Models\Employee;
 use Modules\Admin\Models\AssetDraft;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Operation;
@@ -308,7 +309,7 @@ class FixedAssetsRegisterTest extends TestCase
             ->assertJsonPath('bookValue', 900);
     }
 
-    public function test_a_custodian_can_be_cleared(): void
+    public function test_generic_asset_patch_cannot_change_custody_or_branch(): void
     {
         $asset = Asset::create([
             'company_id' => $this->company->id, 'public_id' => 'FA-0001', 'name' => 'فرن',
@@ -316,8 +317,70 @@ class FixedAssetsRegisterTest extends TestCase
             'book_value' => 1000, 'useful_life_months' => 60, 'status' => 'active', 'custodian' => 'سالم',
         ]);
 
-        $this->acc()->patchJson("/api/v1/company/me/assets/{$asset->id}", ['custodian' => null])
-            ->assertOk()->assertJsonPath('custodian', null);
+        $this->acc()->patchJson("/api/v1/company/me/assets/{$asset->id}", ['custodian' => 'مستخدم آخر'])
+            ->assertStatus(422)->assertJsonPath('error.code', 'TRANSFER_REQUIRED');
+        $this->acc()->patchJson("/api/v1/company/me/assets/{$asset->id}", ['branchId' => $this->branchB->id])
+            ->assertStatus(422)->assertJsonPath('error.code', 'TRANSFER_REQUIRED');
+
+        $this->assertSame('سالم', $asset->fresh()->custodian);
+        $this->assertSame($this->branchA->id, $asset->fresh()->branch_id);
+    }
+
+    public function test_custody_transfer_uses_employee_ids_persists_history_and_is_idempotent(): void
+    {
+        $asset = Asset::create([
+            'company_id' => $this->company->id,
+            'public_id' => 'FA-CUSTODY-1',
+            'name' => 'Asset with same-name employees',
+            'branch_id' => $this->branchA->id,
+            'cost' => 12345,
+            'original_value_documented' => true,
+            'status' => 'confirmed',
+            'custodian' => 'Legacy custodian',
+        ]);
+        $first = Employee::create([
+            'company_id' => $this->company->id, 'branch_id' => $this->branchA->id,
+            'emp_number' => 'CUST-01', 'name' => 'Same Name', 'role' => 'staff', 'status' => 'active',
+        ]);
+        $second = Employee::create([
+            'company_id' => $this->company->id, 'branch_id' => $this->branchA->id,
+            'emp_number' => 'CUST-02', 'name' => 'Same Name', 'role' => 'staff', 'status' => 'active',
+        ]);
+
+        $payload = [
+            'fromEmployeeId' => null,
+            'employeeId' => $second->id,
+            'reason' => 'Shift handover',
+            'requestKey' => 'c772dc9e-2bc0-4eb1-8ae2-99cd63b7849a',
+        ];
+        $this->acc()->postJson("/api/v1/accountant/assets/{$asset->id}/custody-transfer", $payload)
+            ->assertCreated()
+            ->assertJsonPath('toEmployeeId', $second->id)
+            ->assertJsonPath('to', 'Same Name')
+            ->assertJsonPath('from', 'Legacy custodian')
+            ->assertJsonPath('fromBranchId', $this->branchA->id)
+            ->assertJsonPath('toBranchId', $this->branchA->id);
+
+        // A retry with the same command key returns the persisted transfer.
+        $this->acc()->postJson("/api/v1/accountant/assets/{$asset->id}/custody-transfer", $payload)->assertCreated();
+        $this->assertDatabaseCount('asab_asset_custody_transfers', 1);
+        $this->assertSame($second->id, $asset->fresh()->custodian_employee_id);
+        $this->assertSame(12345, $asset->fresh()->cost);
+        $this->assertSame(1, $asset->timelines()->where('event_type', 'transferred')->count());
+
+        $this->acc()->getJson('/api/v1/accountant/assets')
+            ->assertOk()
+            ->assertJsonPath('data.0.history.0.toEmployeeId', $second->id)
+            ->assertJsonPath('data.0.history.0.fromEmployeeId', null);
+
+        // Same display name does not collapse identities; a stale source UUID conflicts.
+        $this->assertNotSame($first->id, $second->id);
+        $this->acc()->postJson("/api/v1/accountant/assets/{$asset->id}/custody-transfer", [
+            'fromEmployeeId' => null,
+            'employeeId' => $first->id,
+            'reason' => 'Stale request',
+            'requestKey' => 'f772dc9e-2bc0-4eb1-8ae2-99cd63b7849a',
+        ])->assertStatus(409)->assertJsonPath('error.code', 'CUSTODY_CHANGED');
     }
 
     // ── T05.8 per-company public id ──────────────────────────────────────────

@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Modules\BranchManagers\Models\BranchManager;
+use Modules\Branch\Models\Branch;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
@@ -49,10 +50,8 @@ class ReceiveAssetsService
         $transfers = TransferDisposalItem::query()
             ->with(['request.branch:id,name', 'asset:id,name,code,image,branch_id'])
             ->whereHas('request', fn ($q) => $q->where('recipient_branch_id', $branchId)
-                ->where('status', '!=', RequestStatus::REJECTED->value))
-            ->where(function ($q) {
-                $q->whereNull('status')->orWhere('status', '!=', RequestStatus::REJECTED->value);
-            })
+                ->where('status', RequestStatus::APPROVED->value))
+            ->where('status', RequestStatus::APPROVED->value)
             ->orderBy('created_at')
             ->get()
             ->filter(fn (TransferDisposalItem $i) => $i->asset && (string) $i->asset->branch_id !== $branchId)
@@ -411,15 +410,40 @@ class ReceiveAssetsService
 
     private function confirmTransfer(TransferDisposalItem $item, string $type, array $itemPayload, BranchManager $manager): array
     {
-        if (! $item->asset) {
+        // Re-read and lock both lifecycle records. The list/details read happens
+        // before this transaction's decisive transition and cannot authorize it.
+        $item = TransferDisposalItem::query()->whereKey($item->id)->lockForUpdate()->firstOrFail();
+        $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->first();
+        $asset = FixedAsset::query()->whereKey($item->asset_id)->lockForUpdate()->first();
+
+        if (! $asset || ! $request) {
             throw new \RuntimeException('Transfer item has no linked asset.');
         }
 
-        $reqStatus = $item->request?->status?->value ?? $item->request?->status ?? null;
+        if ((string) $request->recipient_branch_id !== (string) $manager->branch_id) {
+            throw new \RuntimeException('Only the authorized destination branch may receive this transfer.', 403);
+        }
+
+        $sourceBranch = Branch::query()->find($request->branch_id);
+        $destinationBranch = Branch::query()->find($request->recipient_branch_id);
+        if (! $sourceBranch || ! $destinationBranch
+            || (string) $asset->branch_id !== (string) $request->branch_id
+            || ! $sourceBranch->asab_company_id
+            || ! $sourceBranch->asab_brand_id
+            || (string) $sourceBranch->asab_company_id !== (string) $destinationBranch->asab_company_id
+            || (string) $sourceBranch->asab_brand_id !== (string) $destinationBranch->asab_brand_id) {
+            throw new \RuntimeException('Transfer source, destination, or asset scope is no longer valid.', 409);
+        }
+
+        $reqStatus = $request->status?->value ?? $request->status ?? null;
         $itemStatus = $item->status?->value ?? null;
 
-        if ($reqStatus === RequestStatus::REJECTED->value || $itemStatus === RequestStatus::REJECTED->value) {
-            throw new \RuntimeException('Transfer rejected — cannot receive.');
+        if ($reqStatus !== RequestStatus::APPROVED->value || $itemStatus !== RequestStatus::APPROVED->value) {
+            throw new \RuntimeException('Transfer must complete source, destination, and owner approval before receipt.', 409);
+        }
+
+        if ((string) $asset->branch_id === (string) $manager->branch_id) {
+            throw new \RuntimeException('Transfer has already been received.', 409);
         }
 
         $session = ReceiveSession::create([
@@ -431,7 +455,6 @@ class ReceiveAssetsService
 
         $imagePath = $this->storeImage($itemPayload['image'] ?? null);
 
-        $asset = $item->asset;
         $asset->update([
             'branch_id' => $manager->branch_id,
             'zone_id' => $itemPayload['assignedZoneId'],
@@ -444,10 +467,52 @@ class ReceiveAssetsService
             'image' => $imagePath ?? $asset->image,
         ]);
 
+        // Mirror the approved receipt to the Dashboard's stable ASAB asset row
+        // in this same transaction. Mobile and web must continue to share one
+        // asset identity after a cross-branch move.
+        $asabAssetId = $asset->asab_asset_id;
+        if ($asabAssetId === null) {
+            $receiveItem = ReceiveItem::query()->where('fixed_asset_id', $asset->id)
+                ->whereNotNull('pending_receipt_id')->first();
+            $asabAssetId = $receiveItem?->pendingReceipt?->asab_asset_id;
+        }
+        if ($asabAssetId !== null) {
+            $asabAsset = \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
+                ->whereKey($asabAssetId)->lockForUpdate()->first();
+            if (! $asabAsset || (string) $asabAsset->branch_id !== (string) $request->branch_id
+                || (string) $asabAsset->company_id !== (string) $sourceBranch->asab_company_id) {
+                throw new \RuntimeException('Dashboard asset bridge is missing or outside the approved source scope.', 409);
+            }
+            $previousCustodianId = $asabAsset->custodian_employee_id;
+            $previousCustodianName = $asabAsset->custodian;
+            $asabAsset->update([
+                'branch_id' => $manager->branch_id,
+                'custodian' => $manager->name,
+                'custodian_employee_id' => null,
+            ]);
+            \Modules\Admin\Models\AssetCustodyTransfer::create([
+                'company_id' => $asabAsset->company_id,
+                'asset_id' => $asabAsset->id,
+                'from_employee_id' => $previousCustodianId,
+                'to_employee_id' => null,
+                'from_branch_id' => $request->branch_id,
+                'to_branch_id' => $manager->branch_id,
+                'source_transfer_item_id' => $item->id,
+                'from_name' => $previousCustodianName,
+                'to_name' => $manager->name,
+                'reason' => (string) ($item->transfer_reason ?? 'Approved branch transfer'),
+                'actor_id' => $manager->id,
+                'actor_type' => 'branch_manager',
+                'actor_name' => $manager->name,
+                'request_key' => $item->id,
+                'transferred_at' => now(),
+            ]);
+        }
+
         $item->update([
-            'status' => RequestStatus::PENDING_FINAL_APPROVAL->value,
-            'dest_decided_by_id' => (string) $manager->id,
-            'dest_decided_at' => now(),
+            // Keep the approved terminal item state so a replay cannot create a
+            // second receipt session or move the asset again.
+            'status' => RequestStatus::APPROVED->value,
         ]);
 
         $this->timelineService->log(

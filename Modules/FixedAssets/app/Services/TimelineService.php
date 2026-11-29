@@ -3,7 +3,6 @@
 namespace Modules\FixedAssets\Services;
 
 use Illuminate\Database\Eloquent\Model;
-use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Models\Timeline;
 
@@ -13,7 +12,7 @@ class TimelineService
         Model $subject,
         TimelineEventType $eventType,
         string $name,
-        ?BranchManager $actor = null,
+        ?Model $actor = null,
     ): Timeline {
         return Timeline::create([
             'timelineable_type' => $subject->getMorphClass(),
@@ -21,7 +20,7 @@ class TimelineService
             'event_type' => $eventType->value,
             'name' => $name,
             'actor_image_path' => $actor?->image,
-            'actor_id' => $actor?->id,
+            'actor_id' => $actor?->getKey(),
             'occurred_at' => now(),
         ]);
     }

@@ -451,6 +451,7 @@ Route::prefix('v1')->group(function () {
 
                 Route::get('assets', [AssetController::class, 'index']);
                 Route::post('assets', [AssetController::class, 'store']);
+                Route::post('assets/{id}/custody-transfer', [\Modules\Admin\Http\Controllers\Accountant\AssetCustodyTransferController::class, 'store']);
                 Route::post('assets/{id}/confirm', [AssetController::class, 'confirm']);
                 Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
                 Route::get('assets/{id}/attachments/{attachmentId}/download', [AssetController::class, 'downloadAttachment']);
@@ -885,6 +886,7 @@ Route::prefix('v1')->group(function () {
                     Route::get('assets/export', [CompanyExportController::class, 'assetsExport']);
                     Route::get('assets', [AssetController::class, 'index']);
                     Route::post('assets', [AssetController::class, 'store']);
+                    Route::post('assets/{id}/custody-transfer', [\Modules\Admin\Http\Controllers\Accountant\AssetCustodyTransferController::class, 'store']);
                     Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
                     Route::get('assets/{id}/attachments/{attachmentId}/download', [AssetController::class, 'downloadAttachment']);
                     Route::post('assets/import', [AccountantCompanyController::class, 'importAssets']);

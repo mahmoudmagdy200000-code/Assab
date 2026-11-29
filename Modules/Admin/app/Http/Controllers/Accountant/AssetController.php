@@ -43,7 +43,7 @@ class AssetController extends AsabController
                 'pageSize' => 'sometimes|integer|min:1|max:100',
             ]);
 
-            $q = $this->scopeToAssignedBranches(Asset::query());
+            $q = $this->scopeToAssignedBranches(Asset::query()->with('custodyTransfers'));
             if (($status = $request->query('status')) && $status !== 'all') {
                 $q->where('status', $status);
             }
@@ -503,6 +503,21 @@ class AssetController extends AsabController
             'receivedById' => $a->received_by_id,
             'receivedAt' => optional($a->received_at)->toIso8601String(),
             'custodian' => $a->custodian,
+            'custodianId' => $a->custodian_employee_id,
+            'history' => $a->custodyTransfers
+                ->map(fn ($transfer) => [
+                    'id' => $transfer->id,
+                    'fromEmployeeId' => $transfer->from_employee_id,
+                    'toEmployeeId' => $transfer->to_employee_id,
+                    'fromBranchId' => $transfer->from_branch_id,
+                    'toBranchId' => $transfer->to_branch_id,
+                    'from' => $transfer->from_name,
+                    'to' => $transfer->to_name,
+                    'note' => $transfer->reason,
+                    'by' => $transfer->actor_id,
+                    'actorName' => $transfer->actor_name,
+                    'date' => $transfer->transferred_at?->toIso8601String(),
+                ])->all(),
             'notes' => $a->notes,
         ];
     }

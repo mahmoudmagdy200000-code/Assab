@@ -22,6 +22,8 @@ use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\ReceiveItem;
 use Modules\FixedAssets\Models\ReceiveSession;
+use Modules\FixedAssets\Services\TransferDisposalService;
+use Modules\FixedAssets\Enums\RequestStatus;
 use Tests\TestCase;
 
 class FixedAssetsStage1Test extends TestCase
@@ -57,6 +59,95 @@ class FixedAssetsStage1Test extends TestCase
         $this->zoneA = AssetZone::create(['name' => 'Zone A', 'branch_id' => $this->branchA->id, 'is_active' => true]);
         $this->zoneB = AssetZone::create(['name' => 'Zone B', 'branch_id' => $this->branchB->id, 'is_active' => true]);
         $this->assetType = AssetType::create(['name' => 'Kitchen', 'is_active' => true]);
+    }
+
+    private function transferAsset(): FixedAsset
+    {
+        $brandId = (string) \Illuminate\Support\Str::uuid();
+        $this->branchA->update(['asab_brand_id' => $brandId]);
+        $this->branchB->update(['asab_brand_id' => $brandId]);
+
+        return FixedAsset::create([
+            'name' => 'Transfer test asset',
+            'code' => 'FA-TRANSFER-'.strtoupper(substr((string) \Illuminate\Support\Str::uuid(), 0, 8)),
+            'branch_id' => $this->branchA->id,
+            'zone_id' => $this->zoneA->id,
+            'asset_type_id' => $this->assetType->id,
+            'status' => 'excellent',
+            'value' => '123.45',
+        ]);
+    }
+
+    public function test_transfer_ignores_client_auto_approve_and_starts_pending(): void
+    {
+        $asset = $this->transferAsset();
+
+        $request = app(TransferDisposalService::class)->create([
+            'type' => 'transfer_to_branch',
+            'branchId' => $this->branchB->id,
+            'autoApprove' => true,
+            'assets' => [['assetId' => $asset->id, 'transferReason' => 'Branch relocation']],
+        ], $this->managerA);
+
+        $this->assertSame(RequestStatus::PENDING, $request->fresh()->status);
+        $this->assertFalse($request->fresh()->auto_approve);
+        $this->assertSame(RequestStatus::PENDING, $request->items()->firstOrFail()->status);
+        $this->assertSame($this->branchA->id, $asset->fresh()->branch_id);
+        $this->assertSame('123.45', (string) $asset->fresh()->value);
+
+        try {
+            app(TransferDisposalService::class)->create([
+                'type' => 'transfer_to_branch',
+                'branchId' => $this->branchB->id,
+                'assets' => [['assetId' => $asset->id, 'transferReason' => 'Duplicate submission']],
+            ], $this->managerA);
+            $this->fail('An asset cannot have multiple active transfer requests.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame(409, $e->getCode());
+        }
+    }
+
+    public function test_transfer_requires_company_and_brand_scope_and_source_branch_approval(): void
+    {
+        $asset = $this->transferAsset();
+        $outside = Branch::factory()->create([
+            'asab_company_id' => (string) \Illuminate\Support\Str::uuid(),
+            'asab_brand_id' => $this->branchA->asab_brand_id,
+            'name' => 'Out of scope',
+        ]);
+
+        try {
+            app(TransferDisposalService::class)->create([
+                'type' => 'transfer_to_branch',
+                'branchId' => $outside->id,
+                'assets' => [['assetId' => $asset->id, 'transferReason' => 'Branch relocation']],
+            ], $this->managerA);
+            $this->fail('Out of company destination must be rejected.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame(403, $e->getCode());
+        }
+
+        $request = app(TransferDisposalService::class)->create([
+            'type' => 'transfer_to_branch',
+            'branchId' => $this->branchB->id,
+            'assets' => [['assetId' => $asset->id, 'transferReason' => 'Branch relocation']],
+        ], $this->managerA);
+
+        try {
+            app(TransferDisposalService::class)->approveTransfer((string) $request->id, (string) $this->branchB->id, $this->managerB);
+            $this->fail('Destination actor cannot approve for the source branch.');
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            $this->assertSame(RequestStatus::PENDING, $request->fresh()->status);
+        }
+
+        app(TransferDisposalService::class)->approveTransfer((string) $request->id, (string) $this->branchA->id, $this->managerA);
+
+        try {
+            app(TransferDisposalService::class)->approveTransfer((string) $request->id, (string) $this->branchA->id, $this->managerA);
+            $this->fail('Replay cannot approve a terminal request twice.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame(409, $e->getCode());
+        }
     }
 
     private function userWithRole(string $roleKey, string $scope = 'all', array $branchIds = []): AsabUser

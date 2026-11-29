@@ -6,6 +6,7 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Modules\BranchManagers\Models\BranchManager;
+use Modules\Branch\Models\Branch;
 use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Enums\TransferDirection;
@@ -25,6 +26,19 @@ class TransferDisposalService
     {
         return DB::transaction(function () use ($payload, $manager) {
             $kind = $payload['type'];
+            $recipientBranch = null;
+            if ($kind === TransferDisposalKind::TRANSFER_TO_BRANCH->value) {
+                $sourceBranch = Branch::query()->findOrFail($manager->branch_id);
+                $recipientBranch = Branch::query()->findOrFail($payload['branchId']);
+
+                if ((string) $sourceBranch->id === (string) $recipientBranch->id
+                    || ! $sourceBranch->asab_company_id
+                    || ! $sourceBranch->asab_brand_id
+                    || (string) $sourceBranch->asab_company_id !== (string) $recipientBranch->asab_company_id
+                    || (string) $sourceBranch->asab_brand_id !== (string) $recipientBranch->asab_brand_id) {
+                    throw new \RuntimeException('Transfer destination is outside the source company or brand scope.', 403);
+                }
+            }
 
             $request = TransferDisposalRequest::create([
                 'kind' => $kind,
@@ -33,7 +47,9 @@ class TransferDisposalService
                 'recipient_branch_id' => $kind === TransferDisposalKind::TRANSFER_TO_BRANCH->value
                     ? ($payload['branchId'] ?? null)
                     : null,
-                'auto_approve' => (bool) ($payload['autoApprove'] ?? false),
+                // Approval is a server-side lifecycle decision. The legacy client
+                // flag is accepted for contract compatibility but never trusted.
+                'auto_approve' => false,
                 'disposal_date' => $kind === TransferDisposalKind::DISPOSAL->value
                     ? ($payload['disposalDate'] ?? null)
                     : null,
@@ -46,10 +62,8 @@ class TransferDisposalService
                 'direction' => $kind === TransferDisposalKind::TRANSFER_TO_BRANCH->value
                     ? TransferDirection::TO_BRANCH->value
                     : null,
-                'status' => ($payload['autoApprove'] ?? false)
-                    ? RequestStatus::APPROVED->value
-                    : RequestStatus::PENDING->value,
-                'approved_at' => ($payload['autoApprove'] ?? false) ? now() : null,
+                'status' => RequestStatus::PENDING->value,
+                'approved_at' => null,
             ]);
 
             foreach ((array) ($payload['assets'] ?? []) as $index => $asset) {
@@ -58,14 +72,28 @@ class TransferDisposalService
                     continue;
                 }
 
-                FixedAsset::query()
+                $fixedAsset = FixedAsset::query()
                     ->where('id', $assetId)
                     ->where('branch_id', $manager->branch_id)
+                    ->lockForUpdate()
                     ->firstOrFail();
 
-                $itemStatus = ($payload['autoApprove'] ?? false)
-                    ? RequestStatus::APPROVED->value
-                    : RequestStatus::PENDING->value;
+                if ($kind === TransferDisposalKind::TRANSFER_TO_BRANCH->value) {
+                    $activeTransfer = TransferDisposalItem::query()
+                        ->where('asset_id', $fixedAsset->id)
+                        ->whereHas('request', fn ($q) => $q
+                            ->whereIn('kind', [TransferDisposalKind::TRANSFER_TO_BRANCH->value, TransferDisposalKind::EXTERNAL_TRANSFER->value])
+                            ->whereIn('status', [RequestStatus::PENDING->value, RequestStatus::APPROVED->value]))
+                        ->whereNotIn('status', [RequestStatus::REJECTED->value])
+                        ->lockForUpdate()
+                        ->first();
+
+                    if ($activeTransfer !== null) {
+                        throw new \RuntimeException('Asset already has an active transfer request.', 409);
+                    }
+                }
+
+                $itemStatus = RequestStatus::PENDING->value;
 
                 $item = TransferDisposalItem::create([
                     'request_id' => $request->id,
@@ -160,15 +188,17 @@ class TransferDisposalService
         return DB::transaction(function () use ($requestId, $branchId, $manager) {
             $request = TransferDisposalRequest::query()
                 ->where('id', $requestId)
-                ->where(function ($q) use ($branchId) {
-                    $q->where('branch_id', $branchId)
-                        ->orWhere('recipient_branch_id', $branchId);
-                })
+                ->where('branch_id', $branchId)
                 ->whereIn('kind', [
                     TransferDisposalKind::TRANSFER_TO_BRANCH->value,
                     TransferDisposalKind::EXTERNAL_TRANSFER->value,
                 ])
+                ->lockForUpdate()
                 ->firstOrFail();
+
+            if ($request->status?->value !== RequestStatus::PENDING->value) {
+                throw new \RuntimeException('Only a pending transfer request can be approved.', 409);
+            }
 
             $request->update([
                 'status' => RequestStatus::APPROVED->value,
@@ -189,14 +219,15 @@ class TransferDisposalService
     public function approveTransferItemDest(string $itemId, BranchManager $manager): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $manager) {
-            $item = TransferDisposalItem::query()
-                ->with('request')
-                ->lockForUpdate()
-                ->findOrFail($itemId);
+            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $req = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->first();
 
-            $req = $item->request;
             if (! $req || (string) $req->recipient_branch_id !== (string) $manager->branch_id) {
                 throw new \RuntimeException('Only the destination branch manager may decide this item.');
+            }
+
+            if ($req->status?->value !== RequestStatus::APPROVED->value) {
+                throw new \RuntimeException('Source approval is required before destination review.', 409);
             }
 
             if ($item->status?->value !== RequestStatus::PENDING->value) {
@@ -223,14 +254,15 @@ class TransferDisposalService
     public function rejectTransferItemDest(string $itemId, BranchManager $manager, string $reason): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $manager, $reason) {
-            $item = TransferDisposalItem::query()
-                ->with('request')
-                ->lockForUpdate()
-                ->findOrFail($itemId);
+            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $req = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->first();
 
-            $req = $item->request;
             if (! $req || (string) $req->recipient_branch_id !== (string) $manager->branch_id) {
                 throw new \RuntimeException('Only the destination branch manager may decide this item.');
+            }
+
+            if ($req->status?->value !== RequestStatus::APPROVED->value) {
+                throw new \RuntimeException('Source approval is required before destination review.', 409);
             }
 
             if ($item->status?->value !== RequestStatus::PENDING->value) {

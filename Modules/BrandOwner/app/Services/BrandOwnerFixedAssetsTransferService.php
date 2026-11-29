@@ -10,6 +10,7 @@ use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Enums\TransferDisposalKind;
 use Modules\FixedAssets\Models\Timeline;
+use Modules\FixedAssets\Models\TransferDisposalRequest;
 use Modules\FixedAssets\Models\TransferDisposalItem;
 use RuntimeException;
 
@@ -62,6 +63,11 @@ class BrandOwnerFixedAssetsTransferService
         return DB::transaction(function () use ($itemId, $actor) {
             $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
 
+            $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->firstOrFail();
+            if ($request->status?->value !== RequestStatus::APPROVED->value) {
+                throw new RuntimeException('Source branch approval is required before brand owner review.');
+            }
+
             if ($item->status?->value !== RequestStatus::PENDING_FINAL_APPROVAL->value) {
                 throw new RuntimeException('Brand owner can only act when status is pending_final_approval.');
             }
@@ -82,6 +88,11 @@ class BrandOwnerFixedAssetsTransferService
     {
         return DB::transaction(function () use ($itemId, $actor, $reason) {
             $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+
+            $request = TransferDisposalRequest::query()->whereKey($item->request_id)->lockForUpdate()->firstOrFail();
+            if ($request->status?->value !== RequestStatus::APPROVED->value) {
+                throw new RuntimeException('Source branch approval is required before brand owner review.');
+            }
 
             if ($item->status?->value !== RequestStatus::PENDING_FINAL_APPROVAL->value) {
                 throw new RuntimeException('Brand owner can only act when status is pending_final_approval.');

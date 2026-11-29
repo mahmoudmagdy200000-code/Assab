@@ -9,6 +9,7 @@ use Modules\BrandOwner\Models\BrandOwner;
 use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Models\ModificationRequest;
+use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\Timeline;
 use RuntimeException;
 
@@ -49,6 +50,19 @@ class BrandOwnerFixedAssetsModificationService
 
             $this->guardTerminal($req);
 
+            $asset = FixedAsset::query()
+                ->whereKey($req->asset_id)
+                ->where('branch_id', $req->branch_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Physical condition is a separate dimension from registration
+            // status and custody. Only an approved modification changes it.
+            $asset->update([
+                'status' => $req->new_status,
+                'last_updated_at' => now(),
+            ]);
+
             $req->update([
                 'status' => RequestStatus::APPROVED->value,
                 'approved_at' => now(),
@@ -57,6 +71,14 @@ class BrandOwnerFixedAssetsModificationService
             ]);
 
             $this->logTimeline($req, TimelineEventType::APPROVED, 'Approved by brand owner', $actor);
+            Timeline::create([
+                'timelineable_type' => $asset->getMorphClass(),
+                'timelineable_id' => (string) $asset->id,
+                'event_type' => TimelineEventType::UPDATED->value,
+                'name' => 'Physical condition updated: '.($req->reason ?? ''),
+                'actor_id' => (string) $actor->id,
+                'occurred_at' => now(),
+            ]);
 
             return $req->fresh(['asset', 'branch', 'timelines']);
         });

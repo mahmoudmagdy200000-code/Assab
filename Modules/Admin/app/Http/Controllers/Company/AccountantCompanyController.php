@@ -354,6 +354,16 @@ class AccountantCompanyController extends AsabController
                 'bookValue' => 'sometimes|integer|min:0', 'bookValueHalalas' => 'sometimes|integer|min:0',
                 'branchId' => 'sometimes|nullable|string', 'note' => 'sometimes|nullable|string',
             ]);
+
+            if (array_key_exists('custodian', $data) || array_key_exists('branchId', $data)) {
+                throw new AsabException(
+                    'TRANSFER_REQUIRED',
+                    'Custody and branch changes must use the authorized fixed-asset transfer lifecycle.',
+                    'يجب تغيير العهدة أو الفرع عبر مسار نقل الأصول المعتمد.',
+                    422,
+                );
+            }
+
             if (($data['branchId'] ?? null) !== null) {
                 $this->assertBranchAssigned($data['branchId']);
             }

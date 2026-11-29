@@ -5,6 +5,9 @@ namespace Modules\Admin\Models;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Modules\FixedAssets\Models\Timeline;
 use Modules\Admin\Models\Concerns\BelongsToTenant;
 
 class Asset extends Model
@@ -16,7 +19,7 @@ class Asset extends Model
     protected $fillable = [
         'company_id', 'public_id', 'name', 'category', 'branch_id', 'zone', 'cost', 'original_value_documented', 'book_value',
         'useful_life_months', 'case_type', 'status', 'inv_num', 'serial', 'submitted_by_id',
-        'custodian', 'purchased_at', 'notes', 'quantity', 'qty_excellent', 'qty_maintenance', 'qty_problem',
+        'custodian', 'custodian_employee_id', 'purchased_at', 'notes', 'quantity', 'qty_excellent', 'qty_maintenance', 'qty_problem',
         'received_by_id', 'received_at', 'received_note',
     ];
 
@@ -32,6 +35,16 @@ class Asset extends Model
         'qty_problem' => 'integer',
         'received_at' => 'datetime',
     ];
+
+    public function custodyTransfers(): HasMany
+    {
+        return $this->hasMany(AssetCustodyTransfer::class, 'asset_id')->orderBy('transferred_at');
+    }
+
+    public function timelines(): MorphMany
+    {
+        return $this->morphMany(Timeline::class, 'timelineable');
+    }
 
     /**
      * Ensure finance-origin assets have a persisted branch receipt relationship
