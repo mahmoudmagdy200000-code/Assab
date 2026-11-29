@@ -123,13 +123,16 @@ class AssetRegisterController extends BaseController
             return $this->errorResponse('Branch is not linked to a company.', 422);
         }
 
-        $costHalalas = array_key_exists('costHalalas', $data) && $data['costHalalas'] !== null
+        $hasDocumentedCost = (array_key_exists('costHalalas', $data) && $data['costHalalas'] !== null)
+            || (array_key_exists('cost', $data) && $data['cost'] !== null);
+
+        $costHalalas = (array_key_exists('costHalalas', $data) && $data['costHalalas'] !== null)
             ? (int) $data['costHalalas']
-            : (array_key_exists('cost', $data) && $data['cost'] !== null ? (int) round(((float) $data['cost']) * 100) : 0);
+            : ((array_key_exists('cost', $data) && $data['cost'] !== null) ? (int) round(((float) $data['cost']) * 100) : 0);
 
         $storedPaths = [];
         try {
-            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, &$storedPaths) {
+            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, &$storedPaths) {
                 $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/branch-uploads', 'public');
                 $storedPaths[] = $assetPhotoPath;
                 $invoicePath = $request->file('invoiceImage')->store('fixed-assets/branch-uploads', 'public');
@@ -142,6 +145,7 @@ class AssetRegisterController extends BaseController
                     'category' => $data['category'] ?? 'other',
                     'branch_id' => $manager->branch_id,
                     'cost' => $costHalalas,
+                    'original_value_documented' => $hasDocumentedCost,
                     'book_value' => $costHalalas,
                     'useful_life_months' => 60,
                     'case_type' => 'branch_upload',
@@ -157,6 +161,7 @@ class AssetRegisterController extends BaseController
                 ]));
 
                 $fixedAsset = FixedAsset::create([
+                    'asab_asset_id' => $asset->id,
                     'name' => $asset->name,
                     'code' => $asset->public_id,
                     'image' => $assetPhotoPath,

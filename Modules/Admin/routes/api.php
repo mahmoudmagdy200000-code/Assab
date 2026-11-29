@@ -452,6 +452,8 @@ Route::prefix('v1')->group(function () {
                 Route::get('assets', [AssetController::class, 'index']);
                 Route::post('assets', [AssetController::class, 'store']);
                 Route::post('assets/{id}/confirm', [AssetController::class, 'confirm']);
+                Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
+                Route::get('assets/{id}/attachments/{attachmentId}/download', [AssetController::class, 'downloadAttachment']);
                 Route::get('asset-drafts', [AssetController::class, 'drafts']);
                 Route::post('asset-drafts/{draftId}/confirm', [AssetController::class, 'confirmDraft']);
                 Route::delete('asset-drafts/{draftId}', [AssetController::class, 'discardDraft']);
@@ -883,6 +885,8 @@ Route::prefix('v1')->group(function () {
                     Route::get('assets/export', [CompanyExportController::class, 'assetsExport']);
                     Route::get('assets', [AssetController::class, 'index']);
                     Route::post('assets', [AssetController::class, 'store']);
+                    Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
+                    Route::get('assets/{id}/attachments/{attachmentId}/download', [AssetController::class, 'downloadAttachment']);
                     Route::post('assets/import', [AccountantCompanyController::class, 'importAssets']);
                     Route::patch('assets/{id}', [AccountantCompanyController::class, 'updateAsset']);
 

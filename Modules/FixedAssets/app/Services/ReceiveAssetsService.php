@@ -191,9 +191,11 @@ class ReceiveAssetsService
             || TransferDisposalRequest::query()->where('id', $id)->exists();
 
         if ($existsElsewhere) {
-            Log::warning('ReceiveAssets 404: id exists but not for this branch', [
+            Log::warning('ReceiveAssets 403: id exists but not for this branch', [
                 'id' => $id, 'viewer_branch_id' => $branchId,
             ]);
+
+            throw new \RuntimeException("Forbidden: incoming asset belongs to another branch: {$id}", 403);
         }
 
         return null;
@@ -277,6 +279,22 @@ class ReceiveAssetsService
             throw new \RuntimeException('Pending receipt has already been received with different details.', 409);
         }
 
+        $asabAsset = null;
+        if ($locked->asab_asset_id !== null) {
+            $asabAsset = \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
+                ->whereKey($locked->asab_asset_id)
+                ->lockForUpdate()
+                ->first();
+
+            if ($asabAsset === null || (string) $asabAsset->branch_id !== (string) $manager->branch_id) {
+                throw new \RuntimeException('Linked asset does not belong to this branch.', 403);
+            }
+
+            if ($asabAsset->status !== 'pending_branch') {
+                throw new \RuntimeException("Linked asset is not in pending_branch status ({$asabAsset->status}).", 422);
+            }
+        }
+
         $session = ReceiveSession::create([
             'recipient_branch_id' => $manager->branch_id,
             'received_by_id' => $manager->id,
@@ -284,13 +302,14 @@ class ReceiveAssetsService
             'received_at' => now(),
         ]);
 
-        $imagePath = $this->storeImage($itemPayload['image'] ?? null);
-
-        $asabAsset = $locked->asab_asset_id !== null
-            ? \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')->find($locked->asab_asset_id)
+        $uploadedImage = $itemPayload['image'] ?? null;
+        $imageHash = $uploadedImage instanceof UploadedFile && $uploadedImage->getRealPath()
+            ? hash_file('sha256', $uploadedImage->getRealPath())
             : null;
+        $imagePath = $this->storeImage($uploadedImage);
 
-        $documentedValueSar = $asabAsset !== null && $asabAsset->cost !== null
+        $documented = $asabAsset !== null && ($asabAsset->original_value_documented ?? ($asabAsset->cost !== null));
+        $documentedValueSar = $documented
             ? round(((int) $asabAsset->cost) / 100, 2)
             : 0;
 
@@ -300,6 +319,7 @@ class ReceiveAssetsService
             : ($preferredCode !== '' ? $preferredCode.'-'.Str::upper(Str::random(4)) : 'FA-'.Str::upper(Str::random(6)));
 
         $fixedAsset = FixedAsset::create([
+            'asab_asset_id' => $locked->asab_asset_id,
             'name' => $locked->asset_name,
             'code' => $assetCode,
             'image' => $imagePath ?? $locked->asset_image,
@@ -326,6 +346,7 @@ class ReceiveAssetsService
             'need_attention_count' => (int) ($itemPayload['needAttentionCount'] ?? 0),
             'problem_count' => (int) ($itemPayload['problemCount'] ?? 0),
             'image_path' => $imagePath,
+            'image_hash' => $imageHash,
         ]);
 
         $locked->update([
@@ -336,15 +357,19 @@ class ReceiveAssetsService
         // Close the loop with the dashboard: stamp the asab_assets row so the
         // accountant's register flips to pending_accountant with the receiver
         // recorded. withoutGlobalScope: mobile requests carry no asab tenant.
-        if ($locked->asab_asset_id !== null) {
-            \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
-                ->whereKey($locked->asab_asset_id)
+        if ($asabAsset !== null) {
+            $updated = \Modules\Admin\Models\Asset::withoutGlobalScope('tenant')
+                ->whereKey($asabAsset->id)
                 ->where('status', 'pending_branch')
                 ->update([
                     'status' => 'pending_accountant',
                     'received_by_id' => $manager->id,
                     'received_at' => now(),
                 ]);
+
+            if ($updated !== 1) {
+                throw new \RuntimeException('Failed to transition linked asset to pending_accountant.', 422);
+            }
         }
 
         $this->timelineService->log(
@@ -362,12 +387,26 @@ class ReceiveAssetsService
 
     private function payloadMatchesReceiveItem(array $payload, ReceiveItem $item): bool
     {
-        return (string) ($payload['assignedZoneId'] ?? '') === (string) $item->assigned_zone_id
+        $fieldsMatch = (string) ($payload['assignedZoneId'] ?? '') === (string) $item->assigned_zone_id
             && (string) ($payload['assetTypeId'] ?? '') === (string) $item->asset_type_id
             && (int) ($payload['assetCount'] ?? 0) === (int) $item->asset_count
             && (int) ($payload['excellentCount'] ?? 0) === (int) $item->excellent_count
             && (int) ($payload['needAttentionCount'] ?? 0) === (int) $item->need_attention_count
             && (int) ($payload['problemCount'] ?? 0) === (int) $item->problem_count;
+
+        if (! $fieldsMatch) {
+            return false;
+        }
+
+        $uploadedImage = $payload['image'] ?? null;
+        if ($uploadedImage instanceof UploadedFile && $uploadedImage->getRealPath() && $item->image_hash !== null) {
+            $incomingHash = hash_file('sha256', $uploadedImage->getRealPath());
+            if ($incomingHash !== $item->image_hash) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private function confirmTransfer(TransferDisposalItem $item, string $type, array $itemPayload, BranchManager $manager): array

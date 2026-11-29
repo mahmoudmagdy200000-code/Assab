@@ -75,29 +75,36 @@ class ReceiveAssetsController extends BaseController
                     'assetId' => $assetId,
                 ] + $this->service->confirmSingle($assetId, $type, $payload, $manager);
             } catch (ModelNotFoundException $e) {
-                $errors[] = ['assetId' => $assetId, 'message' => "Incoming asset not found: {$assetId}"];
+                $errors[] = ['assetId' => $assetId, 'message' => "Incoming asset not found: {$assetId}", 'code' => 404];
             } catch (\Illuminate\Database\QueryException $e) {
                 // QueryException extends RuntimeException — without this arm the
                 // raw SQL (DB name, full INSERT with values) leaked to the client.
                 report($e);
-                $errors[] = ['assetId' => $assetId, 'message' => 'Could not save the receipt — check that the selected zone and asset type exist.'];
+                $errors[] = ['assetId' => $assetId, 'message' => 'Could not save the receipt — check that the selected zone and asset type exist.', 'code' => 422];
             } catch (\RuntimeException $e) {
+                $code = in_array($e->getCode(), [403, 404, 409, 422], true) ? (int) $e->getCode() : 422;
                 $errors[] = [
                     'assetId' => $assetId,
                     'message' => $e->getMessage(),
-                    'code' => $e->getCode() === 409 ? 409 : 422,
+                    'code' => $code,
                 ];
             }
         }
 
         if ($errors !== [] && $results === []) {
-            $status = collect($errors)->contains(fn ($err) => ($err['code'] ?? 422) === 409) ? 409 : 422;
+            $codes = collect($errors)->pluck('code');
+            $status = $codes->contains(403)
+                ? 403
+                : ($codes->contains(404) ? 404 : ($codes->contains(409) ? 409 : 422));
 
-            return $this->errorResponse(
-                $status === 409 ? 'Receipt conflict' : 'Failed to receive assets',
-                $status,
-                $errors,
-            );
+            $msg = match ($status) {
+                403 => 'Forbidden: asset belongs to another branch',
+                404 => 'Incoming asset not found',
+                409 => 'Receipt conflict',
+                default => 'Failed to receive assets',
+            };
+
+            return $this->errorResponse($msg, $status, $errors);
         }
 
         return $this->createdResponse([

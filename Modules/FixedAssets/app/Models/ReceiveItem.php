@@ -23,6 +23,7 @@ class ReceiveItem extends Model
         'need_attention_count',
         'problem_count',
         'image_path',
+        'image_hash',
     ];
 
     protected $casts = [

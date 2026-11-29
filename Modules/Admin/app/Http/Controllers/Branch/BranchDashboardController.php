@@ -396,8 +396,43 @@ class BranchDashboardController extends AsabController
     public function confirmAsset(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $asset = \Modules\Admin\Models\Asset::where('branch_id', $this->branchId($request))->findOrFail($id);
-            $asset->update(['status' => 'pending_accountant']);
+            $branchId = $this->branchId($request);
+
+            $asset = \Illuminate\Support\Facades\DB::transaction(function () use ($request, $id, $branchId) {
+                $asset = \Modules\Admin\Models\Asset::where('branch_id', $branchId)
+                    ->lockForUpdate()
+                    ->findOrFail($id);
+
+                if ($asset->status === 'pending_accountant') {
+                    return $asset;
+                }
+
+                if ($asset->status !== 'pending_branch') {
+                    throw new \Modules\Admin\Exceptions\AsabException(
+                        'INVALID_STATUS_TRANSITION',
+                        'Only assets pending branch receipt can be confirmed by the branch.',
+                        'يمكن تأكيد استلام الأصول التي بانتظار الفرع فقط.',
+                        422,
+                        ['status' => $asset->status],
+                    );
+                }
+
+                $asset->update([
+                    'status' => 'pending_accountant',
+                    'received_by_id' => $request->user()?->id,
+                    'received_at' => now(),
+                ]);
+
+                \Modules\FixedAssets\Models\PendingReceipt::query()
+                    ->where('asab_asset_id', $asset->id)
+                    ->where('status', 'pending')
+                    ->update([
+                        'status' => 'received',
+                        'received_at' => now(),
+                    ]);
+
+                return $asset->fresh();
+            });
 
             return $this->ok(['id' => $asset->id, 'status' => $asset->status]);
         });

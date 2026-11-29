@@ -71,9 +71,12 @@ class AssetController extends AsabController
         });
     }
 
-    public function store(Request $request, RealtimeBroadcaster $rt): JsonResponse
-    {
-        return $this->run(function () use ($request, $rt) {
+    public function store(
+        Request $request,
+        RealtimeBroadcaster $rt,
+        \Modules\Admin\Listeners\BridgeAssetToBranchReceipt $bridge,
+    ): JsonResponse {
+        return $this->run(function () use ($request, $rt, $bridge) {
             $this->assertCanWriteAssets();
             $data = $request->validate([
                 'name' => 'required|string|max:200',
@@ -93,29 +96,38 @@ class AssetController extends AsabController
             $cost = $data['cost'] ?? $data['priceHalalas'];
             $companyId = $request->user()->company_id;
 
-            $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
-                'company_id' => $companyId,
-                'public_id' => $publicId,
-                'name' => $data['name'],
-                'category' => $data['category'],
-                'branch_id' => $data['branchId'],
-                'inv_num' => $data['invNum'] ?? null,
-                'serial' => $data['serial'] ?? null,
-                'cost' => $cost,
-                'book_value' => $cost,
-                'useful_life_months' => $data['usefulLifeMonths'] ?? 60,
-                'case_type' => 'acc_register',
-                'status' => 'pending_branch',
-                'custodian' => $data['custodian'] ?? null,
-                'notes' => $data['notes'] ?? null,
-                'submitted_by_id' => $request->user()->id,
-                'purchased_at' => $data['purchaseDate'] ?? now(),
-            ]));
+            [$asset, $receipt] = DB::transaction(function () use ($data, $cost, $companyId, $request, $bridge) {
+                $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
+                    'company_id' => $companyId,
+                    'public_id' => $publicId,
+                    'name' => $data['name'],
+                    'category' => $data['category'],
+                    'branch_id' => $data['branchId'],
+                    'inv_num' => $data['invNum'] ?? null,
+                    'serial' => $data['serial'] ?? null,
+                    'cost' => $cost,
+                    'original_value_documented' => true,
+                    'book_value' => $cost,
+                    'useful_life_months' => $data['usefulLifeMonths'] ?? 60,
+                    'case_type' => 'acc_register',
+                    'status' => 'pending_branch',
+                    'custodian' => $data['custodian'] ?? null,
+                    'notes' => $data['notes'] ?? null,
+                    'submitted_by_id' => $request->user()->id,
+                    'purchased_at' => $data['purchaseDate'] ?? now(),
+                ]));
+
+                $receipt = $bridge->createPendingReceiptForAsset($asset);
+                if ($asset->branch_id !== null && $receipt === null) {
+                    throw new \RuntimeException('Failed to create branch pending receipt.');
+                }
+
+                return [$asset, $receipt];
+            });
+
             $rt->assetConfirmationNeeded($asset);
-            // Meeting 2026-07-30: the branch manager gets a real mobile receive
-            // request + push, not just a dashboard socket event.
-            if ($asset->branch_id !== null) {
-                \Modules\Admin\Events\AssetAssignedToBranch::dispatch($asset);
+            if ($receipt !== null) {
+                $bridge->notifyBranchManager($asset, $receipt);
             }
 
             return $this->created($this->present($asset));
@@ -287,9 +299,102 @@ class AssetController extends AsabController
         return $this->branchNames[$id];
     }
 
+    public function attachments(string $id): JsonResponse
+    {
+        return $this->run(function () use ($id) {
+            $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
+            $items = $this->resolveAssetAttachments($asset);
+
+            return $this->listResponse(array_map(fn ($att) => [
+                'id' => $att['id'],
+                'kind' => $att['kind'],
+                'fileName' => $att['fileName'],
+                'fileType' => $att['fileType'],
+                'fileSize' => $att['fileSize'],
+                'uploadedAt' => $att['uploadedAt'],
+                'downloadUrl' => "/accountant/assets/{$asset->id}/attachments/{$att['id']}/download",
+            ], $items));
+        });
+    }
+
+    public function downloadAttachment(string $id, string $attachmentId)
+    {
+        $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
+        $items = $this->resolveAssetAttachments($asset);
+        $found = collect($items)->firstWhere('id', $attachmentId);
+
+        if (! $found || ! \Illuminate\Support\Facades\Storage::disk('public')->exists($found['path'])) {
+            abort(404, 'Attachment not found');
+        }
+
+        return \Illuminate\Support\Facades\Storage::disk('public')->response(
+            $found['path'],
+            $found['fileName'],
+        );
+    }
+
+    /** @return array<int, array{id: string, kind: string, fileName: string, fileType: ?string, fileSize: ?int, uploadedAt: ?string, path: string}> */
+    private function resolveAssetAttachments(Asset $asset): array
+    {
+        $fixedAsset = \Modules\FixedAssets\Models\FixedAsset::query()
+            ->where('asab_asset_id', $asset->id)
+            ->first();
+
+        if (! $fixedAsset) {
+            $receipt = \Modules\FixedAssets\Models\PendingReceipt::query()
+                ->where('asab_asset_id', $asset->id)
+                ->first();
+            if ($receipt) {
+                $receiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
+                    ->where('pending_receipt_id', $receipt->id)
+                    ->first();
+                $fixedAsset = $receiveItem?->fixedAsset;
+            }
+        }
+
+        if (! $fixedAsset) {
+            return [];
+        }
+
+        $rows = \Modules\FixedAssets\Models\Attachment::query()
+            ->where('attachable_type', \Modules\FixedAssets\Models\FixedAsset::class)
+            ->where('attachable_id', $fixedAsset->id)
+            ->orderBy('created_at')
+            ->get()
+            ->map(fn ($a) => [
+                'id' => (string) $a->id,
+                'kind' => (string) $a->kind,
+                'fileName' => (string) $a->file_name,
+                'fileType' => $a->file_type,
+                'fileSize' => $a->file_size,
+                'uploadedAt' => optional($a->uploaded_at ?? $a->created_at)->toIso8601String(),
+                'path' => (string) $a->path,
+            ])
+            ->all();
+
+        $receiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
+            ->where('fixed_asset_id', $fixedAsset->id)
+            ->first();
+
+        if ($receiveItem && $receiveItem->image_path && ! collect($rows)->contains(fn ($r) => $r['path'] === $receiveItem->image_path)) {
+            $rows[] = [
+                'id' => (string) $receiveItem->id,
+                'kind' => 'receipt_photo',
+                'fileName' => basename($receiveItem->image_path),
+                'fileType' => 'image/jpeg',
+                'fileSize' => null,
+                'uploadedAt' => optional($receiveItem->created_at)->toIso8601String(),
+                'path' => (string) $receiveItem->image_path,
+            ];
+        }
+
+        return $rows;
+    }
+
     public function present(Asset $a): array
     {
         $cost = (int) $a->cost;
+        $documented = $a->original_value_documented ?? ($a->cost !== null);
 
         return [
             'id' => $a->id,
@@ -305,7 +410,8 @@ class AssetController extends AsabController
             // `cost` verbatim, so the cost column rendered 100× too large beside
             // a correct book value (which does have its halalas alias).
             'costHalalas' => $cost,
-            'originalValueHalalas' => $a->cost !== null ? (int) $a->cost : null,
+            'originalValueDocumented' => (bool) $documented,
+            'originalValueHalalas' => $documented ? $cost : null,
             'bookValue' => $a->book_value,
             'bookValueHalalas' => $a->book_value,
             'usefulLifeMonths' => $a->useful_life_months,

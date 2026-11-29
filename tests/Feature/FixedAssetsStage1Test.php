@@ -234,7 +234,7 @@ class FixedAssetsStage1Test extends TestCase
         ])->assertStatus(201);
         $receipt = PendingReceipt::where('asab_asset_id', $createRes->json('id'))->firstOrFail();
 
-        // Manager B cannot see or confirm Branch A receipt
+        // Manager B cannot see or confirm Branch A receipt (403 on foreign branch, 404 on nonexistent)
         $this->actingAs($this->managerB, 'sanctum')
             ->getJson('/api/v1/branch-manager/fixed-assets/receive-assets')
             ->assertOk()
@@ -254,7 +254,23 @@ class FixedAssetsStage1Test extends TestCase
                     'image' => UploadedFile::fake()->image('b.jpg'),
                 ]],
             ])
-            ->assertStatus(422);
+            ->assertStatus(403);
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/receive-assets/confirm', [
+                'type' => 'from_finance',
+                'items' => [[
+                    'assetId' => '00000000-0000-0000-0000-000000000000',
+                    'assignedZoneId' => $this->zoneA->id,
+                    'assetTypeId' => $this->assetType->id,
+                    'assetCount' => 1,
+                    'excellentCount' => 1,
+                    'needAttentionCount' => 0,
+                    'problemCount' => 0,
+                    'image' => UploadedFile::fake()->image('missing.jpg'),
+                ]],
+            ])
+            ->assertStatus(404);
 
         // Manager A with foreign Zone B must be rejected and leave receipt pending
         $this->actingAs($this->managerA, 'sanctum')
@@ -332,5 +348,147 @@ class FixedAssetsStage1Test extends TestCase
             ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
             ->assertOk()
             ->assertJsonPath('status', 'confirmed');
+    }
+
+    public function test_aud_fa_s1_02_patch_and_legacy_branch_confirm_enforce_fr06(): void
+    {
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $createRes = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/accountant/assets', [
+            'name' => 'FR06 Guarded Asset',
+            'category' => 'معدات',
+            'branchId' => $this->branchA->id,
+            'cost' => 15000,
+        ])->assertStatus(201);
+        $assetId = $createRes->json('id');
+
+        // PATCH /company/me/assets/{id} must not bypass pending_branch -> confirmed
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$assetId}", ['status' => 'confirmed'])
+            ->assertStatus(422);
+
+        // Legacy BranchDashboardController::confirmAsset transitions pending_branch -> pending_accountant
+        $branchUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
+        $this->actingAs($branchUser, 'sanctum')
+            ->postJson("/api/v1/branch/assets/{$assetId}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'pending_accountant');
+
+        $this->assertSame('received', PendingReceipt::where('asab_asset_id', $assetId)->firstOrFail()->status);
+
+        // Now accountant can confirm
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
+            ->assertOk()
+            ->assertJsonPath('status', 'confirmed');
+
+        // Confirmed asset cannot be reopened via PATCH or legacy branch confirm
+        $this->actingAs($accountant, 'sanctum')
+            ->patchJson("/api/v1/company/me/assets/{$assetId}", ['status' => 'pending_branch'])
+            ->assertStatus(422);
+        $this->actingAs($branchUser, 'sanctum')
+            ->postJson("/api/v1/branch/assets/{$assetId}/confirm")
+            ->assertStatus(422);
+    }
+
+    public function test_aud_fa_s1_03_and_04_undocumented_value_and_authorized_attachments(): void
+    {
+        $accountantA = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $accountantB = $this->userWithRole('accountant', 'branch', [$this->branchB->id]);
+
+        // Submit without cost -> originalValueDocumented = false, originalValueHalalas = null
+        $submitRes = $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/register', [
+                'name' => 'Legacy Undocumented Fridge',
+                'category' => 'معدات',
+                'assetImage' => UploadedFile::fake()->image('fridge_photo.jpg'),
+                'invoiceImage' => UploadedFile::fake()->image('fridge_invoice.jpg'),
+            ])
+            ->assertCreated();
+
+        $assetId = $submitRes->json('data.id');
+        $fixedAsset = FixedAsset::where('asab_asset_id', $assetId)->firstOrFail();
+        $this->assertSame($assetId, $fixedAsset->asab_asset_id);
+
+        // Accountant A sees originalValueDocumented = false and originalValueHalalas = null
+        $listRes = $this->actingAs($accountantA, 'sanctum')
+            ->getJson('/api/v1/accountant/assets')
+            ->assertOk();
+        $row = collect($listRes->json('data'))->firstWhere('id', $assetId);
+        $this->assertFalse($row['originalValueDocumented']);
+        $this->assertNull($row['originalValueHalalas']);
+
+        // Accountant A can list & download real attachments
+        $attRes = $this->actingAs($accountantA, 'sanctum')
+            ->getJson("/api/v1/accountant/assets/{$assetId}/attachments")
+            ->assertOk()
+            ->assertJsonCount(2, 'data');
+
+        $firstAttId = $attRes->json('data.0.id');
+        $this->actingAs($accountantA, 'sanctum')
+            ->get("/api/v1/accountant/assets/{$assetId}/attachments/{$firstAttId}/download")
+            ->assertOk();
+
+        // Out-of-scope Accountant B gets 404 on both list and download
+        $this->actingAs($accountantB, 'sanctum')
+            ->getJson("/api/v1/accountant/assets/{$assetId}/attachments")
+            ->assertStatus(404);
+        $this->actingAs($accountantB, 'sanctum')
+            ->get("/api/v1/accountant/assets/{$assetId}/attachments/{$firstAttId}/download")
+            ->assertStatus(404);
+    }
+
+    public function test_aud_fa_s1_05_changed_evidence_replay_and_notification_isolation(): void
+    {
+        // Even if notification service throws, asset + receipt persist atomically
+        $this->mock(\Modules\Notification\Contracts\NotificationServiceInterface::class, function ($mock) {
+            $mock->shouldReceive('sendToRole')->andThrow(new \RuntimeException('FCM down'));
+        });
+
+        $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+        $createRes = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/accountant/assets', [
+            'name' => 'Resilient Toaster',
+            'category' => 'معدات',
+            'branchId' => $this->branchA->id,
+            'cost' => 12000,
+        ])->assertStatus(201);
+
+        $assetId = $createRes->json('id');
+        $receipt = PendingReceipt::where('asab_asset_id', $assetId)->firstOrFail();
+
+        $img1 = UploadedFile::fake()->image('receipt1.jpg', 100, 100);
+        $img2 = UploadedFile::fake()->image('receipt2.jpg', 200, 200);
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/receive-assets/confirm', [
+                'type' => 'from_finance',
+                'items' => [[
+                    'assetId' => $receipt->id,
+                    'assignedZoneId' => $this->zoneA->id,
+                    'assetTypeId' => $this->assetType->id,
+                    'assetCount' => 1,
+                    'excellentCount' => 1,
+                    'needAttentionCount' => 0,
+                    'problemCount' => 0,
+                    'image' => $img1,
+                ]],
+            ])
+            ->assertCreated();
+
+        // Replay with DIFFERENT evidence image must return 409 conflict
+        $this->actingAs($this->managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/receive-assets/confirm', [
+                'type' => 'from_finance',
+                'items' => [[
+                    'assetId' => $receipt->id,
+                    'assignedZoneId' => $this->zoneA->id,
+                    'assetTypeId' => $this->assetType->id,
+                    'assetCount' => 1,
+                    'excellentCount' => 1,
+                    'needAttentionCount' => 0,
+                    'problemCount' => 0,
+                    'image' => $img2,
+                ]],
+            ])
+            ->assertStatus(409);
     }
 }
