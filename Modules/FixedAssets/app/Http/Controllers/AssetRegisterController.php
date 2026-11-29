@@ -90,6 +90,8 @@ class AssetRegisterController extends BaseController
             'assetTypeId' => ['nullable', 'uuid'],
             'costHalalas' => ['nullable', 'integer', 'min:0'],
             'cost' => ['nullable', 'numeric', 'min:0'],
+            'quantity' => ['nullable', 'integer', 'min:1'],
+            'condition' => ['nullable', 'string', 'in:excellent,maintenance,problem,need_attention'],
             'invNum' => ['nullable', 'string', 'max:64'],
             'serial' => ['nullable', 'string', 'max:64'],
             'notes' => ['nullable', 'string', 'max:1000'],
@@ -130,9 +132,20 @@ class AssetRegisterController extends BaseController
             ? (int) $data['costHalalas']
             : ((array_key_exists('cost', $data) && $data['cost'] !== null) ? (int) round(((float) $data['cost']) * 100) : 0);
 
+        $quantity = max(1, (int) ($data['quantity'] ?? 1));
+        $condition = (string) ($data['condition'] ?? 'excellent');
+        $qtyExcellent = $condition === 'excellent' ? $quantity : 0;
+        $qtyMaintenance = in_array($condition, ['maintenance', 'need_attention'], true) ? $quantity : 0;
+        $qtyProblem = $condition === 'problem' ? $quantity : 0;
+        $fixedStatus = match ($condition) {
+            'problem' => AssetStatus::PROBLEM,
+            'maintenance', 'need_attention' => AssetStatus::NEED_ATTENTION,
+            default => AssetStatus::EXCELLENT,
+        };
+
         $storedPaths = [];
         try {
-            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, &$storedPaths) {
+            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, &$storedPaths) {
                 $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/branch-uploads', 'public');
                 $storedPaths[] = $assetPhotoPath;
                 $invoicePath = $request->file('invoiceImage')->store('fixed-assets/branch-uploads', 'public');
@@ -148,6 +161,10 @@ class AssetRegisterController extends BaseController
                     'original_value_documented' => $hasDocumentedCost,
                     'book_value' => $costHalalas,
                     'useful_life_months' => 60,
+                    'quantity' => $quantity,
+                    'qty_excellent' => $qtyExcellent,
+                    'qty_maintenance' => $qtyMaintenance,
+                    'qty_problem' => $qtyProblem,
                     'case_type' => 'branch_upload',
                     'status' => 'pending_accountant',
                     'inv_num' => $data['invNum'] ?? null,
@@ -170,7 +187,7 @@ class AssetRegisterController extends BaseController
                     'asset_type_id' => $data['assetTypeId'] ?? null,
                     'assigned_to_type' => BranchManager::class,
                     'assigned_to_id' => $manager->id,
-                    'status' => AssetStatus::EXCELLENT,
+                    'status' => $fixedStatus,
                     'value' => round($costHalalas / 100, 2),
                     'acquired_at' => now(),
                     'custody_started_at' => now(),

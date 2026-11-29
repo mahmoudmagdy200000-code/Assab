@@ -397,42 +397,87 @@ class BranchDashboardController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $branchId = $this->branchId($request);
+            $asset = \Modules\Admin\Models\Asset::where('branch_id', $branchId)->findOrFail($id);
 
-            $asset = \Illuminate\Support\Facades\DB::transaction(function () use ($request, $id, $branchId) {
-                $asset = \Modules\Admin\Models\Asset::where('branch_id', $branchId)
-                    ->lockForUpdate()
-                    ->findOrFail($id);
+            if ($asset->status !== 'pending_branch') {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'INVALID_STATUS_TRANSITION',
+                    'Only assets pending branch receipt can be confirmed by the branch.',
+                    'يمكن تأكيد استلام الأصول التي بانتظار الفرع فقط.',
+                    422,
+                    ['status' => $asset->status],
+                );
+            }
 
-                if ($asset->status === 'pending_accountant') {
-                    return $asset;
-                }
+            // FR-06: Physical receipt requires validated zone, asset type, counts, and photo.
+            // Never flip status to pending_accountant without a persisted ReceiveSession/ReceiveItem/FixedAsset.
+            $hasReceiptEvidence = $request->filled('assignedZoneId')
+                && $request->filled('assetTypeId')
+                && $request->has('assetCount')
+                && $request->hasFile('image');
 
-                if ($asset->status !== 'pending_branch') {
-                    throw new \Modules\Admin\Exceptions\AsabException(
-                        'INVALID_STATUS_TRANSITION',
-                        'Only assets pending branch receipt can be confirmed by the branch.',
-                        'يمكن تأكيد استلام الأصول التي بانتظار الفرع فقط.',
-                        422,
-                        ['status' => $asset->status],
-                    );
-                }
+            if (! $hasReceiptEvidence) {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'RECEIPT_EVIDENCE_REQUIRED',
+                    'Physical receipt requires zone, asset type, counts, and receipt photo via the receiving flow.',
+                    'يتطلب تأكيد الاستلام الفعلي تحديد المنطقة ونوع الأصل والكميات وصورة الاستلام عبر مسار الاستلام المعتمد.',
+                    422,
+                );
+            }
 
-                $asset->update([
-                    'status' => 'pending_accountant',
-                    'received_by_id' => $request->user()?->id,
-                    'received_at' => now(),
-                ]);
+            $data = $request->validate([
+                'assignedZoneId' => ['required', 'string'],
+                'assetTypeId' => ['required', 'string'],
+                'assetCount' => ['required', 'integer', 'min:1'],
+                'excellentCount' => ['required', 'integer', 'min:0'],
+                'needAttentionCount' => ['required', 'integer', 'min:0'],
+                'problemCount' => ['required', 'integer', 'min:0'],
+                'image' => ['required', 'file', 'image'],
+            ]);
 
-                \Modules\FixedAssets\Models\PendingReceipt::query()
-                    ->where('asab_asset_id', $asset->id)
-                    ->where('status', 'pending')
-                    ->update([
-                        'status' => 'received',
-                        'received_at' => now(),
-                    ]);
+            if ((int) $data['excellentCount'] + (int) $data['needAttentionCount'] + (int) $data['problemCount'] !== (int) $data['assetCount']) {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'VALIDATION_ERROR',
+                    'Sum of condition counts must equal assetCount.',
+                    'مجموع حالات الأصل يجب أن يساوي العدد الكلي.',
+                    422,
+                );
+            }
 
-                return $asset->fresh();
-            });
+            $pending = \Modules\FixedAssets\Models\PendingReceipt::query()
+                ->where('asab_asset_id', $asset->id)
+                ->where('recipient_branch_id', $branchId)
+                ->first();
+
+            $manager = \Modules\BranchManagers\Models\BranchManager::query()
+                ->where('branch_id', $branchId)
+                ->first();
+
+            if (! $pending || ! $manager) {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'RECEIPT_CONTEXT_UNAVAILABLE',
+                    'Pending receipt or branch manager profile not found for this branch.',
+                    'طلب الاستلام أو ملف مدير الفرع غير متاح لهذا الفرع.',
+                    422,
+                );
+            }
+
+            app(\Modules\FixedAssets\Services\ReceiveAssetsService::class)->confirmSingle(
+                (string) $pending->id,
+                'from_finance',
+                [
+                    'assignedZoneId' => $data['assignedZoneId'],
+                    'assetTypeId' => $data['assetTypeId'],
+                    'assetCount' => (int) $data['assetCount'],
+                    'excellentCount' => (int) $data['excellentCount'],
+                    'needAttentionCount' => (int) $data['needAttentionCount'],
+                    'problemCount' => (int) $data['problemCount'],
+                    'image' => $request->file('image'),
+                ],
+                $manager,
+            );
+
+            $asset->refresh();
 
             return $this->ok(['id' => $asset->id, 'status' => $asset->status]);
         });

@@ -361,19 +361,41 @@ class FixedAssetsStage1Test extends TestCase
         ])->assertStatus(201);
         $assetId = $createRes->json('id');
 
-        // PATCH /company/me/assets/{id} must not bypass pending_branch -> confirmed
-        $this->actingAs($accountant, 'sanctum')
-            ->patchJson("/api/v1/company/me/assets/{$assetId}", ['status' => 'confirmed'])
-            ->assertStatus(422);
+        // PATCH /company/me/assets/{id} must not bypass pending_branch via confirmed or lifecycle statuses
+        foreach (['confirmed', 'active', 'maintenance', 'retired', 'pending_accountant'] as $bypassStatus) {
+            $this->actingAs($accountant, 'sanctum')
+                ->patchJson("/api/v1/company/me/assets/{$assetId}", ['status' => $bypassStatus])
+                ->assertStatus(422);
+        }
 
-        // Legacy BranchDashboardController::confirmAsset transitions pending_branch -> pending_accountant
+        // Legacy BranchDashboardController::confirmAsset WITHOUT receipt evidence must be rejected and leave state unchanged
         $branchUser = $this->userWithRole('branch', 'branch', [$this->branchA->id]);
         $this->actingAs($branchUser, 'sanctum')
             ->postJson("/api/v1/branch/assets/{$assetId}/confirm")
+            ->assertStatus(422);
+
+        $this->assertSame('pending_branch', Asset::withoutGlobalScope('tenant')->findOrFail($assetId)->status);
+        $this->assertSame('pending', PendingReceipt::where('asab_asset_id', $assetId)->firstOrFail()->status);
+        $this->assertSame(0, ReceiveSession::count());
+
+        // Legacy BranchDashboardController::confirmAsset WITH valid receipt evidence delegates to ReceiveAssetsService
+        $this->actingAs($branchUser, 'sanctum')
+            ->post("/api/v1/branch/assets/{$assetId}/confirm", [
+                'assignedZoneId' => $this->zoneA->id,
+                'assetTypeId' => $this->assetType->id,
+                'assetCount' => 1,
+                'excellentCount' => 1,
+                'needAttentionCount' => 0,
+                'problemCount' => 0,
+                'image' => UploadedFile::fake()->image('legacy_receipt.jpg'),
+            ])
             ->assertOk()
             ->assertJsonPath('status', 'pending_accountant');
 
         $this->assertSame('received', PendingReceipt::where('asab_asset_id', $assetId)->firstOrFail()->status);
+        $this->assertSame(1, ReceiveSession::count());
+        $this->assertSame(1, ReceiveItem::count());
+        $this->assertSame(1, FixedAsset::where('asab_asset_id', $assetId)->count());
 
         // Now accountant can confirm
         $this->actingAs($accountant, 'sanctum')
@@ -490,5 +512,55 @@ class FixedAssetsStage1Test extends TestCase
                 ]],
             ])
             ->assertStatus(409);
+    }
+
+    public function test_uat_fa_02_pagination_across_22_assets_and_branch_scope(): void
+    {
+        $accountantA = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);
+
+        for ($i = 1; $i <= 22; $i++) {
+            Asset::withoutGlobalScope('tenant')->create([
+                'company_id' => $this->company->id,
+                'public_id' => sprintf('FA-PG-%03d', $i),
+                'name' => "Scoped Asset {$i}",
+                'category' => 'kitchen',
+                'branch_id' => $this->branchA->id,
+                'cost' => 1000,
+                'original_value_documented' => true,
+                'book_value' => 1000,
+                'useful_life_months' => 60,
+                'case_type' => 'acc_register',
+                'status' => 'pending_branch',
+            ]);
+        }
+
+        // Foreign branch asset must not appear
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $this->company->id,
+            'public_id' => 'FA-PG-999',
+            'name' => 'Foreign Asset',
+            'category' => 'kitchen',
+            'branch_id' => $this->branchB->id,
+            'cost' => 1000,
+            'original_value_documented' => true,
+            'book_value' => 1000,
+            'useful_life_months' => 60,
+            'case_type' => 'acc_register',
+            'status' => 'pending_branch',
+        ]);
+
+        $p1 = $this->actingAs($accountantA, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?page=1&pageSize=20')
+            ->assertOk();
+        $this->assertCount(20, $p1->json('data'));
+        $this->assertSame(22, $p1->json('meta.total'));
+        $this->assertSame(2, $p1->json('meta.totalPages'));
+        $this->assertSame(22, $p1->json('meta.summary.pendingBranch'));
+
+        $p2 = $this->actingAs($accountantA, 'sanctum')
+            ->getJson('/api/v1/accountant/assets?page=2&pageSize=20')
+            ->assertOk();
+        $this->assertCount(2, $p2->json('data'));
+        $this->assertFalse(collect($p2->json('data'))->contains('name', 'Foreign Asset'));
     }
 }

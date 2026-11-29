@@ -378,32 +378,34 @@ class AccountantCompanyController extends AsabController
 
                 if (array_key_exists('status', $patch)) {
                     $target = $patch['status'];
-                    if ($asset->status === 'confirmed' && in_array($target, ['pending_branch', 'pending_accountant'], true)) {
-                        throw new AsabException(
-                            'INVALID_STATUS_TRANSITION',
-                            'Confirmed assets cannot be reopened to pending registration statuses.',
-                            'لا يمكن إعادة فتح أصل مؤكد إلى حالة انتظار.',
-                            422,
-                            ['status' => $asset->status, 'target' => $target],
-                        );
-                    }
-                    if ($target === 'confirmed' && $asset->status !== 'pending_accountant' && $asset->status !== 'confirmed') {
-                        throw new AsabException(
-                            'INVALID_STATUS_TRANSITION',
-                            'Asset must be received by the branch before confirmation (FR-06).',
-                            'يجب استلام الأصل من الفرع أولاً قبل التأكيد الإداري.',
-                            422,
-                            ['status' => $asset->status, 'target' => $target],
-                        );
-                    }
-                    if ($target === 'pending_accountant' && $asset->status === 'pending_branch') {
-                        throw new AsabException(
-                            'INVALID_STATUS_TRANSITION',
-                            'Branch receipt must be confirmed through the branch receiving flow (FR-06).',
-                            'يجب تأكيد استلام الفرع عبر مسار الاستلام المعتمد.',
-                            422,
-                            ['status' => $asset->status, 'target' => $target],
-                        );
+                    if ($target !== $asset->status) {
+                        if ($asset->status === 'pending_branch') {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Asset must complete physical branch receipt before status changes (FR-06).',
+                                'يجب إتمام استلام الفرع الفعلي قبل تغيير حالة الأصل.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
+                        if ($asset->status === 'pending_accountant' && $target !== 'confirmed') {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Asset awaiting accountant confirmation can only transition to confirmed (FR-06).',
+                                'الأصل بانتظار تأكيد المحاسب لا يمكن نقله إلا إلى حالة مؤكد.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
+                        if (in_array($target, ['pending_branch', 'pending_accountant'], true)) {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Completed or active assets cannot be reopened to pending registration statuses.',
+                                'لا يمكن إعادة فتح أصل مؤكد أو نشط إلى حالة انتظار التسجيل.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
                     }
                 }
 
