@@ -34,7 +34,7 @@ class AttachmentService
             return '';
         }
 
-        return FixedAssetMediaService::signedUrl($attachment->path);
+        return FixedAssetMediaService::displayUrl($attachment->path);
     }
 
     public function urlFromPath(?string $path): string
@@ -43,6 +43,6 @@ class AttachmentService
             return '';
         }
 
-        return FixedAssetMediaService::signedUrl($path);
+        return FixedAssetMediaService::displayUrl($path);
     }
 }

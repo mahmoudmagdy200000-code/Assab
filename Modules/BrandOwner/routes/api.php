@@ -257,6 +257,8 @@ Route::prefix('brand-owner/fixed-assets/requests')
         Route::get('disposal-and-external-transfer', [BrandOwnerFixedAssetsDisposalController::class, 'index']);
         Route::get('disposal-and-external-transfer/{id}', [BrandOwnerFixedAssetsDisposalController::class, 'show'])
             ->where('id', '[0-9a-f-]{36}');
+        Route::get('disposal-and-external-transfer/{id}/evidence', [BrandOwnerFixedAssetsDisposalController::class, 'evidence'])
+            ->where('id', '[0-9a-f-]{36}');
         Route::post('disposal-and-external-transfer/{id}/approve', [BrandOwnerFixedAssetsDisposalController::class, 'approve'])
             ->where('id', '[0-9a-f-]{36}');
         Route::post('disposal-and-external-transfer/{id}/reject', [BrandOwnerFixedAssetsDisposalController::class, 'reject'])

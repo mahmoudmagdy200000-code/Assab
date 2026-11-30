@@ -18,7 +18,7 @@ class AttachmentResource extends JsonResource
             'file_name' => (string) $a->file_name,
             'file_type' => (string) $a->file_type,
             'file_size' => (int) $a->file_size,
-            'url' => $a->path ? FixedAssetMediaService::signedUrl($a->path) : '',
+            'url' => $a->path ? FixedAssetMediaService::displayUrl($a->path) : '',
             'uploaded_at' => $a->uploaded_at?->toIso8601String() ?? '',
         ];
     }

@@ -47,8 +47,8 @@ class DisposalDetailsResource extends JsonResource
                         : '',
                     'disposal_reason' => (string) ($i->disposal_reason ?? ''),
                     'condition_description' => (string) ($i->condition_description ?? ''),
-                    'evidence_image_url' => $i->visualEvidence?->path
-                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($i->visualEvidence->path)
+                    'evidence_image_url' => ($i->visualEvidence?->path || $i->documentationPhoto?->path)
+                        ? url("api/v1/branch-manager/fixed-assets/requests/disposals/{$i->id}/evidence")
                         : '',
                 ],
                 'timelines' => TimelineItemResource::collection($i->timelines ?? collect())->resolve($request),

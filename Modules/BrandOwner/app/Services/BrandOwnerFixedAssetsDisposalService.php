@@ -11,13 +11,16 @@ use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Enums\TransferDisposalKind;
 use Modules\FixedAssets\Models\Timeline;
 use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\FixedAssets\Services\FixedAssetIncidentService;
 use RuntimeException;
 
 class BrandOwnerFixedAssetsDisposalService
 {
-    public function list(): Collection
+    public function __construct(private readonly FixedAssetIncidentService $incidents) {}
+
+    public function list(?BrandOwner $actor = null): Collection
     {
-        return TransferDisposalItem::query()
+        return $this->scopedQuery($actor)
             ->with([
                 'asset:id,name,image',
                 'request:id,kind,branch_id,created_at',
@@ -33,9 +36,9 @@ class BrandOwnerFixedAssetsDisposalService
             ->get();
     }
 
-    public function find(string $itemId): TransferDisposalItem
+    public function find(string $itemId, ?BrandOwner $actor = null): TransferDisposalItem
     {
-        $item = TransferDisposalItem::query()
+        $item = $this->scopedQuery($actor)
             ->with([
                 'asset.zone',
                 'asset.assetType',
@@ -57,7 +60,7 @@ class BrandOwnerFixedAssetsDisposalService
     public function approve(string $itemId, BrandOwner $actor): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $actor) {
-            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $item = $this->scopedQuery($actor)->lockForUpdate()->findOrFail($itemId);
 
             $this->guardTerminal($item);
 
@@ -76,7 +79,7 @@ class BrandOwnerFixedAssetsDisposalService
     public function reject(string $itemId, BrandOwner $actor, string $reason): TransferDisposalItem
     {
         return DB::transaction(function () use ($itemId, $actor, $reason) {
-            $item = TransferDisposalItem::query()->lockForUpdate()->findOrFail($itemId);
+            $item = $this->scopedQuery($actor)->lockForUpdate()->findOrFail($itemId);
 
             $this->guardTerminal($item);
 
@@ -90,6 +93,18 @@ class BrandOwnerFixedAssetsDisposalService
             $this->logTimeline($item, TimelineEventType::REJECTED, 'Rejected by brand owner', $actor);
 
             return $item->fresh(['asset', 'request']);
+        });
+    }
+
+    private function scopedQuery(?BrandOwner $actor)
+    {
+        $query = TransferDisposalItem::query();
+        if ($actor === null) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->whereHas('request', function ($q) use ($actor) {
+            $q->whereIn('branch_id', $this->incidents->ownerBranches($actor)->select('id'));
         });
     }
 

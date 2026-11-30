@@ -32,7 +32,7 @@ class BrandOwnerFixedAssetsModificationDetailsResource extends JsonResource
                 'brand_impact_level' => '-',
             ],
             'asset' => [
-                'image_url' => $asset?->image ? asset('storage/'.$asset->image) : '',
+                'image_url' => $asset?->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($asset->image) : '',
                 'name' => (string) ($asset?->name ?? ''),
                 'code' => (string) ($asset?->code ?? ''),
                 'branch_name' => (string) ($m->branch?->name ?? ''),

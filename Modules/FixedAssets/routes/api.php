@@ -66,6 +66,9 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('assets.history.show');
         Route::post('assets/{assetId}/history/report', [AssetHistoryController::class, 'generateReport'])
             ->name('assets.history.report');
+        Route::get('assets/{assetId}/history/reports/{reportId}/download', [AssetHistoryController::class, 'downloadReport'])
+            ->whereUuid(['assetId', 'reportId'])
+            ->name('assets.history.report.download');
 
         Route::post('assets/search', [AssetSearchController::class, 'search'])
             ->name('assets.search');
@@ -96,6 +99,9 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('requests.transfers.index');
         Route::get('requests/transfers/{requestId}', [TransferRequestController::class, 'show'])
             ->name('requests.transfers.show');
+        Route::get('requests/transfers/{requestId}/evidence', [TransferRequestController::class, 'evidence'])
+            ->whereUuid('requestId')
+            ->name('requests.transfers.evidence');
         Route::post('requests/transfers/{requestId}/approve', [TransferRequestController::class, 'approve'])
             ->name('requests.transfers.approve');
 
@@ -108,6 +114,9 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('requests.disposals.index');
         Route::get('requests/disposals/{requestId}', [DisposalRequestController::class, 'show'])
             ->name('requests.disposals.show');
+        Route::get('requests/disposals/{requestId}/evidence', [DisposalRequestController::class, 'evidence'])
+            ->whereUuid('requestId')
+            ->name('requests.disposals.evidence');
 
         Route::get('requests/handovers', [HandoverController::class, 'index'])
             ->name('requests.handovers.index');

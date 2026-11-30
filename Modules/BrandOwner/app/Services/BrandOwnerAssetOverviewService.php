@@ -247,7 +247,7 @@ class BrandOwnerAssetOverviewService
             'last_audit_date' => $asset->last_updated_at?->format('M d, Y') ?? '',
             'photo_date' => $asset->updated_at?->isToday() ? 'Today' : ($asset->updated_at?->format('M d, Y') ?? ''),
             'transfers_count' => $transfers,
-            'image_url' => $asset->image ? asset('storage/'.$asset->image) : '',
+            'image_url' => $asset->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($asset->image) : '',
         ];
     }
 

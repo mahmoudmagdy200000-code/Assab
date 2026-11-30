@@ -4,9 +4,9 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
-use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
@@ -17,12 +17,22 @@ use Modules\BrandOwner\Models\BrandOwner;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Enums\HandoverStatus;
 use Modules\FixedAssets\Enums\RequestStatus;
+use Modules\FixedAssets\Enums\TransferDisposalKind;
+use Modules\FixedAssets\Models\AssetHistoryReport;
 use Modules\FixedAssets\Models\Attachment;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\Handover;
 use Modules\FixedAssets\Models\HandoverItem;
 use Modules\FixedAssets\Models\ModificationRequest;
+use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\FixedAssets\Models\TransferDisposalRequest;
+use Modules\FixedAssets\Services\AttachmentService;
 use Modules\FixedAssets\Services\FixedAssetMediaService;
+use Modules\FixedAssets\Transformers\AttachmentResource;
+use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsDisposalDetailsResource;
+use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsModificationDetailsResource;
+use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsTransferDetailsResource;
+use Modules\FixedAssets\Models\MajorDiscrepancyRequest;
 use Tests\Concerns\LinksMobileBrandScope;
 use Tests\TestCase;
 
@@ -77,6 +87,19 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $accountantA = $this->createAccountant($company->id, [$branchA->id]);
         $accountantB = $this->createAccountant($company->id, [$branchB->id]);
 
+        // Cross-brand branch within same company
+        $brand2Branch = Branch::factory()->create(['asab_company_id' => $company->id]);
+        $brand2Owner = BrandOwner::create([
+            'name' => 'Owner Brand 2',
+            'email' => fake()->unique()->safeEmail(),
+            'password' => 'secret-pass',
+            'is_active' => true,
+            'status' => 'active',
+        ]);
+        $this->linkBrandOwner($brand2Owner, $brand2Branch);
+        $brand2Manager = BranchManager::factory()->create(['branch_id' => $brand2Branch->id]);
+
+        // Cross-company branch & owner
         $otherBranch = Branch::factory()->create();
         $otherOwner = BrandOwner::create([
             'name' => 'Owner Other',
@@ -87,11 +110,13 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         ]);
         $otherBrand = $this->linkBrandOwner($otherOwner, $otherBranch);
         $otherCompany = AsabCompany::findOrFail($otherBrand->company_id);
+        $otherManager = BranchManager::factory()->create(['branch_id' => $otherBranch->id]);
 
         return compact(
             'company', 'brand', 'branchA', 'branchB',
             'managerA', 'managerB', 'accountantA', 'accountantB',
-            'owner', 'otherCompany', 'otherBrand', 'otherBranch', 'otherOwner'
+            'owner', 'brand2Branch', 'brand2Owner', 'brand2Manager',
+            'otherCompany', 'otherBrand', 'otherBranch', 'otherOwner', 'otherManager'
         );
     }
 
@@ -102,7 +127,7 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
 
         $f = $this->createTenantFixture();
 
-        // 1. Branch Manager registers asset with photo + invoice -> stored on 'local', never 'public'
+        // 1. Branch Manager registers asset -> photo under fixed-assets/assets, invoice under fixed-assets/invoices (both local)
         $this->actingAs($f['managerA'], 'sanctum');
         $reg = $this->post('/api/v1/branch-manager/fixed-assets/register', [
             'name' => 'Espresso Machine',
@@ -117,6 +142,8 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $photoPath = $reg->json('data.attachments.0.path');
         $invoicePath = $reg->json('data.attachments.1.path');
 
+        $this->assertStringStartsWith('fixed-assets/assets/', $photoPath);
+        $this->assertStringStartsWith('fixed-assets/invoices/', $invoicePath);
         Storage::disk('local')->assertExists($photoPath);
         Storage::disk('local')->assertExists($invoicePath);
         Storage::disk('public')->assertMissing($photoPath);
@@ -157,7 +184,7 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $evidenceUrl = $details->json('data.modification_details.attachment.url');
         $this->assertStringContainsString("/api/v1/branch-manager/fixed-assets/requests/modifications/{$modId}/evidence", $evidenceUrl);
 
-        // Authorized manager & owner can read; anonymous, cross-branch manager, and foreign owner cannot
+        // Authorized manager & owner can read; anonymous, cross-branch, cross-brand, and cross-company cannot
         $this->get("/api/v1/branch-manager/fixed-assets/requests/modifications/{$modId}/evidence")->assertOk();
 
         $this->actingAs($f['managerB'], 'sanctum');
@@ -165,6 +192,9 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
 
         $this->actingAs($f['owner'], 'sanctum');
         $this->get("/api/brand-owner/fixed-assets/requests/modification/{$modId}/evidence")->assertOk();
+
+        $this->actingAs($f['brand2Owner'], 'sanctum');
+        $this->get("/api/brand-owner/fixed-assets/requests/modification/{$modId}/evidence")->assertNotFound();
 
         $this->actingAs($f['otherOwner'], 'sanctum');
         $this->get("/api/brand-owner/fixed-assets/requests/modification/{$modId}/evidence")->assertNotFound();
@@ -174,44 +204,225 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $this->getJson("/api/brand-owner/fixed-assets/requests/modification/{$modId}/evidence")->assertUnauthorized();
     }
 
-    public function test_signed_media_blocks_unsigned_tampered_and_restricted_evidence_paths(): void
+    public function test_allowlist_display_media_blocks_sensitive_documents_and_expired_urls(): void
     {
         Storage::fake('local');
         Storage::fake('public');
 
-        $imagePath = 'fixed-assets/assets/sample-asset.png';
-        $restrictedPath = 'fixed-assets/modification_doc/secret.jpg';
-        Storage::disk('local')->put($imagePath, 'png-bytes');
-        Storage::disk('local')->put($restrictedPath, 'secret-bytes');
+        $f = $this->createTenantFixture();
 
-        $signedUrl = FixedAssetMediaService::signedUrl($imagePath);
+        $assetImagePath = 'fixed-assets/assets/sample-asset.png';
+        $legacyPhotoPath = 'fixed-assets/branch-uploads/legacy-asset.png';
+        $legacyInvoicePath = 'fixed-assets/branch-uploads/legacy-invoice.pdf';
+        Storage::disk('local')->put($assetImagePath, 'png-bytes');
+        Storage::disk('local')->put($legacyPhotoPath, 'legacy-photo');
+        Storage::disk('local')->put($legacyInvoicePath, 'legacy-invoice');
+
+        FixedAsset::create([
+            'branch_id' => $f['branchA']->id,
+            'code' => 'LEGACY-IMG',
+            'name' => 'Legacy Asset',
+            'image' => $legacyPhotoPath,
+            'status' => AssetStatus::EXCELLENT,
+        ]);
+
+        // Allowlisted display media works when valid and not expired
+        $signedUrl = FixedAssetMediaService::displayUrl($assetImagePath);
         $this->assertStringContainsString('/api/v1/fixed-assets/media/', $signedUrl);
         $this->assertStringNotContainsString('/storage/', $signedUrl);
-
-        // Valid signed URL works
         $this->get($signedUrl)->assertOk();
+
+        // Legacy branch-uploads asset photo works ONLY because it is registered as FixedAsset.image
+        $legacyPhotoUrl = FixedAssetMediaService::displayUrl($legacyPhotoPath);
+        $this->assertNotSame('', $legacyPhotoUrl);
+        $this->get($legacyPhotoUrl)->assertOk();
 
         // Tampered signature fails with 403
         $this->get($signedUrl.'tamper')->assertForbidden();
 
         // Unsigned request fails with 403
-        $token = rtrim(strtr(base64_encode($imagePath), '+/', '-_'), '=');
+        $token = rtrim(strtr(base64_encode($assetImagePath), '+/', '-_'), '=');
         $this->get("/api/v1/fixed-assets/media/{$token}")->assertForbidden();
 
-        // Restricted evidence path returns empty from signedUrl() and 403 even if signed
-        $this->assertSame('', FixedAssetMediaService::signedUrl($restrictedPath));
-        $restrictedToken = rtrim(strtr(base64_encode($restrictedPath), '+/', '-_'), '=');
+        // Expired URL fails with 403
+        Carbon::setTestNow(now()->addMinutes(65));
+        try {
+            $this->get($signedUrl)->assertForbidden();
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        // All sensitive paths (including legacy handover, reports, visual evidence, documentation photos, invoices) are blocked
+        $sensitivePaths = [
+            'fixed-assets/invoices/inv.pdf',
+            $legacyInvoicePath,
+            'fixed-assets/documentation_photo/doc.jpg',
+            'fixed-assets/visual_evidence/vis.jpg',
+            'fixed-assets/modification_doc/secret.jpg',
+            'fixed-assets/handover-evidence/secret.jpg',
+            'fixed-assets/handover/legacy-ev.jpg',
+            'fixed-assets/reports/history.pdf',
+            'fixed-assets/unknown-folder/file.bin',
+        ];
         $routeName = \Illuminate\Support\Facades\Route::has('apilocale.fixed-assets.media')
             ? 'apilocale.fixed-assets.media'
             : 'api.fixed-assets.media';
-        $forgedSigned = URL::temporarySignedRoute($routeName, now()->addMinutes(10), ['token' => $restrictedToken]);
-        $this->get($forgedSigned)->assertForbidden();
+
+        foreach ($sensitivePaths as $sensitive) {
+            Storage::disk('local')->put($sensitive, 'sensitive-bytes');
+            $this->assertSame('', FixedAssetMediaService::displayUrl($sensitive), "Expected empty displayUrl for {$sensitive}");
+            $this->assertSame('', FixedAssetMediaService::signedUrl($sensitive));
+            $this->assertSame('', app(AttachmentService::class)->urlFromPath($sensitive));
+
+            $sensitiveToken = rtrim(strtr(base64_encode($sensitive), '+/', '-_'), '=');
+            $forgedSigned = URL::temporarySignedRoute($routeName, now()->addMinutes(10), ['token' => $sensitiveToken]);
+            $this->get($forgedSigned)->assertForbidden();
+        }
+
+        // AttachmentResource never emits signed/public URLs for sensitive attachments
+        $att = new Attachment(['id' => '01a22e84-0000-0000-0000-000000000001', 'kind' => 'visual_evidence', 'file_name' => 'vis.jpg', 'file_type' => 'image/jpeg', 'file_size' => 15, 'path' => 'fixed-assets/visual_evidence/vis.jpg']);
+        $this->assertSame('', (new AttachmentResource($att))->toArray(request())['url']);
 
         // Non-fixed-assets path (e.g. manager avatar) stays on /storage/
-        $this->assertStringContainsString('/storage/managers/avatar.jpg', FixedAssetMediaService::signedUrl('managers/avatar.jpg'));
+        $this->assertStringContainsString('/storage/managers/avatar.jpg', FixedAssetMediaService::displayUrl('managers/avatar.jpg'));
     }
 
-    public function test_historical_storage_migration_is_idempotent_non_destructive_and_preserves_other_modules(): void
+    public function test_confidential_reports_disposal_and_transfer_evidence_enforce_resource_scoped_auth(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $f = $this->createTenantFixture();
+        $asset = FixedAsset::create([
+            'branch_id' => $f['branchA']->id,
+            'code' => 'SEC-001',
+            'name' => 'Espresso Pro',
+            'image' => 'fixed-assets/assets/espresso.png',
+            'status' => AssetStatus::EXCELLENT,
+        ]);
+        Storage::disk('local')->put('fixed-assets/assets/espresso.png', 'img');
+
+        // 1. Confidential History Report requires Branch Manager auth + same branch
+        $this->actingAs($f['managerA'], 'sanctum');
+        $reportRes = $this->postJson("/api/v1/branch-manager/fixed-assets/assets/{$asset->id}/history/report")->assertCreated();
+        $downloadUrl = $reportRes->json('data.data.downloadUrl');
+        $reportId = $reportRes->json('data.data.reportId');
+        $report = AssetHistoryReport::findOrFail($reportId);
+
+        Storage::disk('local')->assertExists($report->path);
+        Storage::disk('public')->assertMissing($report->path);
+        $this->assertStringContainsString("/api/v1/branch-manager/fixed-assets/assets/{$asset->id}/history/reports/{$reportId}/download", $downloadUrl);
+        $this->assertStringNotContainsString('/storage/', $downloadUrl);
+
+        $this->get($downloadUrl)->assertOk();
+
+        foreach ([$f['managerB'], $f['brand2Manager'], $f['otherManager']] as $foreignManager) {
+            $this->actingAs($foreignManager, 'sanctum');
+            $this->getJson($downloadUrl)->assertNotFound();
+        }
+        auth()->forgetGuards();
+        $this->getJson($downloadUrl)->assertUnauthorized();
+
+        // 2. Disposal visual evidence & Transfer documentation photo require Branch Manager / Brand Owner auth + scope
+        $disposalReq = TransferDisposalRequest::create([
+            'kind' => TransferDisposalKind::DISPOSAL->value,
+            'branch_id' => $f['branchA']->id,
+            'requested_by_id' => $f['managerA']->id,
+            'status' => RequestStatus::PENDING->value,
+            'disposal_date' => now()->toDateString(),
+            'disposal_time' => '10:00',
+            'disposal_method' => 'scrap',
+        ]);
+        $disposalItem = TransferDisposalItem::create([
+            'request_id' => $disposalReq->id,
+            'asset_id' => $asset->id,
+            'disposal_reason' => 'Broken motor',
+            'status' => RequestStatus::PENDING->value,
+        ]);
+        $visPath = 'fixed-assets/visual_evidence/disposal-1.jpg';
+        Storage::disk('local')->put($visPath, 'disposal-evidence-bytes');
+        Attachment::create([
+            'attachable_type' => $disposalItem->getMorphClass(),
+            'attachable_id' => $disposalItem->id,
+            'kind' => 'visual_evidence',
+            'file_name' => 'disposal-1.jpg',
+            'file_type' => 'image/jpeg',
+            'file_size' => 23,
+            'path' => $visPath,
+            'uploaded_by_id' => $f['managerA']->id,
+            'uploaded_at' => now(),
+        ]);
+
+        $this->actingAs($f['managerA'], 'sanctum');
+        $bmDisp = $this->getJson("/api/v1/branch-manager/fixed-assets/requests/disposals/{$disposalItem->id}")->assertOk();
+        $bmDispEvidenceUrl = $bmDisp->json('data.data.asset.evidence_image_url');
+        $this->assertStringContainsString("/api/v1/branch-manager/fixed-assets/requests/disposals/{$disposalItem->id}/evidence", $bmDispEvidenceUrl);
+        $this->get($bmDispEvidenceUrl)->assertOk();
+
+        $this->actingAs($f['managerB'], 'sanctum');
+        $this->getJson($bmDispEvidenceUrl)->assertNotFound();
+        $this->actingAs($f['otherManager'], 'sanctum');
+        $this->getJson($bmDispEvidenceUrl)->assertNotFound();
+
+        $this->actingAs($f['owner'], 'sanctum');
+        $boDisp = $this->getJson("/api/brand-owner/fixed-assets/requests/disposal-and-external-transfer/{$disposalItem->id}")->assertOk();
+        $boDispEvidenceUrl = $boDisp->json('data.asset.evidence_image_url');
+        $this->assertStringContainsString("/api/brand-owner/fixed-assets/requests/disposal-and-external-transfer/{$disposalItem->id}/evidence", $boDispEvidenceUrl);
+        $this->assertStringNotContainsString('/storage/', (string) $boDisp->json('data.asset.image_url'));
+        $this->get($boDispEvidenceUrl)->assertOk();
+
+        // Cross-brand and cross-company owners blocked from both details and evidence
+        foreach ([$f['brand2Owner'], $f['otherOwner']] as $foreignOwner) {
+            $this->actingAs($foreignOwner, 'sanctum');
+            $this->getJson("/api/brand-owner/fixed-assets/requests/disposal-and-external-transfer/{$disposalItem->id}")->assertNotFound();
+            $this->getJson($boDispEvidenceUrl)->assertNotFound();
+        }
+        auth()->forgetGuards();
+        $this->getJson($bmDispEvidenceUrl)->assertUnauthorized();
+        $this->getJson($boDispEvidenceUrl)->assertUnauthorized();
+
+        // 3. Transfer documentation photo scoped to source/recipient branch
+        $transferReq = TransferDisposalRequest::create([
+            'kind' => TransferDisposalKind::TRANSFER_TO_BRANCH->value,
+            'branch_id' => $f['branchA']->id,
+            'recipient_branch_id' => $f['branchB']->id,
+            'requested_by_id' => $f['managerA']->id,
+            'status' => RequestStatus::PENDING->value,
+        ]);
+        $transferItem = TransferDisposalItem::create([
+            'request_id' => $transferReq->id,
+            'asset_id' => $asset->id,
+            'transfer_reason' => 'Rebalance',
+            'status' => RequestStatus::PENDING->value,
+        ]);
+        $docPath = 'fixed-assets/documentation_photo/transfer-1.jpg';
+        Storage::disk('local')->put($docPath, 'transfer-doc-bytes');
+        Attachment::create([
+            'attachable_type' => $transferItem->getMorphClass(),
+            'attachable_id' => $transferItem->id,
+            'kind' => 'documentation_photo',
+            'file_name' => 'transfer-1.jpg',
+            'file_type' => 'image/jpeg',
+            'file_size' => 18,
+            'path' => $docPath,
+            'uploaded_by_id' => $f['managerA']->id,
+            'uploaded_at' => now(),
+        ]);
+
+        $transferEvidenceUrl = "/api/v1/branch-manager/fixed-assets/requests/transfers/{$transferItem->id}/evidence";
+        $this->actingAs($f['managerA'], 'sanctum')->get($transferEvidenceUrl)->assertOk();
+        $this->actingAs($f['managerB'], 'sanctum')->get($transferEvidenceUrl)->assertOk();
+        $this->actingAs($f['brand2Manager'], 'sanctum')->getJson($transferEvidenceUrl)->assertNotFound();
+        $this->actingAs($f['otherManager'], 'sanctum')->getJson($transferEvidenceUrl)->assertNotFound();
+
+        // 4. Brand Owner Transfer & Modification transformers never emit /storage/fixed-assets/
+        $boTransfer = (new BrandOwnerFixedAssetsTransferDetailsResource($transferItem->load('asset', 'request')))->toArray(request());
+        $this->assertStringNotContainsString('/storage/fixed-assets/', $boTransfer['asset']['image_url']);
+        $boDispArr = (new BrandOwnerFixedAssetsDisposalDetailsResource($disposalItem->load('asset', 'request', 'visualEvidence')))->toArray(request());
+        $this->assertStringNotContainsString('/storage/fixed-assets/', $boDispArr['asset']['image_url']);
+    }
+
+    public function test_historical_storage_migration_safe_rollback_idempotency_and_completion_guarantees(): void
     {
         Storage::fake('local');
         Storage::fake('public');
@@ -224,14 +435,20 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
             'status' => AssetStatus::EXCELLENT,
         ]);
 
-        // Historical public handover evidence & legacy modification doc + unrelated expense file
+        // Historical public files, previously private file, new private file, and unrelated module files
         $legacyHandoverPath = 'fixed-assets/handover/legacy-ev.jpg';
         $legacyModPath = 'fixed-assets/modification_doc/legacy-mod.jpg';
+        $previouslyPrivatePath = 'fixed-assets/handover-evidence/already-private.jpg';
+        $newPrivatePath = 'fixed-assets/invoices/new-inv.pdf';
         $unrelatedExpensePath = 'expenses/2026/receipt-99.pdf';
+        $unrelatedPurchasePath = 'purchasing/po-101.pdf';
 
         Storage::disk('public')->put($legacyHandoverPath, 'handover-bytes-v1');
         Storage::disk('public')->put($legacyModPath, 'mod-bytes-v1');
         Storage::disk('public')->put($unrelatedExpensePath, 'expense-bytes-v1');
+        Storage::disk('public')->put($unrelatedPurchasePath, 'purchase-bytes-v1');
+        Storage::disk('local')->put($previouslyPrivatePath, 'prev-private-bytes');
+        Storage::disk('local')->put($newPrivatePath, 'new-private-bytes');
 
         $handover = Handover::create([
             'session_code' => 'HSN-HIST-001',
@@ -282,36 +499,94 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         // Dry-run leaves everything untouched
         $this->artisan('fixed-assets:migrate-private-storage --dry-run')->assertSuccessful();
         Storage::disk('public')->assertExists($legacyHandoverPath);
-        Storage::disk('public')->assertExists($legacyModPath);
         Storage::disk('local')->assertMissing($legacyHandoverPath);
 
-        // Forward migration moves Fixed Assets files to local, removes public copy, leaves expenses untouched
+        // Forward migration moves Fixed Assets files to local, creates manifest & private backups, removes public copies, leaves unrelated modules untouched
         $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
         Storage::disk('local')->assertExists($legacyHandoverPath);
         Storage::disk('local')->assertExists($legacyModPath);
+        Storage::disk('local')->assertExists($previouslyPrivatePath);
+        Storage::disk('local')->assertExists($newPrivatePath);
         Storage::disk('public')->assertMissing($legacyHandoverPath);
         Storage::disk('public')->assertMissing($legacyModPath);
+        Storage::disk('public')->assertMissing($previouslyPrivatePath);
+        Storage::disk('public')->assertMissing($newPrivatePath);
         Storage::disk('public')->assertExists($unrelatedExpensePath);
-        $this->assertSame('handover-bytes-v1', Storage::disk('local')->get($legacyHandoverPath));
-        $this->assertSame('mod-bytes-v1', Storage::disk('local')->get($legacyModPath));
+        Storage::disk('public')->assertExists($unrelatedPurchasePath);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+        Storage::disk('local')->assertExists('fixed-assets-migration/manifests/latest.json');
 
-        // Idempotent re-run succeeds with no errors
+        // Idempotent re-run succeeds with 0 residual public files
         $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
 
         // Authorized access STILL works AFTER migration
         $this->get("/api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$handoverItem->id}/evidence")->assertOk();
         $this->get("/api/v1/branch-manager/fixed-assets/requests/modifications/{$mod->id}/evidence")->assertOk();
 
-        // Cross-branch manager still blocked
-        $this->actingAs($f['managerB'], 'sanctum');
-        $this->get("/api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$handoverItem->id}/evidence")->assertNotFound();
-        $this->get("/api/v1/branch-manager/fixed-assets/requests/modifications/{$mod->id}/evidence")->assertNotFound();
-
-        // Rollback restores files cleanly to public disk
-        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
-        Storage::disk('public')->assertExists($legacyHandoverPath);
-        Storage::disk('public')->assertExists($legacyModPath);
-        Storage::disk('local')->assertMissing($legacyHandoverPath);
+        // Safe Rollback (S6A-02): NEVER writes anything back to public, never touches prev/new private files, restores corrupted migrated file from private backup
+        Storage::disk('local')->delete($legacyModPath);
         Storage::disk('local')->assertMissing($legacyModPath);
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
+        Storage::disk('local')->assertExists($legacyModPath);
+        $this->assertSame('mod-bytes-v1', Storage::disk('local')->get($legacyModPath));
+        $this->assertSame('prev-private-bytes', Storage::disk('local')->get($previouslyPrivatePath));
+        $this->assertSame('new-private-bytes', Storage::disk('local')->get($newPrivatePath));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // S6A-03: Hash conflict returns nonzero exit code and preserves both files without overwriting
+        $conflictPath = 'fixed-assets/modification_doc/conflict.jpg';
+        Storage::disk('public')->put($conflictPath, 'public-version');
+        Storage::disk('local')->put($conflictPath, 'different-local-version');
+
+        $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        $this->assertSame('different-local-version', Storage::disk('local')->get($conflictPath));
+        $this->assertSame('public-version', Storage::disk('public')->get($conflictPath));
+
+        // Safe retry after resolving conflict completes cleanly
+        Storage::disk('public')->put($conflictPath, 'different-local-version');
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+    }
+
+    public function test_storage_migration_fails_nonzero_on_failed_source_deletion_and_retries_safely(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $path = 'fixed-assets/modification_doc/delete-fail.jpg';
+        Storage::disk('public')->put($path, 'delete-fail-bytes');
+
+        $realPublic = Storage::disk('public');
+        $failingDeleteDisk = new class($realPublic)
+        {
+            public function __construct(private readonly mixed $inner) {}
+
+            public function delete($paths): bool
+            {
+                return false;
+            }
+
+            public function __call(string $name, array $arguments): mixed
+            {
+                return $this->inner->{$name}(...$arguments);
+            }
+        };
+
+        Storage::set('public', $failingDeleteDisk);
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        } finally {
+            Storage::set('public', $realPublic);
+        }
+
+        // Public copy remained due to failed delete, local copy & backup exist
+        Storage::disk('public')->assertExists($path);
+        Storage::disk('local')->assertExists($path);
+
+        // Retry with working disk dedupes and completes cleanly with 0 residual public files
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        Storage::disk('public')->assertMissing($path);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
     }
 }

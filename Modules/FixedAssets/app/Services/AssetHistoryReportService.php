@@ -47,7 +47,7 @@ class AssetHistoryReportService
         return [
             'reportId' => (string) $report->id,
             'fileName' => (string) $report->file_name,
-            'downloadUrl' => FixedAssetMediaService::signedUrl($report->path),
+            'downloadUrl' => url("api/v1/branch-manager/fixed-assets/assets/{$report->asset_id}/history/reports/{$report->id}/download"),
             'generatedAt' => optional($report->generated_at)->toIso8601String() ?? '',
         ];
     }

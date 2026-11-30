@@ -139,9 +139,9 @@ class AssetRegisterController extends BaseController
                     abort(422, 'Selected zone is not valid for this branch.');
                 }
 
-                $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/branch-uploads', 'local');
+                $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/assets', 'local');
                 $storedPaths[] = $assetPhotoPath;
-                $invoicePath = $request->file('invoiceImage')->store('fixed-assets/branch-uploads', 'local');
+                $invoicePath = $request->file('invoiceImage')->store('fixed-assets/invoices', 'local');
                 $storedPaths[] = $invoicePath;
 
                 $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::withoutGlobalScope('tenant')->create([

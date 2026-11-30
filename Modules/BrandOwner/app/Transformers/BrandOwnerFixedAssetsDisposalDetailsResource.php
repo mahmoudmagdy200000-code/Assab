@@ -31,15 +31,15 @@ class BrandOwnerFixedAssetsDisposalDetailsResource extends JsonResource
             'submitted_on' => $req?->created_at?->toIso8601String() ?? '',
             'cancellation' => $i->cancellation,
             'asset' => [
-                'image_url' => $asset?->image ? asset('storage/'.$asset->image) : '',
+                'image_url' => $asset?->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($asset->image) : '',
                 'name' => (string) ($asset?->name ?? ''),
                 'code' => (string) ($asset?->code ?? ''),
                 'zone_name' => (string) ($asset?->zone?->name ?? '-'),
                 'condition' => FixedAssetsCondition::fromAny($asset?->status?->value)->value,
                 'reason_for_disposal' => (string) ($i->disposal_reason ?? $i->transfer_reason ?? '-'),
                 'affected_value' => $asset?->value !== null ? (string) $asset->value : '-',
-                'evidence_image_url' => $i->visualEvidence?->path
-                    ? asset('storage/'.$i->visualEvidence->path)
+                'evidence_image_url' => ($i->visualEvidence?->path || $i->documentationPhoto?->path)
+                    ? url("api/brand-owner/fixed-assets/requests/disposal-and-external-transfer/{$i->id}/evidence")
                     : '',
                 'additional_notes' => (string) ($i->condition_description ?? '-'),
             ],

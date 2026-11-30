@@ -36,7 +36,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
 
             return [
                 'image_url' => $hi?->asset_image_snapshot
-                    ? asset('storage/'.$hi->asset_image_snapshot)
+                    ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($hi->asset_image_snapshot)
                     : '',
                 'name' => (string) ($hi?->asset_name_snapshot ?? ''),
                 'id' => (string) $m->id,
@@ -89,7 +89,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                     'signed_at' => $sender?->signed_at?->toIso8601String() ?? '',
                     'note' => '',
                     'image_url' => $sender?->signature_image_path
-                        ? asset('storage/'.$sender->signature_image_path)
+                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($sender->signature_image_path)
                         : '',
                 ],
                 'receiver' => [
@@ -98,7 +98,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                     'signed_at' => $receiver?->signed_at?->toIso8601String() ?? '',
                     'note' => '',
                     'image_url' => $receiver?->signature_image_path
-                        ? asset('storage/'.$receiver->signature_image_path)
+                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($receiver->signature_image_path)
                         : '',
                 ],
             ],
