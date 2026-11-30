@@ -953,4 +953,173 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         Storage::disk('public')->delete($unsafeSkipped);
         $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
     }
+
+    public function test_stage6b_multi_batch_recovery_backup_sha256_corrupted_records_and_residual_detection(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        // 0. Empty state: rollback with zero manifests or journals aborts nonzero
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('ROLLBACK_ABORTED')
+            ->assertExitCode(1);
+
+        $realLocal = Storage::disk('local');
+        $realPublic = Storage::disk('public');
+
+        // Seed previously private & unrelated private files that MUST always be preserved
+        $prevPrivate = 'fixed-assets/handover-evidence/prev-private.jpg';
+        $unrelatedPrivate = 'expenses/private/exp-999.pdf';
+        Storage::disk('local')->put($prevPrivate, 'prev-private-v1');
+        Storage::disk('local')->put($unrelatedPrivate, 'unrelated-private-v1');
+
+        // 1. Batch 1 (interrupted): file1 moves cleanly, file2 fails public deletion -> exits 1
+        $file1 = 'fixed-assets/assets/batch1-asset.png';
+        $file2 = 'fixed-assets/modification_doc/batch1-retry.jpg';
+        Storage::disk('public')->put($file1, 'batch1-asset-bytes');
+        Storage::disk('public')->put($file2, 'batch1-retry-bytes');
+
+        $failSecondDelete = new class($realPublic, $file2)
+        {
+            public function __construct(
+                private readonly mixed $inner,
+                private readonly string $failPath,
+            ) {}
+
+            public function delete($paths): bool
+            {
+                if ($paths === $this->failPath) {
+                    return false;
+                }
+
+                return $this->inner->delete($paths);
+            }
+
+            public function __call(string $name, array $arguments): mixed
+            {
+                return $this->inner->{$name}(...$arguments);
+            }
+        };
+
+        Storage::set('public', $failSecondDelete);
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        } finally {
+            Storage::set('public', $realPublic);
+        }
+
+        Storage::disk('public')->assertMissing($file1);
+        Storage::disk('local')->assertExists($file1);
+        Storage::disk('public')->assertExists($file2);
+        Storage::disk('local')->assertExists($file2);
+
+        $batch1Latest = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $batch1Id = $batch1Latest['batch_id'];
+
+        // 2. Batch 2 (retry + new file + brand-owner/asset-overview file): completes and updates latest.json
+        $file3 = 'brand-owner/asset-overview/01a22e35-72ad-7043-b9fb-4cfea1a1acf6/asset_overview_20261201_report.csv';
+        Storage::disk('public')->put($file3, "Branch,A\n");
+
+        // Ensure distinct second/timestamp ordering when two batches run rapidly
+        Carbon::setTestNow(now()->addSeconds(2));
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        $batch2Latest = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $batch2Id = $batch2Latest['batch_id'];
+        $this->assertNotSame($batch1Id, $batch2Id);
+
+        // Add a newer private file created AFTER migration
+        $newerPrivate = 'fixed-assets/invoices/newer-post-migration.pdf';
+        Storage::disk('local')->put($newerPrivate, 'newer-invoice-bytes');
+
+        // 3. Multi-batch recovery: lose file1 (Batch 1 only) AND file3 (Batch 2), run --rollback WITHOUT --manifest.
+        // Every migration batch MUST be accounted for and restored, while newer & unrelated private files stay intact.
+        Storage::disk('local')->delete([$file1, $file3]);
+        Storage::disk('local')->assertMissing($file1);
+        Storage::disk('local')->assertMissing($file3);
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('batches=2')
+            ->assertSuccessful();
+
+        $this->assertSame('batch1-asset-bytes', Storage::disk('local')->get($file1));
+        $this->assertSame('batch1-retry-bytes', Storage::disk('local')->get($file2));
+        $this->assertSame("Branch,A\n", Storage::disk('local')->get($file3));
+        $this->assertSame('prev-private-v1', Storage::disk('local')->get($prevPrivate));
+        $this->assertSame('unrelated-private-v1', Storage::disk('local')->get($unrelatedPrivate));
+        $this->assertSame('newer-invoice-bytes', Storage::disk('local')->get($newerPrivate));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+        $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
+
+        // 4. Explicit batch recovery (--manifest=<batch1Id>) with corrupted manifest JSON -> falls back to Batch 1 journal
+        $batch1ManifestPath = "fixed-assets-migration/manifests/{$batch1Id}.json";
+        Storage::disk('local')->put($batch1ManifestPath, '{CORRUPT_BATCH1_MANIFEST');
+        Storage::disk('local')->delete($file1);
+        Storage::disk('local')->assertMissing($file1);
+
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batch1Id}")
+            ->expectsOutputToContain('batches=1')
+            ->assertSuccessful();
+        $this->assertSame('batch1-asset-bytes', Storage::disk('local')->get($file1));
+        $this->assertSame('newer-invoice-bytes', Storage::disk('local')->get($newerPrivate));
+
+        // 5. Residual public file detection under brand-owner/asset-overview fails both --rollback --dry-run and forward run
+        $unsafeOverviewResidual = 'brand-owner/asset-overview/..unsafe/residual.csv';
+        Storage::disk('public')->put($unsafeOverviewResidual, 'unsafe-overview');
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')->assertExitCode(1);
+        $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        Storage::disk('public')->delete($unsafeOverviewResidual);
+
+        // 6. Backup SHA-256 verification failure: corrupt Batch 2 backup & delete file3 -> must fail nonzero without writing corrupt bytes
+        $batch2BackupFile3 = "fixed-assets-migration/backups/{$batch2Id}/{$file3}";
+        $originalBackupBytes = (string) Storage::disk('local')->get($batch2BackupFile3);
+        Storage::disk('local')->put($batch2BackupFile3, 'TAMPERED_BACKUP_BYTES');
+        Storage::disk('local')->delete($file3);
+
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batch2Id} --dry-run")
+            ->expectsOutputToContain('Backup SHA-256 mismatch')
+            ->assertExitCode(1);
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batch2Id}")
+            ->expectsOutputToContain('Backup SHA-256 mismatch')
+            ->assertExitCode(1);
+        Storage::disk('local')->assertMissing($file3);
+
+        // Restore genuine backup and confirm recovery succeeds cleanly
+        Storage::disk('local')->put($batch2BackupFile3, $originalBackupBytes);
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batch2Id}")->assertSuccessful();
+        $this->assertSame("Branch,A\n", Storage::disk('local')->get($file3));
+
+        // 7. Corrupted recovery records: corrupt one journal entry (entry_sha256 mismatch) while manifest is also corrupt -> MUST fail nonzero
+        $journalDir = "fixed-assets-migration/journals/{$batch1Id}";
+        $journalFiles = Storage::disk('local')->files($journalDir);
+        sort($journalFiles);
+        $targetJournal = collect($journalFiles)->first(fn (string $f) => str_contains($f, '-moved.json'));
+        $this->assertNotNull($targetJournal);
+
+        $originalJournal = (string) Storage::disk('local')->get((string) $targetJournal);
+        $decodedJournal = json_decode($originalJournal, true);
+        $decodedJournal['payload']['sha256'] = str_repeat('0', 64); // breaks entry_sha256 verification
+        Storage::disk('local')->put($batch1ManifestPath, '{CORRUPT_AGAIN');
+        Storage::disk('local')->put((string) $targetJournal, json_encode($decodedJournal));
+
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batch1Id}")
+            ->expectsOutputToContain('entry_sha256 mismatch')
+            ->assertExitCode(1);
+
+        // Also fails in all-batch rollback (does not silently ignore Batch 1 corruption)
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('entry_sha256 mismatch')
+            ->assertExitCode(1);
+
+        // Restore journal & verify clean all-batch dry-run & rollback succeed
+        Storage::disk('local')->put((string) $targetJournal, $originalJournal);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')->assertSuccessful();
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
+        $this->assertSame('newer-invoice-bytes', Storage::disk('local')->get($newerPrivate));
+        $this->assertSame('unrelated-private-v1', Storage::disk('local')->get($unrelatedPrivate));
+    }
 }

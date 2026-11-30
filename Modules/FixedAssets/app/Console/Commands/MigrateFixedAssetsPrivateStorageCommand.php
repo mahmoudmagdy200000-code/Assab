@@ -28,11 +28,12 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     protected $description = 'Idempotently migrate Fixed Assets & Asset Overview export files from public storage to private (local) storage with immutable verified journals, atomic manifest replacement, completion guarantees, and non-public rollback.';
 
-    private int $journalSeq = 0;
+    /** @var array<string, int> */
+    private array $journalSeqByBatch = [];
 
     public function handle(): int
     {
-        $this->journalSeq = 0;
+        $this->journalSeqByBatch = [];
         $dryRun = (bool) $this->option('dry-run');
 
         if ((bool) $this->option('rollback')) {
@@ -312,30 +313,33 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     /**
      * Safe private rollback: NEVER copies files to public storage and NEVER touches
-     * previously private or newly created files. Recovers from manifest OR immutable
-     * verified journal entries even if latest.json or manifest JSON is corrupted.
+     * previously private or newly created files. Accounts for every migration batch
+     * (or the explicitly requested --manifest batch) and recovers from manifests or
+     * immutable verified journals even if latest.json or manifest JSON is corrupted.
      */
     private function handleSafeRollback(bool $dryRun): int
     {
         $localDisk = Storage::disk('local');
         $publicDisk = Storage::disk('public');
 
-        $resolved = $this->resolveRecoveryRecord($localDisk, $this->option('manifest'));
-        if ($resolved === null) {
+        $manifestOption = $this->option('manifest');
+        $plan = $this->resolveRecoveryPlan($localDisk, $manifestOption);
+        if ($plan['batches'] === [] && $plan['corrupted_batches'] === 0 && $plan['corrupted_journal_entries'] === 0) {
             $this->error('ROLLBACK_ABORTED: No valid private migration manifest or verified journal found.');
 
             return self::FAILURE;
         }
 
-        $manifestPath = $resolved['manifest_path'];
-        $manifest = $resolved['manifest'];
-        $batchId = (string) ($manifest['batch_id'] ?? '');
-
         $verified = 0;
         $restored = 0;
-        $errors = 0;
+        $errors = $plan['corrupted_batches'] + $plan['corrupted_journal_entries'];
+        $accountedBatches = count($plan['batches']);
 
-        foreach ($manifest['entries'] as $entry) {
+        foreach ($plan['corrupted_messages'] as $msg) {
+            $this->error($msg);
+        }
+
+        foreach ($plan['entries'] as $entry) {
             $status = $entry['status'] ?? '';
             if (! in_array($status, ['moved', 'deduped', 'copied_pending_delete', 'delete_failed'], true)) {
                 continue;
@@ -346,6 +350,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $backupPath = (string) ($entry['backup_path'] ?? '');
 
             if ($path === '' || $expectedHash === '') {
+                $this->error("ROLLBACK_ERROR: Incomplete recovery entry metadata for path '{$path}'.");
                 $errors++;
 
                 continue;
@@ -397,7 +402,8 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
         if ($dryRun) {
             $this->info(sprintf(
-                'Dry-run safe rollback: verified=%d would_restore=%d errors=%d residual_public=%d',
+                'Dry-run safe rollback: batches=%d verified=%d would_restore=%d errors=%d residual_public=%d',
+                $accountedBatches,
                 $verified,
                 $restored,
                 $errors,
@@ -407,25 +413,31 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             return $errors > 0 ? self::FAILURE : self::SUCCESS;
         }
 
-        $manifest['rolled_back_at'] = now()->toIso8601String();
-        $manifest['rollback_verified'] = $verified;
-        $manifest['rollback_restored'] = $restored;
-        $manifest['rollback_errors'] = $errors;
+        foreach ($plan['batches'] as $batchRecord) {
+            $batchId = (string) ($batchRecord['batch_id'] ?? '');
+            $manifestPath = $batchRecord['manifest_path'];
+            $manifest = $batchRecord['manifest'];
 
-        if ($batchId !== '' && ! $this->appendVerifiedJournal($localDisk, $batchId, 'rolled_back', [
-            'verified' => $verified,
-            'restored' => $restored,
-            'errors' => $errors,
-        ])) {
-            $this->error('JOURNAL_FAILED: Could not persist rollback journal entry.');
+            $manifest['rolled_back_at'] = now()->toIso8601String();
+            $manifest['rollback_verified'] = $verified;
+            $manifest['rollback_restored'] = $restored;
+            $manifest['rollback_errors'] = $errors;
 
-            return self::FAILURE;
-        }
+            if ($batchId !== '' && ! $this->appendVerifiedJournal($localDisk, $batchId, 'rolled_back', [
+                'verified' => $verified,
+                'restored' => $restored,
+                'errors' => $errors,
+            ])) {
+                $this->error("JOURNAL_FAILED: Could not persist rollback journal entry for batch {$batchId}.");
 
-        if ($manifestPath !== null && ! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
-            $this->error('MANIFEST_FAILED: Could not persist rollback audit state.');
+                return self::FAILURE;
+            }
 
-            return self::FAILURE;
+            if ($manifestPath !== null && $errors === 0 && ($manifest['status'] ?? '') !== 'reconstructed_from_journal' && ! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
+                $this->error("MANIFEST_FAILED: Could not persist rollback audit state for batch {$batchId}.");
+
+                return self::FAILURE;
+            }
         }
 
         if ($errors > 0) {
@@ -433,7 +445,8 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         $this->info(sprintf(
-            'Safe private rollback complete (public access kept closed): verified=%d restored=%d residual_public=0',
+            'Safe private rollback complete (public access kept closed): batches=%d verified=%d restored=%d residual_public=0',
+            $accountedBatches,
             $verified,
             $restored,
         ));
@@ -442,15 +455,28 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
     }
 
     /**
-     * Resolve recovery record resiliently:
-     * 1. Explicit --manifest batch (manifest JSON, falling back to its immutable journal).
-     * 2. latest.json pointer (only if valid and points to a valid manifest/journal).
-     * 3. Fallback scan of all manifests and immutable journals (newest valid batch wins).
+     * Resolve recovery plan resiliently:
+     * - When --manifest is given, resolve only that specific batch (manifest JSON -> journal fallback).
+     * - When --manifest is omitted, account for EVERY batch across manifests, journals, and latest.json,
+     *   ordered chronologically so newer valid entries for the same path supersede older ones, while
+     *   earlier-batch entries remain covered and any corrupted recovery record is surfaced.
      *
-     * @return array{manifest_path: ?string, manifest: array<string, mixed>}|null
+     * @return array{
+     *     batches: array<int, array{batch_id: string, manifest_path: ?string, manifest: array<string, mixed>}>,
+     *     entries: array<int, array<string, mixed>>,
+     *     corrupted_batches: int,
+     *     corrupted_journal_entries: int,
+     *     corrupted_messages: array<int, string>
+     * }
      */
-    private function resolveRecoveryRecord($localDisk, mixed $manifestOption): ?array
+    private function resolveRecoveryPlan($localDisk, mixed $manifestOption): array
     {
+        $batches = [];
+        $entriesByPath = [];
+        $corruptedBatches = 0;
+        $corruptedJournalEntries = 0;
+        $corruptedMessages = [];
+
         if (is_string($manifestOption) && $manifestOption !== '') {
             $batchId = str_ends_with($manifestOption, '.json')
                 ? pathinfo($manifestOption, PATHINFO_FILENAME)
@@ -459,63 +485,202 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 ? $manifestOption
                 : self::MANIFEST_DIR."/{$batchId}.json";
 
-            $manifest = $this->readValidManifest($localDisk, $manifestPath);
-            if ($manifest !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+            $resolved = $this->resolveSingleBatch($localDisk, $batchId, $manifestPath);
+            $corruptedJournalEntries += $resolved['corrupted_journal_entries'];
+            array_push($corruptedMessages, ...$resolved['corrupted_messages']);
+
+            if ($resolved['manifest'] === null) {
+                if ($resolved['corrupted_journal_entries'] > 0 || $localDisk->exists($manifestPath) || $localDisk->exists(self::JOURNAL_DIR."/{$batchId}")) {
+                    $corruptedBatches++;
+                    $corruptedMessages[] = "ROLLBACK_ERROR: Corrupted or unrecoverable recovery record for batch {$batchId}.";
+                }
+
+                return [
+                    'batches' => [],
+                    'entries' => [],
+                    'corrupted_batches' => $corruptedBatches,
+                    'corrupted_journal_entries' => $corruptedJournalEntries,
+                    'corrupted_messages' => $corruptedMessages,
+                ];
             }
 
-            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
+            foreach ($resolved['manifest']['entries'] as $entry) {
+                if (is_array($entry) && is_string($entry['path'] ?? null)) {
+                    $entriesByPath[$entry['path']] = $entry;
+                }
+            }
 
-            return $reconstructed !== null
-                ? ['manifest_path' => $manifestPath, 'manifest' => $reconstructed]
-                : null;
+            return [
+                'batches' => [[
+                    'batch_id' => $batchId,
+                    'manifest_path' => $manifestPath,
+                    'manifest' => $resolved['manifest'],
+                ]],
+                'entries' => array_values($entriesByPath),
+                'corrupted_batches' => $corruptedBatches,
+                'corrupted_journal_entries' => $corruptedJournalEntries,
+                'corrupted_messages' => $corruptedMessages,
+            ];
         }
 
+        // Discover EVERY batch across journals, manifests, and latest.json.
+        $discovered = [];
+
+        foreach ($localDisk->directories(self::JOURNAL_DIR) as $dir) {
+            $batchId = basename($dir);
+            if ($batchId !== '') {
+                $discovered[$batchId] = self::MANIFEST_DIR."/{$batchId}.json";
+            }
+        }
+
+        foreach ($localDisk->files(self::MANIFEST_DIR) as $manifestFile) {
+            $base = basename($manifestFile);
+            if (! str_ends_with($manifestFile, '.json') || $base === 'latest.json' || str_contains($manifestFile, '.tmp.')) {
+                continue;
+            }
+            $batchId = pathinfo($manifestFile, PATHINFO_FILENAME);
+            if ($batchId !== '') {
+                $discovered[$batchId] = $manifestFile;
+            }
+        }
+
+        $latestBatchId = null;
         $latest = $this->readValidJson($localDisk, self::MANIFEST_DIR.'/latest.json');
         if (is_array($latest) && is_string($latest['manifest_path'] ?? null)) {
-            $manifestPath = $latest['manifest_path'];
-            $manifest = $this->readValidManifest($localDisk, $manifestPath);
-            if ($manifest !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
-            }
-            $batchId = is_string($latest['batch_id'] ?? null)
+            $latestManifestPath = $latest['manifest_path'];
+            $latestBatchId = is_string($latest['batch_id'] ?? null) && $latest['batch_id'] !== ''
                 ? $latest['batch_id']
-                : pathinfo($manifestPath, PATHINFO_FILENAME);
-            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
-            if ($reconstructed !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $reconstructed];
+                : pathinfo($latestManifestPath, PATHINFO_FILENAME);
+            if ($latestBatchId !== '') {
+                $discovered[$latestBatchId] = $latestManifestPath;
             }
         }
 
-        // latest.json missing or corrupted -> recover from newest valid journal or manifest
-        $journalDirs = $localDisk->directories(self::JOURNAL_DIR);
-        rsort($journalDirs);
-        foreach ($journalDirs as $dir) {
-            $batchId = basename($dir);
-            $manifestPath = self::MANIFEST_DIR."/{$batchId}.json";
-            $manifest = $this->readValidManifest($localDisk, $manifestPath);
-            if ($manifest !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+        if ($discovered === []) {
+            return [
+                'batches' => [],
+                'entries' => [],
+                'corrupted_batches' => 0,
+                'corrupted_journal_entries' => 0,
+                'corrupted_messages' => [],
+            ];
+        }
+
+        // Order batches chronologically (timestamp/migrated_at, with latest.json batch last if same second).
+        $batchList = [];
+        foreach ($discovered as $batchId => $manifestPath) {
+            $resolved = $this->resolveSingleBatch($localDisk, $batchId, $manifestPath);
+            $sortKey = $this->batchSortTimestamp($localDisk, $batchId, $resolved['manifest']);
+            $isLatest = ($latestBatchId !== null && $batchId === $latestBatchId) ? 1 : 0;
+            $batchList[] = [
+                'batch_id' => $batchId,
+                'manifest_path' => $manifestPath,
+                'resolved' => $resolved,
+                'sort_ts' => $sortKey,
+                'is_latest' => $isLatest,
+            ];
+        }
+
+        usort($batchList, static function (array $a, array $b): int {
+            return [$a['sort_ts'], $a['is_latest'], $a['batch_id']]
+                <=> [$b['sort_ts'], $b['is_latest'], $b['batch_id']];
+        });
+
+        foreach ($batchList as $item) {
+            $batchId = $item['batch_id'];
+            $manifestPath = $item['manifest_path'];
+            $resolved = $item['resolved'];
+
+            $corruptedJournalEntries += $resolved['corrupted_journal_entries'];
+            array_push($corruptedMessages, ...$resolved['corrupted_messages']);
+
+            if ($resolved['manifest'] === null) {
+                if ($resolved['empty_clean_journal']) {
+                    continue;
+                }
+                $corruptedBatches++;
+                $corruptedMessages[] = "ROLLBACK_ERROR: Corrupted or unrecoverable recovery record for batch {$batchId}.";
+
+                continue;
             }
-            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
-            if ($reconstructed !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $reconstructed];
+
+            $batches[] = [
+                'batch_id' => $batchId,
+                'manifest_path' => $manifestPath,
+                'manifest' => $resolved['manifest'],
+            ];
+
+            foreach ($resolved['manifest']['entries'] as $entry) {
+                if (is_array($entry) && is_string($entry['path'] ?? null)) {
+                    $entriesByPath[$entry['path']] = $entry;
+                }
             }
         }
 
-        $manifestFiles = array_values(array_filter(
-            $localDisk->files(self::MANIFEST_DIR),
-            fn (string $f) => str_ends_with($f, '.json') && basename($f) !== 'latest.json' && ! str_contains($f, '.tmp.'),
-        ));
-        rsort($manifestFiles);
-        foreach ($manifestFiles as $manifestPath) {
-            $manifest = $this->readValidManifest($localDisk, $manifestPath);
-            if ($manifest !== null) {
-                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+        return [
+            'batches' => $batches,
+            'entries' => array_values($entriesByPath),
+            'corrupted_batches' => $corruptedBatches,
+            'corrupted_journal_entries' => $corruptedJournalEntries,
+            'corrupted_messages' => $corruptedMessages,
+        ];
+    }
+
+    /**
+     * @return array{
+     *     manifest: ?array<string, mixed>,
+     *     corrupted_journal_entries: int,
+     *     corrupted_messages: array<int, string>,
+     *     empty_clean_journal: bool
+     * }
+     */
+    private function resolveSingleBatch($localDisk, string $batchId, string $manifestPath): array
+    {
+        $manifest = $this->readValidManifest($localDisk, $manifestPath);
+        if ($manifest !== null) {
+            return [
+                'manifest' => $manifest,
+                'corrupted_journal_entries' => 0,
+                'corrupted_messages' => [],
+                'empty_clean_journal' => false,
+            ];
+        }
+
+        $journal = $this->reconstructManifestFromJournal($localDisk, $batchId);
+
+        return [
+            'manifest' => $journal['manifest'],
+            'corrupted_journal_entries' => $journal['corrupted_entries'],
+            'corrupted_messages' => $journal['corrupted_messages'],
+            'empty_clean_journal' => ($journal['manifest'] === null && $journal['valid_events'] > 0 && $journal['corrupted_entries'] === 0),
+        ];
+    }
+
+    private function batchSortTimestamp($localDisk, string $batchId, ?array $manifest): int
+    {
+        if (is_array($manifest) && is_string($manifest['migrated_at'] ?? null)) {
+            $ts = strtotime($manifest['migrated_at']);
+            if ($ts !== false) {
+                return $ts;
             }
         }
 
-        return null;
+        if (preg_match('/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/', $batchId, $m) === 1) {
+            $ts = strtotime("{$m[1]}-{$m[2]}-{$m[3]} {$m[4]}:{$m[5]}:{$m[6]}");
+            if ($ts !== false) {
+                return $ts;
+            }
+        }
+
+        $dir = self::JOURNAL_DIR."/{$batchId}";
+        if ($localDisk->exists($dir)) {
+            $files = $localDisk->files($dir);
+            if ($files !== []) {
+                return (int) $localDisk->lastModified($files[0]);
+            }
+        }
+
+        return 0;
     }
 
     private function readValidManifest($disk, string $path): ?array
@@ -542,11 +707,24 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         return is_array($decoded) ? $decoded : null;
     }
 
-    private function reconstructManifestFromJournal($localDisk, string $batchId): ?array
+    /**
+     * @return array{
+     *     manifest: ?array<string, mixed>,
+     *     valid_events: int,
+     *     corrupted_entries: int,
+     *     corrupted_messages: array<int, string>
+     * }
+     */
+    private function reconstructManifestFromJournal($localDisk, string $batchId): array
     {
         $dir = self::JOURNAL_DIR."/{$batchId}";
         if (! $localDisk->exists($dir)) {
-            return null;
+            return [
+                'manifest' => null,
+                'valid_events' => 0,
+                'corrupted_entries' => 0,
+                'corrupted_messages' => [],
+            ];
         }
 
         $files = array_values(array_filter(
@@ -557,21 +735,32 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
         $entriesByPath = [];
         $validEvents = 0;
+        $corruptedEntries = 0;
+        $corruptedMessages = [];
 
         foreach ($files as $file) {
             $record = $this->readValidJson($localDisk, $file);
             if (! is_array($record)) {
+                $corruptedEntries++;
+                $corruptedMessages[] = "ROLLBACK_ERROR: Corrupted journal JSON at {$file}.";
+
                 continue;
             }
             $expectedHash = (string) ($record['entry_sha256'] ?? '');
             $payload = $record['payload'] ?? null;
             $event = (string) ($record['event'] ?? '');
             if ($expectedHash === '' || ! is_array($payload) || $event === '') {
+                $corruptedEntries++;
+                $corruptedMessages[] = "ROLLBACK_ERROR: Incomplete journal metadata at {$file}.";
+
                 continue;
             }
 
             $canonical = json_encode(['batch_id' => $record['batch_id'] ?? '', 'seq' => $record['seq'] ?? 0, 'event' => $event, 'payload' => $payload], JSON_UNESCAPED_SLASHES);
             if (! is_string($canonical) || hash('sha256', $canonical) !== $expectedHash) {
+                $corruptedEntries++;
+                $corruptedMessages[] = "ROLLBACK_ERROR: Journal entry_sha256 mismatch at {$file}.";
+
                 continue;
             }
 
@@ -582,13 +771,23 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         if ($validEvents === 0 || $entriesByPath === []) {
-            return null;
+            return [
+                'manifest' => null,
+                'valid_events' => $validEvents,
+                'corrupted_entries' => $corruptedEntries,
+                'corrupted_messages' => $corruptedMessages,
+            ];
         }
 
         return [
-            'batch_id' => $batchId,
-            'status' => 'reconstructed_from_journal',
-            'entries' => array_values($entriesByPath),
+            'manifest' => [
+                'batch_id' => $batchId,
+                'status' => 'reconstructed_from_journal',
+                'entries' => array_values($entriesByPath),
+            ],
+            'valid_events' => $validEvents,
+            'corrupted_entries' => $corruptedEntries,
+            'corrupted_messages' => $corruptedMessages,
         ];
     }
 
@@ -652,8 +851,21 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     private function appendVerifiedJournal($localDisk, string $batchId, string $event, array $payload): bool
     {
-        $this->journalSeq++;
-        $seq = $this->journalSeq;
+        if (! isset($this->journalSeqByBatch[$batchId])) {
+            $dir = self::JOURNAL_DIR."/{$batchId}";
+            $maxSeq = 0;
+            if ($localDisk->exists($dir)) {
+                foreach ($localDisk->files($dir) as $existingFile) {
+                    if (preg_match('/^(\d+)-/', basename($existingFile), $m) === 1) {
+                        $maxSeq = max($maxSeq, (int) $m[1]);
+                    }
+                }
+            }
+            $this->journalSeqByBatch[$batchId] = $maxSeq;
+        }
+
+        $this->journalSeqByBatch[$batchId]++;
+        $seq = $this->journalSeqByBatch[$batchId];
         $paddedSeq = str_pad((string) $seq, 5, '0', STR_PAD_LEFT);
         $journalPath = self::JOURNAL_DIR."/{$batchId}/{$paddedSeq}-{$event}.json";
 
