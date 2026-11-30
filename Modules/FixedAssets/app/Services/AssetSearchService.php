@@ -3,6 +3,7 @@
 namespace Modules\FixedAssets\Services;
 
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Modules\FixedAssets\Enums\AssetStatus;
@@ -34,7 +35,14 @@ class AssetSearchService
             $matching = $this->applyQuickFilter($matching, $key, $authUserId);
         }
 
-        $items = (clone $matching)->orderBy('name')->get();
+        $query = clone $matching;
+        match ($payload['sort_by'] ?? 'name_asc') {
+            'name_desc' => $query->orderByDesc('name'),
+            'newest' => $query->orderByDesc('created_at'),
+            'value_desc' => $query->orderByDesc('value'),
+            default => $query->orderBy('name'),
+        };
+        $items = $query->get();
         $matchingCount = $items->count();
 
         $statusCounts = (clone $matching)
@@ -56,27 +64,59 @@ class AssetSearchService
         ];
     }
 
-    public function searchByImage(string $branchId): array
+    public function searchByImage(string $branchId, ?UploadedFile $file = null): array
     {
         $base = FixedAsset::query()
             ->with(['zone', 'assetType', 'assignedTo'])
             ->where('branch_id', $branchId);
 
+        $totalItems = (int) (clone $base)->count();
+        $stem = $file ? trim(pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)) : '';
+
+        $matching = clone $base;
+        if ($stem !== '') {
+            $needle = '%'.str_replace(['-', '_'], '%', $stem).'%';
+            $stemHits = (clone $base)->where(function (Builder $q) use ($needle, $stem) {
+                $q->where('name', 'like', $needle)
+                    ->orWhere('code', 'like', '%'.$stem.'%');
+            });
+            $matching = $stemHits->exists()
+                ? $stemHits
+                : (clone $base)->whereNotNull('image')->where('image', '!=', '');
+        } else {
+            $matching = (clone $base)->whereNotNull('image')->where('image', '!=', '');
+        }
+
+        $items = (clone $matching)->orderBy('name')->get();
+        $statusCounts = (clone $matching)
+            ->select('status', DB::raw('COUNT(*) as total'))
+            ->groupBy('status')
+            ->pluck('total', 'status')
+            ->toArray();
+
         return [
             'asset_type_name' => '',
             'summary' => [
-                'total_items' => (int) (clone $base)->count(),
-                'total_items_matching_search' => 0,
-                'total_items_matching_search_excellent_status' => 0,
-                'total_items_matching_search_maintenance_status' => 0,
-                'total_items_matching_search_problem_status' => 0,
+                'total_items' => $totalItems,
+                'total_items_matching_search' => $items->count(),
+                'total_items_matching_search_excellent_status' => (int) ($statusCounts[AssetStatus::EXCELLENT->value] ?? 0),
+                'total_items_matching_search_maintenance_status' => (int) ($statusCounts[AssetStatus::NEED_ATTENTION->value] ?? 0),
+                'total_items_matching_search_problem_status' => (int) ($statusCounts[AssetStatus::PROBLEM->value] ?? 0),
             ],
-            'items' => collect(),
+            'items' => $items,
         ];
     }
 
     private function applyGeneralFilters(Builder $q, array $payload): Builder
     {
+        $searchText = trim((string) ($payload['query'] ?? ''));
+        if ($searchText !== '') {
+            $q->where(function (Builder $sub) use ($searchText) {
+                $sub->where('name', 'like', '%'.$searchText.'%')
+                    ->orWhere('code', 'like', '%'.$searchText.'%');
+            });
+        }
+
         if (! empty($payload['zone_id'])) {
             $q->where('zone_id', $payload['zone_id']);
         }

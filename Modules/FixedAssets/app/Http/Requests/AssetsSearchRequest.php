@@ -19,10 +19,12 @@ class AssetsSearchRequest extends FormRequest
     {
         return [
             'search_type' => ['required', 'string', 'in:'.implode(',', SearchType::values())],
-            'zone_id' => ['required_if:search_type,general', 'nullable', 'uuid', 'exists:asset_zones,id'],
-            'type_id' => ['required_if:search_type,general', 'nullable', 'uuid', 'exists:asset_types,id'],
-            'employee_id' => ['required_if:search_type,general', 'nullable', 'uuid'],
-            'date' => ['required_if:search_type,general', 'nullable', 'date'],
+            'query' => ['nullable', 'string', 'max:120'],
+            'sort_by' => ['nullable', 'string', 'in:name_asc,name_desc,newest,value_desc'],
+            'zone_id' => ['nullable', 'uuid', 'exists:asset_zones,id'],
+            'type_id' => ['nullable', 'uuid', 'exists:asset_types,id'],
+            'employee_id' => ['nullable', 'uuid'],
+            'date' => ['nullable', 'date'],
             'quick_search_key' => [
                 'required_if:search_type,quick',
                 'nullable',

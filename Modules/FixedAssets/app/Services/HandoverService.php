@@ -313,6 +313,13 @@ class HandoverService
             if ($handover->status !== HandoverStatus::PENDING) {
                 throw new RuntimeException('Sender can only sign after the recipient has signed.');
             }
+            $existing = HandoverSignature::query()
+                ->where('handover_id', (string) $handover->id)
+                ->where('role', HandoverSignatureRole::SENDER->value)
+                ->first();
+            if ($existing !== null) {
+                return $existing;
+            }
             $signature = HandoverSignature::create([
                 'handover_id' => (string) $handover->id,
                 'role' => HandoverSignatureRole::SENDER->value,
