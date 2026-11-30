@@ -84,6 +84,17 @@ class FixedAssetsRegisterTest extends TestCase
         ], $overrides);
     }
 
+    private function scopedAccountant(Branch $branch): AsabUser
+    {
+        $user = AsabUser::create([
+            'company_id' => $this->company->id, 'name' => 'Scoped accountant',
+            'email' => 'scoped+'.uniqid().'@fa.test', 'password' => 'secret-password', 'status' => 'active',
+        ]);
+        AsabUserRole::create(['user_id' => $user->id, 'role_key' => 'accountant', 'scope' => 'branch', 'branch_ids' => [$branch->id]]);
+        CompanyUser::create(['company_id' => $this->company->id, 'user_id' => $user->id, 'role_key' => 'accountant', 'status' => 'active']);
+        return $user;
+    }
+
     private function convert(Operation $op, array $overrides = [])
     {
         return $this->acc()->postJson(
@@ -202,6 +213,69 @@ class FixedAssetsRegisterTest extends TestCase
         $this->assertSame(4, Asset::count());
     }
 
+    public function test_invoice_value_is_distributed_exactly_in_halalas_across_branches_and_quantity(): void
+    {
+        $op = Operation::create([
+            'public_id' => OperationSequence::next('EXP'), 'company_id' => $this->company->id,
+            'branch_id' => $this->branchA->id, 'module_key' => 'expenses',
+            'payload' => ['invoices' => [['invNum' => 'INV-REMAINDER', 'desc' => 'Equip', 'amountHalalas' => 10001, 'vatHalalas' => 0]]],
+            'amount' => 10001, 'match' => 'exact', 'origin' => 'mobile', 'status' => Operation::STATUS_PENDING, 'operation_date' => now(),
+        ]);
+        $draft = $this->convert($op, ['targetBranches' => [$this->branchA->id, $this->branchB->id], 'qty' => 2])->assertCreated()->json();
+
+        $assets = $this->acc()->postJson("/api/v1/company/me/asset-drafts/{$draft['draftId']}/confirm")->assertCreated()->json('createdAssets');
+        $costs = array_column($assets, 'cost');
+        $this->assertSame([2501, 2500, 2500, 2500], $costs);
+        $this->assertSame(10001, array_sum($costs));
+        $this->assertSame(4, Asset::where('original_value_documented', true)->count());
+    }
+
+    public function test_invoice_draft_read_confirm_and_discard_require_source_and_every_target_branch(): void
+    {
+        $sourceOutsideScope = $this->convert($this->statement(null, $this->branchB->id), ['targetBranches' => [$this->branchA->id]])->assertCreated()->json();
+        $allTargetsRequired = $this->convert($this->statement(), ['targetBranches' => [$this->branchA->id, $this->branchB->id]])->assertCreated()->json();
+        $scoped = $this->scopedAccountant($this->branchA);
+
+        $this->actingAs($scoped, 'sanctum')->postJson("/api/v1/company/me/expense-invoices/{$this->statement()->id}/convert-to-asset-draft", $this->wizard(['targetBranches' => [$this->branchB->id]]))->assertNotFound();
+
+        $this->actingAs($scoped, 'sanctum')->getJson('/api/v1/accountant/asset-drafts')->assertOk()->assertJsonCount(0, 'data');
+        $this->actingAs($scoped, 'sanctum')->postJson("/api/v1/accountant/asset-drafts/{$sourceOutsideScope['draftId']}/confirm")->assertNotFound();
+        $this->actingAs($scoped, 'sanctum')->postJson("/api/v1/company/me/asset-drafts/{$sourceOutsideScope['draftId']}/discard")->assertNotFound();
+        $this->actingAs($scoped, 'sanctum')->postJson("/api/v1/company/me/asset-drafts/{$allTargetsRequired['draftId']}/confirm")->assertNotFound();
+        $this->actingAs($scoped, 'sanctum')->deleteJson("/api/v1/accountant/asset-drafts/{$allTargetsRequired['draftId']}")->assertNotFound();
+
+        $this->assertSame('draft', AssetDraft::where('draft_id', $sourceOutsideScope['draftId'])->value('status'));
+        $this->assertSame('draft', AssetDraft::where('draft_id', $allTargetsRequired['draftId'])->value('status'));
+        $this->assertSame(0, Asset::count());
+    }
+
+    public function test_head_accountant_is_read_only_on_asset_aliases_but_can_read_and_export(): void
+    {
+        $head = AsabUser::create(['company_id' => $this->company->id, 'name' => 'Head accountant', 'email' => 'head@fa.test', 'password' => 'secret-password', 'status' => 'active']);
+        AsabUserRole::create(['user_id' => $head->id, 'role_key' => 'head', 'scope' => 'all']);
+        CompanyUser::create(['company_id' => $this->company->id, 'user_id' => $head->id, 'role_key' => 'head', 'status' => 'active']);
+        $op = $this->statement();
+        $draft = $this->convert($op)->assertCreated()->json();
+        $asset = Asset::create(['company_id' => $this->company->id, 'public_id' => 'FA-HEAD-1', 'name' => 'Head target', 'category' => 'kitchen', 'branch_id' => $this->branchA->id, 'cost' => 100, 'book_value' => 100, 'original_value_documented' => true, 'status' => 'pending_branch']);
+
+        $this->actingAs($head, 'sanctum')->getJson('/api/v1/accountant/assets')->assertOk();
+        $this->actingAs($head, 'sanctum')->get('/api/v1/accountant/assets/export?format=csv')->assertOk();
+        $this->actingAs($head, 'sanctum')->postJson('/api/v1/accountant/assets', ['name' => 'No', 'category' => 'kitchen', 'branchId' => $this->branchA->id, 'cost' => 1])->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson('/api/v1/company/me/assets/import', [])->assertForbidden();
+        $this->actingAs($head, 'sanctum')->getJson('/api/v1/accountant/assets/import/template')->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson('/api/v1/accountant/assets/import/not-a-batch/confirm', [])->assertForbidden();
+        $this->actingAs($head, 'sanctum')->patchJson("/api/v1/company/me/assets/{$asset->id}", ['name' => 'No'])->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/accountant/assets/{$asset->id}/confirm")->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/accountant/assets/{$asset->id}/custody-transfer", [])->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/company/me/expense-invoices/{$op->id}/convert-to-asset-draft", $this->wizard())->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/accountant/expense-invoices/{$op->id}/convert-to-asset", $this->wizard())->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/accountant/asset-drafts/{$draft['draftId']}/confirm")->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("/api/v1/company/me/asset-drafts/{$draft['draftId']}/discard")->assertForbidden();
+
+        $this->assertSame('draft', AssetDraft::where('draft_id', $draft['draftId'])->value('status'));
+        $this->assertSame('pending_branch', $asset->fresh()->status);
+    }
+
     public function test_a_confirmed_draft_cannot_be_discarded(): void
     {
         $draft = $this->convert($this->statement())->assertStatus(201)->json();
@@ -264,6 +338,85 @@ class FixedAssetsRegisterTest extends TestCase
         $this->acc()->getJson('/api/v1/company/me/assets?search=ثلاجة')->assertOk()->assertJsonCount(1, 'data');
         $this->acc()->getJson('/api/v1/company/me/assets?category=tech')->assertOk()->assertJsonCount(1, 'data');
         $this->acc()->getJson('/api/v1/company/me/assets?search=سالم')->assertOk()->assertJsonCount(1, 'data');
+    }
+
+    public function test_filtered_exports_match_the_paged_register_and_documented_value_totals(): void
+    {
+        for ($i = 0; $i < 45; $i++) {
+            $branch = $i % 2 === 0 ? $this->branchA : $this->branchB;
+            Asset::create([
+                'company_id' => $this->company->id, 'public_id' => 'FA-EXPORT-'.str_pad((string) $i, 3, '0', STR_PAD_LEFT),
+                'name' => 'ExportMatch '.$i, 'category' => 'kitchen', 'branch_id' => $branch->id,
+                'cost' => 1000 + $i, 'original_value_documented' => true, 'book_value' => 1000 + $i,
+                'useful_life_months' => 60, 'case_type' => 'acc_register', 'status' => 'pending_branch', 'purchased_at' => '2026-05-10',
+            ]);
+        }
+        Asset::create(['company_id' => $this->company->id, 'public_id' => 'FA-EXPORT-OTHER', 'name' => 'Different', 'category' => 'tech', 'branch_id' => $this->branchA->id, 'cost' => 90000, 'book_value' => 90000, 'original_value_documented' => true, 'status' => 'pending_branch', 'purchased_at' => '2026-05-10']);
+
+        $allIds = [];
+        $page = 1;
+        do {
+            $body = $this->acc()->getJson('/api/v1/accountant/assets?'.http_build_query([
+                'page' => $page, 'pageSize' => 7, 'search' => 'ExportMatch', 'category' => 'kitchen',
+                'branchId' => $this->branchA->id, 'status' => 'pending_branch', 'year' => 2026,
+            ]))->assertOk()->json();
+            $allIds = array_merge($allIds, array_column($body['data'], 'publicId'));
+            $report = $body['meta']['branchReport'];
+            $this->assertCount(1, $report);
+            $this->assertSame(23, $report[0]['count']);
+            $page++;
+        } while ($page <= $body['meta']['totalPages']);
+
+        $this->assertSame(23, count($allIds));
+        $response = $this->acc()->get('/api/v1/company/me/assets/export?'.http_build_query([
+            'format' => 'csv', 'search' => 'ExportMatch', 'category' => 'kitchen',
+            'branchId' => $this->branchA->id, 'status' => 'pending_branch', 'year' => 2026,
+        ]))->assertOk();
+        $path = $response->baseResponse->getFile()->getPathname();
+        $rows = array_map('str_getcsv', file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES));
+        $this->assertCount(24, $rows);
+        $exportIds = array_column(array_slice($rows, 1), 0);
+        $this->assertEqualsCanonicalizing($allIds, $exportIds);
+        $exportTotalHalalas = array_sum(array_map(fn ($row) => (int) round((float) $row[6] * 100), array_slice($rows, 1)));
+        $this->assertSame(23_506, $exportTotalHalalas);
+        $this->assertSame($exportTotalHalalas, array_sum(array_column($report, 'totalCostHalalas')));
+
+        $head = AsabUser::create(['company_id' => $this->company->id, 'name' => 'Export head', 'email' => 'export-head@fa.test', 'password' => 'secret-password', 'status' => 'active']);
+        AsabUserRole::create(['user_id' => $head->id, 'role_key' => 'head', 'scope' => 'all']);
+        CompanyUser::create(['company_id' => $this->company->id, 'user_id' => $head->id, 'role_key' => 'head', 'status' => 'active']);
+        $headIds = [];
+        for ($headPage = 1; $headPage <= 4; $headPage++) {
+            $headBody = $this->actingAs($head, 'sanctum')->getJson('/api/v1/accountant/assets?'.http_build_query([
+                'page' => $headPage, 'pageSize' => 7, 'search' => 'ExportMatch', 'category' => 'kitchen',
+                'branchId' => $this->branchA->id, 'status' => 'pending_branch', 'year' => 2026,
+            ]))->assertOk()->json();
+            $headIds = array_merge($headIds, array_column($headBody['data'], 'publicId'));
+            $this->assertSame(23_506, array_sum(array_column($headBody['meta']['branchReport'], 'totalCostHalalas')));
+            $this->assertSame(0, array_sum(array_column($headBody['meta']['branchReport'], 'undocumentedCount')));
+        }
+        $this->assertEqualsCanonicalizing($allIds, $headIds);
+        $headExport = $this->actingAs($head, 'sanctum')->get('/api/v1/accountant/assets/export?'.http_build_query([
+            'format' => 'csv', 'search' => 'ExportMatch', 'category' => 'kitchen',
+            'branchId' => $this->branchA->id, 'status' => 'pending_branch', 'year' => 2026,
+        ]))->assertOk();
+        $headPath = $headExport->baseResponse->getFile()->getPathname();
+        $headRows = array_map('str_getcsv', file($headPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES));
+        $this->assertEqualsCanonicalizing($exportIds, array_column(array_slice($headRows, 1), 0));
+        $this->assertSame($exportTotalHalalas, array_sum(array_map(fn ($row) => (int) round((float) $row[6] * 100), array_slice($headRows, 1))));
+        @unlink($headPath);
+
+        $headXlsx = $this->actingAs($head, 'sanctum')->get('/api/v1/accountant/assets/export?'.http_build_query([
+            'format' => 'xlsx', 'search' => 'ExportMatch', 'category' => 'kitchen',
+            'branchId' => $this->branchA->id, 'status' => 'pending_branch', 'year' => 2026,
+        ]))->assertOk();
+        $xlsxPath = $headXlsx->baseResponse->getFile()->getPathname();
+        $xlsx = \PhpOffice\PhpSpreadsheet\IOFactory::load($xlsxPath);
+        $xlsxRows = $xlsx->getActiveSheet()->toArray(null, true, true, false);
+        $this->assertEqualsCanonicalizing($exportIds, array_column(array_slice($xlsxRows, 1), 0));
+        $this->assertSame($exportTotalHalalas, array_sum(array_map(fn ($row) => (int) round((float) $row[6] * 100), array_slice($xlsxRows, 1))));
+        $xlsx->disconnectWorksheets();
+        @unlink($xlsxPath);
+        @unlink($path);
     }
 
     public function test_asset_create_enforces_the_useful_life_enum_and_removes_depreciation(): void

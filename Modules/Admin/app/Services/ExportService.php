@@ -42,7 +42,10 @@ class ExportService
     public function make(string $format, string $filename, array $headings, array $rows): BinaryFileResponse
     {
         $format = in_array($format, ['xlsx', 'csv'], true) ? $format : 'xlsx';
-        $tmp = tempnam(sys_get_temp_dir(), 'asab_export_');
+        $temporaryDirectory = storage_path('framework/cache');
+        if (! is_dir($temporaryDirectory)) mkdir($temporaryDirectory, 0775, true);
+        $tmp = tempnam($temporaryDirectory, 'asab_export_');
+        if ($tmp === false) throw new \RuntimeException('Could not allocate the export file.');
 
         $writer = $format === 'csv' ? new CsvWriter : new XlsxWriter;
         $writer->openToFile($tmp);
@@ -656,19 +659,18 @@ class ExportService
      *
      * @param  string[]|null  $branchIds
      */
-    public function assets(string $format, string|array $companyId, ?string $category, ?string $branchId, ?array $branchIds = null): BinaryFileResponse
+    public function assets(string $format, string|array $companyId, ?string $category, ?string $branchId, ?array $branchIds = null, array $filters = []): BinaryFileResponse
     {
         $q = Asset::whereIn('company_id', (array) $companyId);
         if ($branchIds !== null) {
             $q->whereIn('branch_id', $branchIds);
         }
-        if ($category) {
-            $q->where('category', $category);
-        }
-        if ($branchId) {
-            $q->where('branch_id', $branchId);
-        }
-        $assets = $q->orderBy('public_id')->limit(10000)->get();
+        $filters['category'] = $filters['category'] ?? $category;
+        $filters['branchId'] = $filters['branchId'] ?? $branchId;
+        $q = app(FixedAssetRegisterFilters::class)->apply($q, $filters);
+        // Exports represent the complete filtered register. Pagination belongs
+        // to the interactive list; a fixed row cap silently omitted later pages.
+        $assets = $q->orderBy('public_id')->get();
         $branchNames = $this->branchNames($assets->pluck('branch_id'));
 
         $headings = ['رمز الأصل', 'الاسم', 'التصنيف', 'الرقم التسلسلي', 'الفرع', 'تاريخ الشراء', 'سعر الشراء (ر.س)', 'العمر الإنتاجي (شهر)', 'الإهلاك الشهري (ر.س)', 'الإهلاك السنوي (ر.س)', 'القيمة الدفترية (ر.س)', 'العهدة', 'الحالة'];

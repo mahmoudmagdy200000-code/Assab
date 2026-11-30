@@ -6,11 +6,17 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
+use Modules\Admin\Models\AsabCompany;
+use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AssetDraft;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetCustodyTransfer;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Employee;
+use Modules\Admin\Services\AssetDraftService;
+use Modules\Branch\Models\Branch;
 use Modules\FixedAssets\Models\ReceiveSession;
+use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\TransferDisposalItem;
 use Modules\FixedAssets\Models\TransferDisposalRequest;
 use Modules\FixedAssets\Services\ReceiveAssetsService;
@@ -126,6 +132,69 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertSame($recipient->branch_id, $asset->fresh()->branch_id);
         $this->assertSame($recipient->id, $item->fresh()->received_by_id);
         $this->assertSame(1, $asset->timelines()->where('event_type', 'received')->count());
+    }
+
+    public function test_mysql_serializes_duplicate_draft_confirmation_and_exact_value_allocation(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable R3 MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        $draft = $this->stage3Draft();
+
+        [$assets, $replay] = $this->race(
+            fn () => count(app(AssetDraftService::class)->confirm($draft)),
+            ['asset_draft_confirm', '-', $draft->id, []],
+        );
+        $this->assertSame(4, $assets);
+        $this->assertSame('conflict', $replay);
+        $persisted = Asset::where('company_id', $draft->company_id)->get();
+        $this->assertCount(4, $persisted);
+        $this->assertSame(10001, (int) $persisted->sum('cost'));
+        $this->assertTrue($persisted->every(fn (Asset $asset) => $asset->original_value_documented));
+        $this->assertSame(4, PendingReceipt::whereIn('asab_asset_id', $persisted->pluck('id'))->count());
+    }
+
+    public function test_mysql_serializes_concurrent_draft_confirm_and_discard_in_both_orders(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable R3 MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+
+        $discardFirst = $this->stage3Draft();
+        [$discardResult, $confirmAfterDiscard] = $this->race(
+            function () use ($discardFirst) { app(AssetDraftService::class)->discard($discardFirst); return 'discarded'; },
+            ['asset_draft_confirm', '-', $discardFirst->id, []],
+        );
+        $this->assertSame('discarded', $discardResult);
+        $this->assertSame('conflict', $confirmAfterDiscard);
+        $this->assertSame('discarded', $discardFirst->fresh()->status);
+
+        $confirmFirst = $this->stage3Draft();
+        [$confirmResult, $discardAfterConfirm] = $this->race(
+            fn () => count(app(AssetDraftService::class)->confirm($confirmFirst)),
+            ['asset_draft_discard', '-', $confirmFirst->id, []],
+        );
+        $this->assertSame(4, $confirmResult);
+        $this->assertSame('conflict', $discardAfterConfirm);
+        $this->assertSame('confirmed', $confirmFirst->fresh()->status);
+    }
+
+    private function stage3Draft(): AssetDraft
+    {
+        $company = AsabCompany::create(['name' => 'R3 Stage3 Draft Co', 'plan' => 'Professional', 'status' => 'active']);
+        $brand = AsabBrand::create(['company_id' => $company->id, 'name' => 'R3 Stage3 Brand', 'sub_status' => 'active', 'status' => 'active']);
+        $branches = Branch::factory()->count(2)->create(['asab_company_id' => $company->id, 'asab_brand_id' => $brand->id]);
+
+        return AssetDraft::create([
+            'draft_id' => 'R3-'.Str::upper(Str::random(10)), 'company_id' => $company->id,
+            'amount' => 10001, 'asset_name' => 'R3 allocation asset', 'category' => 'kitchen',
+            'useful_life_months' => 60, 'target_branches' => $branches->pluck('id')->all(),
+            'custodian' => 'R3 accountant', 'qty' => 2, 'status' => 'draft',
+        ]);
     }
 
     /** @return array{mixed, string} */

@@ -415,6 +415,14 @@ class AccountantController extends AsabController
     public function convertToAsset(Request $request, AssetDraftService $drafts, string $invoiceId): JsonResponse
     {
         return $this->run(function () use ($request, $drafts, $invoiceId) {
+            if ($this->tenant->roleKey === 'head' && ! $this->tenant->isAdmin) {
+                throw new \Modules\Admin\Exceptions\AsabException(
+                    'ROLE_FORBIDDEN',
+                    'Head accountant has read-only access to fixed assets.',
+                    'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                    403,
+                );
+            }
             $data = $request->validate([
                 'invoiceIndex' => 'sometimes|integer|min:0',
                 'assetName' => 'required|string|max:200',

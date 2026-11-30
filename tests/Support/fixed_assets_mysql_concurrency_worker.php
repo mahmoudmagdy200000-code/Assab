@@ -5,6 +5,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\Sanctum;
 use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Models\AssetDraft;
+use Modules\Admin\Services\AssetDraftService;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Services\ReceiveAssetsService;
 use Modules\FixedAssets\Services\TransferDisposalService;
@@ -43,12 +45,18 @@ try {
         $result = app(ReceiveAssetsService::class)->confirmSingle(
             $id, 'from_branch', $payload, BranchManager::findOrFail($actorId),
         )['session_id'];
+    } elseif ($operation === 'asset_draft_confirm') {
+        $result = count(app(AssetDraftService::class)->confirm(AssetDraft::findOrFail($id)));
+    } elseif ($operation === 'asset_draft_discard') {
+        app(AssetDraftService::class)->discard(AssetDraft::findOrFail($id));
+        $result = 'discarded';
     } else {
         throw new RuntimeException('Unsupported worker operation.');
     }
     fwrite(STDOUT, "RESULT={$result}\n");
 } catch (Throwable $exception) {
-    if (in_array($operation ?? '', ['transfer', 'receipt'], true) && $exception->getCode() === 409) {
+    if (in_array($operation ?? '', ['transfer', 'receipt', 'asset_draft_confirm', 'asset_draft_discard'], true)
+        && ($exception->getCode() === 409 || ($exception instanceof \Modules\Admin\Exceptions\AsabException && $exception->status === 409))) {
         fwrite(STDOUT, "RESULT=conflict\n");
         exit(0);
     }

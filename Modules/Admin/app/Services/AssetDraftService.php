@@ -41,27 +41,29 @@ class AssetDraftService
      */
     public function convert(Operation $op, int $invoiceIndex, array $data, AsabUser $actor): array
     {
-        $this->invoices->assertNotConverted($op, $invoiceIndex);
-        $invoice = $this->invoices->invoiceAt($op, $invoiceIndex);
-
-        $preTax = ExpenseEnums::split(
-            (int) ($invoice['amountHalalas'] ?? 0),
-            isset($invoice['vatHalalas']) ? (int) $invoice['vatHalalas'] : null,
-        )['preTaxHalalas'];
-        $amount = $preTax > 0 ? $preTax : (int) ($data['amount'] ?? 0);
-        $branchName = $op->branch_id ? Branch::whereKey($op->branch_id)->value('name') : null;
-
-        $draft = DB::transaction(function () use ($op, $invoiceIndex, $invoice, $data, $actor, $amount, $branchName) {
+        $draft = DB::transaction(function () use ($op, $invoiceIndex, $data, $actor) {
+            // The invoice flag and draft row form one conversion decision. Lock
+            // the source operation before checking that flag so two requests
+            // cannot both convert the same invoice index.
+            $lockedOp = Operation::whereKey($op->getKey())->lockForUpdate()->firstOrFail();
+            $this->invoices->assertNotConverted($lockedOp, $invoiceIndex);
+            $invoice = $this->invoices->invoiceAt($lockedOp, $invoiceIndex);
+            $preTax = ExpenseEnums::split(
+                (int) ($invoice['amountHalalas'] ?? 0),
+                isset($invoice['vatHalalas']) ? (int) $invoice['vatHalalas'] : null,
+            )['preTaxHalalas'];
+            $amount = $preTax > 0 ? $preTax : (int) ($data['amount'] ?? 0);
+            $branchName = $lockedOp->branch_id ? Branch::whereKey($lockedOp->branch_id)->value('name') : null;
             $draft = AssetDraft::create([
                 'draft_id' => 'DRAFT-'.strtoupper(Str::random(8)),
                 'company_id' => $actor->company_id,
-                'expense_op_id' => $op->id,
+                'expense_op_id' => $lockedOp->id,
                 'inv_num' => $data['invNum'] ?? ($invoice['invNum'] ?? null),
                 'vendor' => $data['vendor'] ?? ($invoice['vendor'] ?? null),
                 'desc' => $invoice['desc'] ?? null,
                 'amount' => $amount,
                 'expense_branch' => $branchName,
-                'expense_date' => $invoice['date'] ?? $op->operation_date,
+                'expense_date' => $invoice['date'] ?? $lockedOp->operation_date,
                 'asset_name' => $data['assetName'],
                 'category' => $data['category'],
                 'useful_life_months' => $data['usefulLifeMonths'] ?? 60,
@@ -73,7 +75,7 @@ class AssetDraftService
                 'created_by_id' => $actor->id,
             ]);
 
-            $this->invoices->markConverted($op, $invoiceIndex, $draft->draft_id);
+            $this->invoices->markConverted($lockedOp, $invoiceIndex, $draft->draft_id);
 
             return $draft;
         });
@@ -94,24 +96,26 @@ class AssetDraftService
      */
     public function confirm(AssetDraft $draft): array
     {
-        $this->assertOpen($draft);
-
         $branches = $draft->target_branches ?: [null];
         $qty = max(1, (int) $draft->qty);
-        $perAsset = (int) round($draft->amount / $qty);
+        $assetCount = count($branches) * $qty;
+        $baseCost = intdiv((int) $draft->amount, $assetCount);
+        $remainder = (int) $draft->amount % $assetCount;
 
         $created = AssetSequence::createBatch(
             $draft->company_id,
-            count($branches) * $qty,
-            fn (array $publicIds) => DB::transaction(function () use ($draft, $branches, $qty, $perAsset, $publicIds) {
+            $assetCount,
+            fn (array $publicIds) => DB::transaction(function () use ($draft, $branches, $qty, $baseCost, $remainder, $publicIds) {
                 // Re-read under the write path: two confirms racing on the same
                 // draft must not both pass the status guard.
                 $fresh = AssetDraft::whereKey($draft->id)->lockForUpdate()->firstOrFail();
                 $this->assertOpen($fresh);
 
                 $assets = [];
+                $unitIndex = 0;
                 foreach ($branches as $branchId) {
                     for ($i = 0; $i < $qty; $i++) {
+                        $cost = $baseCost + ($unitIndex < $remainder ? 1 : 0);
                         $assets[] = Asset::create([
                             'company_id' => $draft->company_id,
                             'public_id' => array_shift($publicIds),
@@ -119,14 +123,16 @@ class AssetDraftService
                             'category' => $draft->category,
                             'branch_id' => $branchId,
                             'inv_num' => $draft->inv_num,
-                            'cost' => $perAsset,
-                            'book_value' => $perAsset,
+                            'cost' => $cost,
+                            'original_value_documented' => true,
+                            'book_value' => $cost,
                             'useful_life_months' => $draft->useful_life_months,
                             'case_type' => 'acc_register',
                             'status' => 'pending_branch',
                             'custodian' => $draft->custodian,
                             'purchased_at' => $draft->expense_date ?? now(),
                         ]);
+                        $unitIndex++;
                     }
                 }
                 $fresh->update(['status' => 'confirmed', 'converted_at' => now()]);
@@ -150,8 +156,11 @@ class AssetDraftService
 
     public function discard(AssetDraft $draft): void
     {
-        $this->assertOpen($draft);
-        $draft->update(['status' => 'discarded']);
+        DB::transaction(function () use ($draft) {
+            $fresh = AssetDraft::whereKey($draft->getKey())->lockForUpdate()->firstOrFail();
+            $this->assertOpen($fresh);
+            $fresh->update(['status' => 'discarded']);
+        });
     }
 
     /** @return array<string, mixed> the ACC-2.6 drafts-panel row */

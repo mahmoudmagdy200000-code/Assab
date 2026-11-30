@@ -10,7 +10,9 @@ use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetDraft;
+use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\AssetDraftService;
+use Modules\Admin\Services\FixedAssetRegisterFilters;
 use Modules\Admin\Services\AssetSequence;
 use Modules\Admin\Services\RealtimeBroadcaster;
 use Modules\Admin\Support\AssetEnums;
@@ -43,38 +45,10 @@ class AssetController extends AsabController
                 'pageSize' => 'sometimes|integer|min:1|max:100',
             ]);
 
-            $q = $this->scopeToAssignedBranches(Asset::query()->with('custodyTransfers'));
-            if (($status = $request->query('status')) && $status !== 'all') {
-                $q->where('status', $status);
-            }
-            if (($category = $request->query('category')) && $category !== 'all') {
-                $categoryValues = AssetEnums::categoryQueryValues((string) $category);
-                if ($categoryValues !== []) {
-                    $q->whereIn('category', $categoryValues);
-                }
-            }
-            if (($brandId = $request->query('brandId')) && $brandId !== 'all') {
-                $brandBranchIds = \Modules\Branch\Models\Branch::query()
-                    ->where('asab_brand_id', $brandId)
-                    ->pluck('id')
-                    ->all();
-                $q->whereIn('branch_id', $brandBranchIds ?: ['__none__']);
-            }
-            if (($branch = $request->query('branchId')) && $branch !== 'all') {
-                $q->where('branch_id', $branch);
-            }
-            if ($year = $request->query('year')) {
-                $yearInt = (int) $year;
-                $q->where(function ($w) use ($yearInt) {
-                    $w->whereYear('purchased_at', $yearInt)
-                        ->orWhere(fn ($n) => $n->whereNull('purchased_at')->whereYear('created_at', $yearInt));
-                });
-            }
-            if ($search = $request->query('search')) {
-                $q->where(fn ($w) => $w->where('name', 'like', "%{$search}%")
-                    ->orWhere('public_id', 'like', "%{$search}%")
-                    ->orWhere('custodian', 'like', "%{$search}%"));
-            }
+            $q = app(FixedAssetRegisterFilters::class)->apply(
+                $this->scopeToAssignedBranches(Asset::query()->with('custodyTransfers')),
+                $request->only(['status', 'category', 'brandId', 'branchId', 'year', 'search']),
+            );
 
             $branchReport = $this->branchReport(clone $q);
 
@@ -326,7 +300,7 @@ class AssetController extends AsabController
 
         return AssetDraft::where('company_id', $request->user()->company_id)
             ->where('status', 'draft')->orderByDesc('created_at')->limit(100)->get()
-            ->filter(fn (AssetDraft $d) => $this->draftInScope($d, $branchIds))
+            ->filter(fn (AssetDraft $d) => $this->draftInScope($d, $branchIds) && $this->sourceInvoiceInScope($d))
             ->values();
     }
 
@@ -341,17 +315,24 @@ class AssetController extends AsabController
             ->where(fn ($q) => $q->where('draft_id', $draftId)->orWhere('id', $draftId))
             ->firstOrFail();
 
-        if (! $this->draftInScope($draft, $this->assignedBranchIds())) {
+        if (! $this->draftInScope($draft, $this->assignedBranchIds()) || ! $this->sourceInvoiceInScope($draft)) {
             throw (new ModelNotFoundException)->setModel(AssetDraft::class);
         }
 
         return $draft;
     }
 
-    /** Scoped users only see drafts targeting at least one assigned branch. */
+    /** Every target branch and the source invoice must be within the caller's scope. */
     private function draftInScope(AssetDraft $draft, ?array $branchIds): bool
     {
-        return $branchIds === null || array_intersect($draft->target_branches ?? [], $branchIds) !== [];
+        $targets = array_values(array_unique(array_map('strval', $draft->target_branches ?? [])));
+        return $targets !== [] && ($branchIds === null || array_diff($targets, $branchIds) === []);
+    }
+
+    private function sourceInvoiceInScope(AssetDraft $draft): bool
+    {
+        if ($draft->expense_op_id === null) return false;
+        return $this->scopeToAssignedBranches(Operation::query())->whereKey($draft->expense_op_id)->exists();
     }
 
     private function primeBranchNames(array $assets): void

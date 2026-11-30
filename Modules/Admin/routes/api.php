@@ -451,6 +451,11 @@ Route::prefix('v1')->group(function () {
 
                 Route::get('assets', [AssetController::class, 'index']);
                 Route::post('assets', [AssetController::class, 'store']);
+                Route::post('assets/import', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'preview']);
+                Route::get('assets/import/template', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'template']);
+                Route::post('assets/import/preview', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'preview']);
+                Route::post('assets/import/{batchId}/confirm', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'confirm']);
+                Route::get('assets/export', [\Modules\Admin\Http\Controllers\Company\ExportController::class, 'assetsExport']);
                 Route::post('assets/{id}/custody-transfer', [\Modules\Admin\Http\Controllers\Accountant\AssetCustodyTransferController::class, 'store']);
                 Route::post('assets/{id}/confirm', [AssetController::class, 'confirm']);
                 Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
@@ -884,12 +889,17 @@ Route::prefix('v1')->group(function () {
                     Route::post('waste/{id}/reject', [WasteController::class, 'reject']);
 
                     Route::get('assets/export', [CompanyExportController::class, 'assetsExport']);
+                    Route::get('assets/import/template', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'template']);
+                    Route::post('assets/import', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'preview']);
+                    Route::post('assets/import/preview', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'preview']);
+                    Route::post('assets/import/{batchId}/confirm', [\Modules\Admin\Http\Controllers\Accountant\AssetImportController::class, 'confirm']);
                     Route::get('assets', [AssetController::class, 'index']);
                     Route::post('assets', [AssetController::class, 'store']);
                     Route::post('assets/{id}/custody-transfer', [\Modules\Admin\Http\Controllers\Accountant\AssetCustodyTransferController::class, 'store']);
                     Route::get('assets/{id}/attachments', [AssetController::class, 'attachments']);
                     Route::get('assets/{id}/attachments/{attachmentId}/download', [AssetController::class, 'downloadAttachment']);
-                    Route::post('assets/import', [AccountantCompanyController::class, 'importAssets']);
+                    // Legacy upload URL is a preview-only alias. Confirmation
+                    // must name selected preview row IDs and resend the same file.
                     Route::patch('assets/{id}', [AccountantCompanyController::class, 'updateAsset']);
 
                     Route::get('shifts/configs', [AccountantCompanyController::class, 'shiftConfigs']);
