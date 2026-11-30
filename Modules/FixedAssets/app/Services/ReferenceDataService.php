@@ -57,8 +57,16 @@ class ReferenceDataService
 
     public function branches(string $excludeBranchId): Collection
     {
+        $sourceBranch = Branch::query()->find($excludeBranchId, ['id', 'asab_company_id', 'asab_brand_id']);
+
+        if (! $sourceBranch || ! $sourceBranch->asab_company_id || ! $sourceBranch->asab_brand_id) {
+            return collect();
+        }
+
         return Branch::query()
             ->where('id', '!=', $excludeBranchId)
+            ->where('asab_company_id', $sourceBranch->asab_company_id)
+            ->where('asab_brand_id', $sourceBranch->asab_brand_id)
             ->orderBy('name')
             ->get(['id', 'name', 'image'])
             ->map(fn ($b) => [

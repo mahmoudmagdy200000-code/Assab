@@ -185,8 +185,12 @@ class TransferDisposalService
     public function approveTransfer(string $requestId, string $branchId, BranchManager $manager): TransferDisposalRequest
     {
         return DB::transaction(function () use ($requestId, $branchId, $manager) {
+            $resolvedRequestId = TransferDisposalRequest::query()->where('id', $requestId)->exists()
+                ? $requestId
+                : (TransferDisposalItem::query()->where('id', $requestId)->value('request_id') ?? $requestId);
+
             $request = TransferDisposalRequest::query()
-                ->where('id', $requestId)
+                ->where('id', $resolvedRequestId)
                 ->where('branch_id', $branchId)
                 ->whereIn('kind', [
                     TransferDisposalKind::TRANSFER_TO_BRANCH->value,

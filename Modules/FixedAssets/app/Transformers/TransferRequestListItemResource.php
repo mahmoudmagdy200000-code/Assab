@@ -22,6 +22,7 @@ class TransferRequestListItemResource extends JsonResource
 
         return [
             'id' => (string) $i->id,
+            'request_id' => (string) ($req?->id ?? ''),
             'asset_name' => (string) ($asset?->name ?? ''),
             'status' => $i->status?->value ?? '',
             'condition' => $asset?->status?->value ?? AssetStatus::EXCELLENT->value,

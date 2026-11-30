@@ -202,6 +202,7 @@ class EmployeeLedgerService
             'autoDeductFromSalary' => $current < 0,
             'hasDebitBalance' => $current < 0,
             'settlementStatus' => $settlementStatus,
+            'settlementId' => $pendingSettlement?->id,
             'totalCredit' => (int) (clone $windowed)->where('movement_type', 'credit')->sum('amount'),
             'totalDebit' => (int) (clone $windowed)->where('movement_type', 'debit')->sum('amount'),
             'movementCount' => $total,
