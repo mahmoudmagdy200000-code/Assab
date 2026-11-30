@@ -98,6 +98,10 @@ class FixedAssetIncidentTest extends TestCase
         $this->postJson($alias, ['amount' => '70.00', 'reason' => 'Documented incident'])->assertUnprocessable();
         $decision = ['decision' => 'charge', 'reason' => 'Documented incident'];
         $this->postJson($path.'/incident-decision', $decision)->assertOk()->assertJsonPath('data.decision', 'charge');
+        $timeline = collect($this->getJson($path)->assertOk()->json('data.timelines'))->firstWhere('decision', 'charge');
+        $this->assertSame('Documented incident', $timeline['decision_reason']);
+        $this->assertSame(12345, $timeline['amount_halalas']);
+        $this->assertStringContainsString('123.45', $timeline['name']);
         $this->postJson($path.'/incident-decision', $decision)->assertOk();
         $this->postJson($alias, ['amount' => '123.45', 'reason' => 'Documented incident'])->assertOk();
         $this->postJson($path.'/incident-decision', [...$decision, 'decision' => 'reject'])->assertConflict();
