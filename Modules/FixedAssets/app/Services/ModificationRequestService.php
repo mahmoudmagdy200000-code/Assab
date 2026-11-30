@@ -23,7 +23,7 @@ class ModificationRequestService
     public function paginate(string $branchId, int $page = 1, int $perPage = 15): LengthAwarePaginator
     {
         return ModificationRequest::query()
-            ->with(['asset:id,name'])
+            ->with(['asset:id,name', 'incident'])
             ->where('branch_id', $branchId)
             ->orderByDesc('created_at')
             ->paginate(perPage: $perPage, page: $page);
@@ -86,6 +86,7 @@ class ModificationRequestService
                 'asset.assignedTo',
                 'doneActions',
                 'attachment',
+                'incident.timelines',
                 'timelines' => fn ($q) => $q->orderBy('occurred_at'),
             ])
             ->where('id', $requestId)

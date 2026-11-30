@@ -39,7 +39,10 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                     ? asset('storage/'.$hi->asset_image_snapshot)
                     : '',
                 'name' => (string) ($hi?->asset_name_snapshot ?? ''),
-                'id' => $m->id,
+                'id' => (string) $m->id,
+                'status' => $m->reviewStatus(),
+                'decision_reason' => $m->reviewReason(),
+                'employee_responsible' => $m->incident?->employee_name ?? $m->employee_responsible,
                 'incident' => $m->incident ? (new FixedAssetIncidentResource($m->incident))->resolve() : null,
                 'subtitle' => (string) ($hi?->asset_type_name_snapshot ?? ''),
                 'affected_value' => $hi?->value_snapshot !== null
@@ -65,7 +68,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
         return [
             'id' => (string) $r->id,
             'incident' => $r->incident ? (new FixedAssetIncidentResource($r->incident))->resolve() : null,
-            'status' => $r->incident?->decision ?? $r->status?->value ?? 'pending',
+            'status' => MajorDiscrepancyRequest::groupReviewStatus($rejectedRequests),
             'route_details' => [
                 'request_id' => (string) ($handover?->id ?? ''),
                 'session_code' => (string) ($handover?->session_code ?? ''),
@@ -112,8 +115,9 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
             'salary_deduction_reason' => (string) ($r->salary_deduction_reason ?? ''),
             'approved_on' => ($r->incident?->decided_at ?? $r->bo_decided_at)?->toIso8601String() ?? '',
             'cancellation' => $r->cancellation,
-            'timelines' => TimelineItemResource::collection($r->timelines
-                ->concat($r->incident?->timelines ?? [])->unique('id')->sortBy('occurred_at')->values())->resolve(),
+            'timelines' => TimelineItemResource::collection($rejectedRequests
+                ->flatMap(fn (MajorDiscrepancyRequest $item) => $item->timelines->concat($item->incident?->timelines ?? []))
+                ->unique('id')->sortBy('occurred_at')->values())->resolve(),
         ];
     }
 }

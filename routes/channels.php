@@ -135,25 +135,8 @@ Broadcast::channel('chat.session.{sessionId}', function ($user, $sessionId) {
 // Fixed Assets handover session channel — only sender and recipient may subscribe
 Broadcast::channel('handover-session.{sessionId}', function ($user, $sessionId) {
     $handover = Handover::query()
-        ->select(['id', 'sender_id', 'recipient_type', 'recipient_id'])
+        ->select(['id', 'branch_id', 'sender_id', 'recipient_type', 'recipient_id'])
         ->find($sessionId);
 
-    if (! $handover) {
-        return false;
-    }
-
-    $userKey = (string) $user->getKey();
-
-    if ((string) $handover->sender_id === $userKey) {
-        return true;
-    }
-
-    if (
-        (string) $handover->recipient_id === $userKey
-        && in_array($user->getMorphClass(), [$handover->recipient_type, get_class($user)], true)
-    ) {
-        return true;
-    }
-
-    return false;
+    return $handover?->hasParticipant($user) ?? false;
 }, ['guards' => ['sanctum']]);

@@ -40,15 +40,24 @@ try {
             throw new RuntimeException('Unexpected custody response: '.$response->getContent());
         }
         $result = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR)['id'];
-    } elseif ($operation === 'asset_incident_decide') {
+    } elseif (in_array($operation, ['asset_incident_decide', 'handover_incident_decide'], true)) {
         Sanctum::actingAs(BrandOwner::findOrFail($actorId));
         $kernel = app(Kernel::class);
-        $request = Request::create("/api/brand-owner/fixed-assets/requests/modification/{$id}/incident-decision",
+        $source = $operation === 'asset_incident_decide' ? 'modification' : 'handover-reports';
+        $request = Request::create("/api/brand-owner/fixed-assets/requests/{$source}/{$id}/incident-decision",
             'POST', $payload, server: ['HTTP_ACCEPT' => 'application/json']);
         $response = $kernel->handle($request);
         $kernel->terminate($request, $response);
         $body = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
         $result = $response->getStatusCode().':'.($body['data']['decision'] ?? $body['errors']['code'] ?? 'missing');
+    } elseif ($operation === 'handover_approve_all') {
+        Sanctum::actingAs(BranchManager::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $request = Request::create("/api/v1/branch-manager/fixed-assets/handover/sessions/{$id}/approve-all",
+            'POST', server: ['HTTP_ACCEPT' => 'application/json']);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        $result = (string) $response->getStatusCode();
     } elseif ($operation === 'transfer') {
         app(TransferDisposalService::class)->create($payload, BranchManager::findOrFail($actorId));
         $result = 'created';

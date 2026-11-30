@@ -65,7 +65,8 @@ class BrandOwnerFixedAssetsHandoverReportService
             ->with([
                 'handoverItem:id,handover_id,asset_name_snapshot,asset_image_snapshot,value_snapshot,recipient_note,recipient_photo_path',
                 'asset:id,name,image',
-                'incident',
+                'incident.timelines',
+                'timelines',
             ])
             ->where('handover_id', $req->handover_id)
             ->where('branch_id', $req->branch_id)
@@ -98,7 +99,7 @@ class BrandOwnerFixedAssetsHandoverReportService
 
             $this->logTimeline($req, TimelineEventType::APPROVED, 'Approved by brand owner', $actor);
 
-            return $req->fresh(['handover', 'handoverItem', 'asset', 'branch']);
+            return $this->find($id, $actor);
         });
     }
 
@@ -138,7 +139,7 @@ class BrandOwnerFixedAssetsHandoverReportService
 
             $this->logTimeline($req, TimelineEventType::REJECTED, 'Rejected by brand owner', $actor);
 
-            return $req->fresh(['handover', 'handoverItem', 'asset', 'branch']);
+            return $this->find($id, $actor);
         });
     }
 

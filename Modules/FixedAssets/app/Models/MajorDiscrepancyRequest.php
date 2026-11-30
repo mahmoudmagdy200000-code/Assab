@@ -41,6 +41,29 @@ class MajorDiscrepancyRequest extends Model
         'bo_decided_at' => 'datetime',
     ];
 
+    public function reviewStatus(): string
+    {
+        return $this->incident?->decision ?? $this->status?->value ?? 'pending';
+    }
+
+    public function reviewReason(): ?string
+    {
+        return $this->incident?->decision_reason
+            ?? $this->rejection_reason
+            ?? $this->salary_deduction_reason
+            ?? $this->warning_note;
+    }
+
+    public static function groupReviewStatus(\Illuminate\Support\Collection $items): string
+    {
+        $statuses = $items->map(fn (self $item) => $item->reviewStatus())->unique();
+        if ($statuses->isEmpty() || $statuses->contains('pending') || $statuses->contains('pending_final_approval')) {
+            return 'pending';
+        }
+
+        return $statuses->count() === 1 ? $statuses->first() : 'mixed';
+    }
+
     public function handover(): BelongsTo
     {
         return $this->belongsTo(Handover::class, 'handover_id');

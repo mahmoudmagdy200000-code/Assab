@@ -202,9 +202,7 @@ class HandoverIncludedZonesService
                     'recipientInspection' => $item->recipient_inspection?->value,
                     'recipientNote' => $item->recipient_note,
                     'recipientPhotoUrl' => $item->recipient_photo_path
-                        ? ($item->incident_id
-                            ? url("api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$item->id}/evidence")
-                            : asset('storage/'.$item->recipient_photo_path))
+                        ? url("api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$item->id}/evidence")
                         : null,
                     'incidentId' => $item->incident_id,
                 ];

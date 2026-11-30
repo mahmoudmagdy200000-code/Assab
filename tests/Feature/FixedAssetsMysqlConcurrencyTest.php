@@ -19,8 +19,14 @@ use Modules\Admin\Models\Employee;
 use Modules\Admin\Models\EmployeeMovement;
 use Modules\Admin\Services\AssetDraftService;
 use Modules\Branch\Models\Branch;
+use Modules\BranchManagers\Models\BranchManager;
+use Modules\FixedAssets\Models\AssetZone;
+use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\ReceiveSession;
 use Modules\FixedAssets\Models\FixedAssetIncident;
+use Modules\FixedAssets\Models\MajorDiscrepancyRequest;
+use Modules\FixedAssets\Models\ModificationRequest;
+use Modules\FixedAssets\Services\HandoverService;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\TransferDisposalItem;
 use Modules\FixedAssets\Models\TransferDisposalRequest;
@@ -95,7 +101,7 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertTrue(Schema::hasIndex('asab_employee_movements', ['fixed_asset_incident_id'], 'unique'));
     }
 
-    public function test_mysql_stage4_owner_sessions_serialize_and_roll_back(): void
+    public function test_mysql_stage4_r2_owner_sessions_serialize_and_roll_back(): void
     {
         if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
             && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
@@ -136,6 +142,11 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertSame(1, EmployeeMovement::where('fixed_asset_incident_id', $incidentId)->count());
         $this->assertSame(12345, EmployeeMovement::where('fixed_asset_incident_id', $incidentId)->sole()->amount);
         $this->assertSame(2, FixedAssetIncident::findOrFail($incidentId)->timelines()->count());
+        $request = ModificationRequest::findOrFail($id);
+        $this->assertSame('approved', $request->status->value);
+        $this->assertSame('problem', $asset->fresh()->status->value);
+        $this->assertSame(2, $request->timelines()->count());
+        $this->assertSame(1, $asset->timelines()->where('event_type', 'updated')->count());
         [$retried, $conflict] = $this->race(
             fn () => $this->postJson($path, $decision)->assertOk()->json('data.decision'),
             ['asset_incident_decide', $owner->id, $id, [...$decision, 'reason' => 'Different reason']],
@@ -143,8 +154,31 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertSame('charge', $retried);
         $this->assertSame('409:FIXED_ASSET_INCIDENT_ALREADY_DECIDED', $conflict);
 
+        $zone = AssetZone::create(['name' => 'Incident handover zone', 'branch_id' => $manager->branch_id, 'is_active' => true]);
+        $asset->update(['zone_id' => $zone->id]);
+        $receiver = BranchManager::factory()->createQuietly(['branch_id' => $manager->branch_id]);
+        $handover = app(HandoverService::class)->start($manager, $receiver->id, 'Concurrent incident', [$asset->id], []);
+        $session = '/api/v1/branch-manager/fixed-assets/handover/sessions/'.$handover->id;
+        $this->actingAs($receiver, 'sanctum')->post($session.'/approve-zone', [
+            'sessionId' => $handover->id, 'zoneId' => $zone->id,
+            'items' => [['assetId' => $asset->id, 'recipientInspection' => 'problem',
+                'recipientNote' => 'Linked damage review', 'incidentKind' => 'damage', 'incidentId' => $incidentId,
+                'photo' => UploadedFile::fake()->image('handover-evidence.png')]],
+        ], ['Accept' => 'application/json'])->assertOk();
+        $this->postJson($session.'/signature/receiver')->assertOk();
+        $this->actingAs($manager, 'sanctum')->postJson($session.'/signature/sender')->assertOk();
+        $this->actingAs($receiver, 'sanctum')->postJson($session.'/complete')->assertOk();
+        $handoverReport = MajorDiscrepancyRequest::where('incident_id', $incidentId)->sole();
+        $this->actingAs($owner, 'sanctum');
+        [, $linkedRetry] = $this->race(
+            fn () => $this->postJson($path, $decision)->assertOk(),
+            ['handover_incident_decide', $owner->id, $handoverReport->id, $decision],
+        );
+        $this->assertSame('200:charge', $linkedRetry);
+        $this->assertSame(1, EmployeeMovement::where('fixed_asset_incident_id', $incidentId)->count());
+
         $secondReport = $this->actingAs($manager, 'sanctum')->post('/api/v1/branch-manager/fixed-assets/requests/modifications', [
-            'asset_id' => $asset->id, 'new_status' => 'problem', 'reason' => 'Separate documented occurrence',
+            'asset_id' => $asset->id, 'new_status' => 'need_attention', 'reason' => 'Separate documented occurrence',
             'done_actions' => ['initial_check'], 'next_action' => 'halt', 'approval_request_owner_note' => 'Evidence attached',
             'incident_kind' => 'damage', 'incident_previous_id' => $incidentId,
             'attachment' => UploadedFile::fake()->image('second-evidence.png'),
@@ -161,12 +195,65 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertNull($secondIncident->fresh()->decision);
         $this->assertSame(1, $secondIncident->timelines()->count());
         $this->assertSame(0, EmployeeMovement::where('fixed_asset_incident_id', $secondIncident->id)->count());
+        $secondModification = ModificationRequest::findOrFail($secondReport->json('data.id'));
+        $this->assertSame('pending', $secondModification->fresh()->status->value);
+        $this->assertSame('problem', $asset->fresh()->status->value);
         $failLedger = false;
+        $failCondition = true;
+        FixedAsset::updating(function (FixedAsset $candidate) use ($asset, &$failCondition) {
+            if ($failCondition && $candidate->id === $asset->id) {
+                throw new \RuntimeException('Forced MySQL condition write failure');
+            }
+        });
+        $this->postJson($secondPath, $decision)->assertInternalServerError();
+        $this->assertNull($secondIncident->fresh()->decision);
+        $this->assertSame(1, $secondIncident->timelines()->count());
+        $this->assertSame(0, EmployeeMovement::where('fixed_asset_incident_id', $secondIncident->id)->count());
+        $this->assertSame('pending', $secondModification->fresh()->status->value);
+        $this->assertSame('problem', $asset->fresh()->status->value);
+        $failCondition = false;
         $this->postJson($secondPath, $decision)->assertOk();
+        $this->assertSame('approved', $secondModification->fresh()->status->value);
+        $this->assertSame('need_attention', $asset->fresh()->status->value);
         $this->assertSame(1, EmployeeMovement::where('fixed_asset_incident_id', $secondIncident->id)->count());
         $migration = require base_path('Modules/FixedAssets/database/migrations/2026_11_30_000003_create_fixed_asset_incidents.php');
         $this->expectExceptionMessage('Rolling back would remove fixed asset incident and ledger evidence.');
         $migration->down();
+    }
+
+    public function test_mysql_stage4_r2_handover_completion_blocks_concurrent_approve_all(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        config(['broadcasting.default' => 'null']);
+        [$asset, $sender] = $this->transferFixture();
+        $recipient = BranchManager::factory()->createQuietly(['branch_id' => $sender->branch_id]);
+        $zone = AssetZone::create(['name' => 'MySQL handover zone', 'branch_id' => $sender->branch_id, 'is_active' => true]);
+        $asset->update(['zone_id' => $zone->id]);
+        $handover = app(HandoverService::class)->start($sender, $recipient->id, 'R2 concurrency', [$asset->id], []);
+        $path = '/api/v1/branch-manager/fixed-assets/handover/sessions/'.$handover->id;
+        $this->actingAs($recipient, 'sanctum')->postJson($path.'/approve-all')->assertOk();
+        $this->postJson($path.'/signature/receiver')->assertOk();
+        $this->actingAs($sender, 'sanctum')->postJson($path.'/signature/sender')->assertOk();
+        $inspection = $handover->items()->sole()->getAttributes();
+        $zoneApproval = $handover->zoneApprovals()->sole()->getAttributes();
+        $timelineCount = $handover->timelines()->count();
+        $this->actingAs($recipient, 'sanctum');
+        [, $lateApproval] = $this->race(
+            fn () => $this->postJson($path.'/complete')->assertOk(),
+            ['handover_approve_all', $recipient->id, $handover->id, []],
+        );
+        $this->assertSame('422', $lateApproval);
+        $this->assertSame('completed', $handover->fresh()->status->value);
+        $this->assertSame($inspection, $handover->items()->sole()->getAttributes());
+        $this->assertSame($zoneApproval, $handover->zoneApprovals()->sole()->getAttributes());
+        $this->assertSame(2, $handover->signatures()->count());
+        $this->assertSame($timelineCount + 1, $handover->timelines()->count());
+        $this->postJson($path.'/complete')->assertOk();
+        $this->assertSame($timelineCount + 1, $handover->timelines()->count());
     }
 
     public function test_mysql_production_paths_serialize_retries_and_rollback(): void

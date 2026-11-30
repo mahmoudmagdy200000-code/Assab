@@ -54,6 +54,11 @@ class ModificationRequest extends Model
         return $this->belongsTo(FixedAsset::class, 'asset_id');
     }
 
+    public function reviewStatus(): string
+    {
+        return $this->incident?->decision ?? $this->status?->value ?? 'pending';
+    }
+
     public function incident(): BelongsTo
     {
         return $this->belongsTo(FixedAssetIncident::class, 'incident_id');

@@ -3,6 +3,7 @@
 namespace Modules\FixedAssets\Models;
 
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -18,6 +19,33 @@ class Handover extends Model
     use HasUuids, SoftDeletes;
 
     protected $table = 'fixed_asset_handovers';
+
+    public function scopeForManager(Builder $query, BranchManager $manager): Builder
+    {
+        return $query->where('branch_id', $manager->branch_id)
+            ->where(fn (Builder $participants) => $participants
+                ->where('sender_id', $manager->id)
+                ->orWhere(fn (Builder $recipient) => $recipient
+                    ->where('recipient_id', $manager->id)
+                    ->whereIn('recipient_type', [$manager->getMorphClass(), $manager::class])));
+    }
+
+    public function isSender(Model $actor): bool
+    {
+        return $actor instanceof BranchManager && $actor->branch_id === $this->branch_id
+            && $actor->getKey() === $this->sender_id;
+    }
+
+    public function isRecipient(Model $actor): bool
+    {
+        return $actor->branch_id === $this->branch_id && $actor->getKey() === $this->recipient_id
+            && in_array($this->recipient_type, [$actor->getMorphClass(), $actor::class], true);
+    }
+
+    public function hasParticipant(Model $actor): bool
+    {
+        return $this->isSender($actor) || $this->isRecipient($actor);
+    }
 
     protected $fillable = [
         'session_code',

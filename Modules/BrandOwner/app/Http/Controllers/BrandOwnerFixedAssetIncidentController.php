@@ -32,7 +32,9 @@ class BrandOwnerFixedAssetIncidentController extends BaseController
         ]);
 
         try {
-            $incident = $this->incidents->decide($report->incident_id, $request->user(), $data['decision'], $data['reason']);
+            $incident = $source === 'modification'
+                ? $this->modifications->decideIncident($id, $request->user(), $data['decision'], $data['reason'])
+                : $this->incidents->decide($report->incident_id, $request->user(), $data['decision'], $data['reason']);
         } catch (AsabException $e) {
             return $this->errorResponse(
                 $e->getMessage(),
@@ -48,7 +50,9 @@ class BrandOwnerFixedAssetIncidentController extends BaseController
     {
         $report = $this->report($source, $id);
         $path = $source === 'modification' ? $report->attachment?->path : $report->handoverItem?->recipient_photo_path;
-        $disk = Storage::disk($report->incident_id ? 'local' : 'public');
+        $disk = Storage::disk($source === 'modification'
+            ? ($report->incident_id ? 'local' : 'public')
+            : ($report->handoverItem?->evidenceDisk() ?? 'local'));
         abort_unless($path && $disk->exists($path), 404);
 
         return $disk->response($path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);

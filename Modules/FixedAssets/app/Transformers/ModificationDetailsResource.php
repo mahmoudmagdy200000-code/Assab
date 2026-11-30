@@ -15,7 +15,8 @@ class ModificationDetailsResource extends JsonResource
         $attachment = $r->attachment;
 
         return [
-            'status' => $r->incident?->decision ?? $r->status?->value ?? '',
+            'status' => $r->reviewStatus(),
+            'condition_status' => $r->status?->value ?? 'pending',
             'incident_id' => $r->incident_id,
             'incident' => $r->incident ? (new FixedAssetIncidentResource($r->incident))->resolve() : null,
             'asset_details' => $r->asset
@@ -35,7 +36,8 @@ class ModificationDetailsResource extends JsonResource
                 'next_action' => $r->next_action?->value ?? '',
                 'approval_request_owner_note' => (string) $r->approval_request_owner_note,
             ],
-            'timelines' => TimelineItemResource::collection($r->timelines)->resolve($request),
+            'timelines' => TimelineItemResource::collection($r->timelines
+                ->concat($r->incident?->timelines ?? [])->unique('id')->sortBy('occurred_at')->values())->resolve($request),
         ];
     }
 }

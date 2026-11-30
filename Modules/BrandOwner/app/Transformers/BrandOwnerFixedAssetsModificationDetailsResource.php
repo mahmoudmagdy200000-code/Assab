@@ -20,9 +20,10 @@ class BrandOwnerFixedAssetsModificationDetailsResource extends JsonResource
         return [
             'id' => (string) $m->id,
             'incident' => $m->incident ? (new FixedAssetIncidentResource($m->incident))->resolve() : null,
-            'status' => $m->incident?->decision ?? $m->status?->value ?? 'pending',
+            'status' => $m->reviewStatus(),
+            'condition_status' => $m->status?->value ?? 'pending',
             'branch_name' => (string) ($m->branch?->name ?? ''),
-            'approved_on' => ($m->incident?->decided_at ?? $m->approved_at)?->toIso8601String(),
+            'approved_on' => $m->approved_at?->toIso8601String(),
             'cancellation' => $m->cancellation,
             'financial_impact_analysis' => [
                 'financial_impact' => '-',
