@@ -13,6 +13,7 @@ class AssetService
 {
     public function __construct(
         private readonly TimelineService $timelineService,
+        private readonly AssetZoneService $zones,
     ) {}
 
     public function findForBranch(string $assetId, string $branchId): ?FixedAsset
@@ -27,9 +28,12 @@ class AssetService
     public function updateSettings(string $assetId, string $branchId, string $newZoneId, ?UploadedFile $newImage, BranchManager $manager): FixedAsset
     {
         return DB::transaction(function () use ($assetId, $branchId, $newZoneId, $newImage, $manager) {
+            abort_unless($this->zones->lockActiveZone($branchId, $newZoneId), 422, 'Selected zone is not valid for this branch.');
+
             $asset = FixedAsset::query()
                 ->where('id', $assetId)
                 ->where('branch_id', $branchId)
+                ->lockForUpdate()
                 ->firstOrFail();
 
             $payload = [

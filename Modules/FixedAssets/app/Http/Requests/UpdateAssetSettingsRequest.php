@@ -16,7 +16,7 @@ class UpdateAssetSettingsRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'new_zone_id' => ['required', 'uuid', 'exists:asset_zones,id'],
+            'new_zone_id' => ['required', 'uuid'],
             'new_image' => ['nullable', 'image', 'max:8192'],
         ];
     }

@@ -14,7 +14,6 @@ use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Enums\RequestStatus;
 use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Models\AssetType;
-use Modules\FixedAssets\Models\AssetZone;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\ReceiveItem;
@@ -28,6 +27,7 @@ class ReceiveAssetsService
         private readonly TimelineService $timelineService,
         private readonly FixedAssetLinkResolver $links,
         private readonly TransferReceiptEvidence $receipts,
+        private readonly AssetZoneService $zones,
     ) {}
 
     public function pendingList(string $branchId): Collection
@@ -238,13 +238,7 @@ class ReceiveAssetsService
         $zoneId = (string) ($itemPayload['assignedZoneId'] ?? '');
         $typeId = (string) ($itemPayload['assetTypeId'] ?? '');
 
-        $zoneValid = AssetZone::query()
-            ->where('id', $zoneId)
-            ->where('branch_id', $branchId)
-            ->where('is_active', true)
-            ->exists();
-
-        if (! $zoneValid) {
+        if (! $this->zones->lockActiveZone($branchId, $zoneId)) {
             throw new \RuntimeException('Selected zone is not valid for this branch.', 422);
         }
 

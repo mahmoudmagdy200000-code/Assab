@@ -71,22 +71,24 @@ class HandoverService
             throw new RuntimeException('Recipient employee not found in this branch.');
         }
 
-        $assets = FixedAsset::query()
-            ->with(['zone', 'assetType'])
-            ->whereIn('id', array_values(array_unique($includedAssetIds)))
-            ->where('branch_id', $branchId)
-            ->get();
-
-        if ($assets->count() === 0) {
-            throw new RuntimeException('No valid assets found for this branch.');
-        }
-
         $sendInvitations = array_values(array_intersect(
             HandoverNotificationChannel::values(),
             array_unique($sendInvitations),
         ));
 
-        return DB::transaction(function () use ($sender, $recipient, $branchId, $note, $assets, $sendInvitations) {
+        return DB::transaction(function () use ($sender, $recipient, $branchId, $note, $includedAssetIds, $sendInvitations) {
+            $assets = FixedAsset::query()
+                ->with(['zone', 'assetType'])
+                ->whereIn('id', array_values(array_unique($includedAssetIds)))
+                ->where('branch_id', $branchId)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($assets->isEmpty()) {
+                throw new RuntimeException('No valid assets found for this branch.');
+            }
+
             $handover = Handover::create([
                 'session_code' => $this->generateSessionCode(),
                 'branch_id' => $branchId,

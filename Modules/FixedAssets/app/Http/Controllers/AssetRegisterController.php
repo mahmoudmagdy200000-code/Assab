@@ -15,9 +15,9 @@ use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Models\AssetType;
-use Modules\FixedAssets\Models\AssetZone;
 use Modules\FixedAssets\Models\Attachment;
 use Modules\FixedAssets\Models\FixedAsset;
+use Modules\FixedAssets\Services\AssetZoneService;
 
 /**
  * Mobile register of the DASHBOARD-owned assets of the manager's branch
@@ -75,7 +75,7 @@ class AssetRegisterController extends BaseController
      * evidence (FA-11). Creates asab_assets in pending_accountant + FixedAsset +
      * 2 attachments so the assigned Accountant can review and confirm.
      */
-    public function store(Request $request): JsonResponse
+    public function store(Request $request, AssetZoneService $zones): JsonResponse
     {
         /** @var BranchManager|null $manager */
         $manager = auth()->user();
@@ -98,17 +98,6 @@ class AssetRegisterController extends BaseController
             'assetImage' => ['required', 'file', 'image', 'max:10240'],
             'invoiceImage' => ['required', 'file', 'mimes:jpg,jpeg,png,webp,pdf', 'max:10240'],
         ]);
-
-        if (! empty($data['assignedZoneId'])) {
-            $zoneOk = AssetZone::query()
-                ->where('id', $data['assignedZoneId'])
-                ->where('branch_id', $manager->branch_id)
-                ->where('is_active', true)
-                ->exists();
-            if (! $zoneOk) {
-                return $this->errorResponse('Selected zone is not valid for this branch.', 422);
-            }
-        }
 
         if (! empty($data['assetTypeId'])) {
             $typeOk = AssetType::query()
@@ -145,7 +134,11 @@ class AssetRegisterController extends BaseController
 
         $storedPaths = [];
         try {
-            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, &$storedPaths) {
+            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, $zones, &$storedPaths) {
+                if (! empty($data['assignedZoneId']) && ! $zones->lockActiveZone($manager->branch_id, $data['assignedZoneId'])) {
+                    abort(422, 'Selected zone is not valid for this branch.');
+                }
+
                 $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/branch-uploads', 'public');
                 $storedPaths[] = $assetPhotoPath;
                 $invoicePath = $request->file('invoiceImage')->store('fixed-assets/branch-uploads', 'public');

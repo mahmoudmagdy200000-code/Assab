@@ -11,6 +11,7 @@ class ZoneResource extends JsonResource
         return [
             'id' => (string) $this->id,
             'name' => (string) $this->name,
+            'assetCount' => $this->whenHas('asset_count', fn ($count) => (int) $count),
         ];
     }
 }

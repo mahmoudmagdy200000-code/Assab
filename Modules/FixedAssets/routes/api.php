@@ -33,6 +33,11 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('overview');
 
         Route::get('zones', [ReferenceDataController::class, 'zones'])->name('zones');
+        Route::post('zones', [ReferenceDataController::class, 'storeZone'])->name('zones.store');
+        Route::patch('zones/{zoneId}', [ReferenceDataController::class, 'renameZone'])
+            ->whereUuid('zoneId')->name('zones.update');
+        Route::delete('zones/{zoneId}', [ReferenceDataController::class, 'deleteZone'])
+            ->whereUuid('zoneId')->name('zones.destroy');
         Route::get('types', [ReferenceDataController::class, 'types'])->name('types');
         Route::get('employees', [ReferenceDataController::class, 'employees'])->name('employees');
         Route::get('branches', [ReferenceDataController::class, 'branches'])->name('branches');
