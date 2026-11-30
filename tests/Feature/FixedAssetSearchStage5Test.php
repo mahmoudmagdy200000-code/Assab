@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
@@ -109,15 +110,62 @@ class FixedAssetSearchStage5Test extends TestCase
         $sortedNames = collect($sortRes->json('data.data.items'))->pluck('name')->all();
         $this->assertSame(['Espresso Machine Pro', 'Coffee Grinder Lite'], $sortedNames);
 
-        // 3. Visual image-content search is gated (501 IMAGE_SEARCH_UNSUPPORTED) instead of filename/photo fallback
+        // 3. Real image-content search: matches renamed/re-encoded identical visual content,
+        //    returns 0 for unrelated visual content, rejects invalid uploads, and isolates branches.
+        Storage::fake('public');
+        $espressoImg = imagecreatetruecolor(64, 64);
+        imagefilledrectangle($espressoImg, 0, 0, 31, 63, imagecolorallocate($espressoImg, 20, 20, 20));
+        imagefilledrectangle($espressoImg, 32, 0, 63, 63, imagecolorallocate($espressoImg, 240, 240, 240));
+        ob_start();
+        imagepng($espressoImg);
+        $espressoBytes = ob_get_clean();
+        imagedestroy($espressoImg);
+        Storage::disk('public')->put('fixed-assets/photos/espresso-machine.png', $espressoBytes);
+
+        // Unrelated pattern for Grinder & Branch B
+        $grinderImg = imagecreatetruecolor(64, 64);
+        imagefilledrectangle($grinderImg, 0, 0, 63, 31, imagecolorallocate($grinderImg, 250, 10, 10));
+        imagefilledrectangle($grinderImg, 0, 32, 63, 63, imagecolorallocate($grinderImg, 10, 10, 250));
+        ob_start();
+        imagepng($grinderImg);
+        $grinderBytes = ob_get_clean();
+        imagedestroy($grinderImg);
+        Storage::disk('public')->put('fixed-assets/photos/grinder.png', $grinderBytes);
+        Storage::disk('public')->put('fixed-assets/photos/espresso-b.png', $espressoBytes);
+
+        // Upload with completely unrelated filename "renamed-upload.png" -> must still match Espresso Machine Pro in Branch A only
+        $matchRes = $this->actingAs($managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
+                'image' => UploadedFile::fake()->createWithContent('renamed-upload.png', $espressoBytes),
+            ], ['Accept' => 'application/json'])
+            ->assertOk();
+
+        $matchedNames = collect($matchRes->json('data.data.items'))->pluck('name')->all();
+        $this->assertSame(['Espresso Machine Pro'], $matchedNames);
+
+        // Upload unrelated image with deceptive filename "espresso.png" -> must return 0 matches (no filename fallback)
+        $noiseImg = imagecreatetruecolor(64, 64);
+        imagefilledrectangle($noiseImg, 0, 0, 63, 63, imagecolorallocate($noiseImg, 128, 128, 128));
+        imagefilledrectangle($noiseImg, 0, 0, 15, 63, imagecolorallocate($noiseImg, 255, 255, 255));
+        ob_start();
+        imagepng($noiseImg);
+        $noiseBytes = ob_get_clean();
+        imagedestroy($noiseImg);
+
+        $noMatchRes = $this->actingAs($managerA, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
+                'image' => UploadedFile::fake()->createWithContent('espresso.png', $noiseBytes),
+            ], ['Accept' => 'application/json'])
+            ->assertOk();
+
+        $this->assertCount(0, $noMatchRes->json('data.data.items'));
+        $this->assertSame(0, $noMatchRes->json('data.data.summary.total_items_matching_search'));
+
+        // Invalid non-image upload -> 422
         $this->actingAs($managerA, 'sanctum')
             ->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
-                'image' => UploadedFile::fake()->image('espresso.png'),
+                'image' => UploadedFile::fake()->createWithContent('bad.txt', 'not-an-image'),
             ], ['Accept' => 'application/json'])
-            ->assertStatus(501)
-            ->assertJson([
-                'success' => false,
-                'code' => 'IMAGE_SEARCH_UNSUPPORTED',
-            ]);
+            ->assertStatus(422);
     }
 }

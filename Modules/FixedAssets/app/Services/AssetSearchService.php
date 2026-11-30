@@ -66,10 +66,139 @@ class AssetSearchService
 
     public function searchByImage(string $branchId, ?UploadedFile $file = null): array
     {
-        throw new \Symfony\Component\HttpKernel\Exception\HttpException(
-            501,
-            'Visual image-content search is not enabled on this environment.',
-        );
+        $realPath = $file?->getRealPath();
+        $uploadedBytes = ($realPath && is_file($realPath)) ? @file_get_contents($realPath) : false;
+        if ($uploadedBytes === false || $uploadedBytes === '') {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(422, 'Uploaded image could not be read.');
+        }
+
+        $uploadedSha256 = hash('sha256', $uploadedBytes);
+        $uploadedSig = $this->computeRgbSignature($uploadedBytes);
+        if ($uploadedSig === null) {
+            throw new \Symfony\Component\HttpKernel\Exception\HttpException(422, 'Uploaded image content could not be decoded.');
+        }
+
+        $base = FixedAsset::query()
+            ->with(['zone', 'assetType', 'assignedTo'])
+            ->where('branch_id', $branchId);
+
+        $totalItems = (int) (clone $base)->count();
+
+        $candidates = (clone $base)
+            ->whereNotNull('image')
+            ->where('image', '!=', '')
+            ->orderBy('name')
+            ->get();
+
+        $items = $candidates->filter(function (FixedAsset $asset) use ($uploadedSha256, $uploadedSig) {
+            $storedBytes = $this->readAssetImageBytes((string) $asset->image);
+            if ($storedBytes === null || $storedBytes === '') {
+                return false;
+            }
+            if (hash_equals($uploadedSha256, hash('sha256', $storedBytes))) {
+                return true;
+            }
+            $storedSig = $this->computeRgbSignature($storedBytes);
+            if ($storedSig === null) {
+                return false;
+            }
+
+            return $this->meanAbsDiff($uploadedSig, $storedSig) <= 12.0;
+        })->values();
+
+        $statusCounts = [
+            AssetStatus::EXCELLENT->value => 0,
+            AssetStatus::NEED_ATTENTION->value => 0,
+            AssetStatus::PROBLEM->value => 0,
+        ];
+        foreach ($items as $item) {
+            $status = $item->status instanceof AssetStatus ? $item->status->value : (string) $item->status;
+            if (isset($statusCounts[$status])) {
+                $statusCounts[$status]++;
+            }
+        }
+
+        return [
+            'asset_type_name' => '',
+            'summary' => [
+                'total_items' => $totalItems,
+                'total_items_matching_search' => $items->count(),
+                'total_items_matching_search_excellent_status' => $statusCounts[AssetStatus::EXCELLENT->value],
+                'total_items_matching_search_maintenance_status' => $statusCounts[AssetStatus::NEED_ATTENTION->value],
+                'total_items_matching_search_problem_status' => $statusCounts[AssetStatus::PROBLEM->value],
+            ],
+            'items' => $items,
+        ];
+    }
+
+    private function readAssetImageBytes(string $path): ?string
+    {
+        foreach (['public', 'local'] as $diskName) {
+            $disk = \Illuminate\Support\Facades\Storage::disk($diskName);
+            if ($disk->exists($path)) {
+                $bytes = $disk->get($path);
+                if (is_string($bytes) && $bytes !== '') {
+                    return $bytes;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Computes an 8x8 RGB visual content signature (192 channel samples).
+     *
+     * @return list<int>|null
+     */
+    private function computeRgbSignature(string $bytes): ?array
+    {
+        if (! function_exists('imagecreatefromstring')) {
+            return null;
+        }
+        $src = @imagecreatefromstring($bytes);
+        if ($src === false) {
+            return null;
+        }
+        $resized = imagecreatetruecolor(8, 8);
+        if ($resized === false) {
+            imagedestroy($src);
+
+            return null;
+        }
+        imagecopyresampled($resized, $src, 0, 0, 0, 0, 8, 8, imagesx($src), imagesy($src));
+        imagedestroy($src);
+
+        $samples = [];
+        for ($y = 0; $y < 8; $y++) {
+            for ($x = 0; $x < 8; $x++) {
+                $rgb = imagecolorat($resized, $x, $y);
+                $samples[] = ($rgb >> 16) & 0xFF;
+                $samples[] = ($rgb >> 8) & 0xFF;
+                $samples[] = $rgb & 0xFF;
+            }
+        }
+        imagedestroy($resized);
+
+        return $samples;
+    }
+
+    /**
+     * @param  list<int>  $a
+     * @param  list<int>  $b
+     */
+    private function meanAbsDiff(array $a, array $b): float
+    {
+        $count = min(count($a), count($b));
+        if ($count === 0) {
+            return 255.0;
+        }
+        $sum = 0;
+        for ($i = 0; $i < $count; $i++) {
+            $sum += abs($a[$i] - $b[$i]);
+        }
+
+        return $sum / $count;
     }
 
     private function applyGeneralFilters(Builder $q, array $payload): Builder
