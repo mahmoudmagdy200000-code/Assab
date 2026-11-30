@@ -309,6 +309,10 @@ Route::prefix('brand-owner')
             ->name('asset-overview.branch');
         Route::post('asset-overview/export', [BrandOwnerAssetOverviewController::class, 'export'])
             ->name('asset-overview.export');
+        Route::get('asset-overview/branch/{branchId}/export/{file}', [BrandOwnerAssetOverviewController::class, 'downloadExport'])
+            ->whereUuid('branchId')
+            ->where('file', '[A-Za-z0-9._-]+')
+            ->name('asset-overview.export.download');
 
         Route::get('control-panel', [BrandOwnerControlPanelController::class, 'index'])
             ->name('control-panel');

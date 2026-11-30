@@ -14,8 +14,9 @@ class FixedAssetMediaService
     /**
      * Explicit allowlist of non-sensitive display-media directories.
      * Sensitive documents (invoices, modification_doc, handover-evidence,
-     * handover, documentation_photo, visual_evidence, reports, signatures)
-     * are NEVER allowlisted here and MUST use authenticated, resource-scoped endpoints.
+     * handover, documentation_photo, visual_evidence, reports, signatures,
+     * and brand-owner/asset-overview exports) are NEVER allowlisted here and
+     * MUST use authenticated, resource-scoped endpoints.
      */
     private const DISPLAY_MEDIA_PREFIXES = [
         'fixed-assets/assets/',
@@ -32,8 +33,17 @@ class FixedAssetMediaService
             return null;
         }
 
+        return self::resolveExistingDisk($normalized);
+    }
+
+    public static function resolveExistingDisk(string $relativePath): ?string
+    {
+        if ($relativePath === '' || str_contains($relativePath, '..') || str_contains($relativePath, '\\') || str_contains($relativePath, "\0")) {
+            return null;
+        }
+
         foreach (['local', 'public'] as $diskName) {
-            if (Storage::disk($diskName)->exists($normalized)) {
+            if (Storage::disk($diskName)->exists($relativePath)) {
                 return $diskName;
             }
         }
@@ -69,11 +79,32 @@ class FixedAssetMediaService
             return '';
         }
 
-        if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
-            return $path;
+        $trimmed = trim($path);
+        if ($trimmed === '') {
+            return '';
         }
 
-        $clean = ltrim($path, '/');
+        // Legacy absolute URLs pointing to /storage/fixed-assets/... or /storage/brand-owner/asset-overview/...
+        // MUST pass through the exact same media classification policy and never bypass as raw public URLs.
+        if (preg_match('#^https?://#i', $trimmed) === 1) {
+            $extracted = self::extractLegacyStorageRelativePath($trimmed);
+            if ($extracted === null) {
+                return $trimmed;
+            }
+            $trimmed = $extracted;
+        }
+
+        $clean = ltrim($trimmed, '/');
+        if (str_starts_with($clean, 'public/storage/')) {
+            $clean = substr($clean, strlen('public/storage/'));
+        } elseif (str_starts_with($clean, 'storage/')) {
+            $clean = substr($clean, strlen('storage/'));
+        }
+
+        if (str_starts_with($clean, 'brand-owner/asset-overview/')) {
+            return '';
+        }
+
         if (! str_starts_with($clean, self::ROOT_PREFIX)) {
             return asset('storage/'.$clean);
         }
@@ -143,5 +174,28 @@ class FixedAssetMediaService
         }
 
         return $clean;
+    }
+
+    private static function extractLegacyStorageRelativePath(string $url): ?string
+    {
+        $urlPath = parse_url($url, PHP_URL_PATH);
+        if (! is_string($urlPath) || $urlPath === '') {
+            return null;
+        }
+
+        $decodedPath = preg_replace('#/+#', '/', rawurldecode($urlPath)) ?? rawurldecode($urlPath);
+        $lowerPath = strtolower($decodedPath);
+        foreach (['/public/storage/', '/storage/'] as $marker) {
+            $pos = strpos($lowerPath, $marker);
+            if ($pos !== false) {
+                $relative = ltrim(substr($decodedPath, $pos + strlen($marker)), '/');
+                $lowerRelative = strtolower($relative);
+                if (str_starts_with($lowerRelative, self::ROOT_PREFIX) || str_starts_with($lowerRelative, 'brand-owner/asset-overview/')) {
+                    return $relative;
+                }
+            }
+        }
+
+        return null;
     }
 }

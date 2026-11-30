@@ -2,34 +2,40 @@
 
 namespace Modules\BrandOwner\Services;
 
-use App\Support\PublicUrl;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Modules\Branch\Models\Branch;
+use Modules\BrandOwner\Models\BrandOwner;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\TransferDisposalItem;
+use Modules\FixedAssets\Services\FixedAssetIncidentService;
+use Modules\FixedAssets\Services\FixedAssetMediaService;
+use RuntimeException;
 
 class BrandOwnerAssetOverviewService
 {
-    private const EXPORT_DIR = 'brand-owner/asset-overview';
+    public const EXPORT_DIR = 'brand-owner/asset-overview';
 
-    public function overview(): array
+    public function __construct(private readonly FixedAssetIncidentService $incidents) {}
+
+    public function overview(BrandOwner $actor): array
     {
-        $branches = $this->branches();
+        $branches = $this->branches($actor);
 
         return [
             'branches' => $branches,
-            'network_statistics' => $this->networkStatistics(),
-            'performance_summary' => $this->performanceSummary(),
+            'network_statistics' => $this->networkStatistics($actor),
+            'performance_summary' => $this->performanceSummary($actor),
         ];
     }
 
-    public function performanceSummary(): array
+    public function performanceSummary(BrandOwner $actor): array
     {
-        $total = FixedAsset::query()->count();
-        $excellent = FixedAsset::query()
+        $total = $this->scopedAssetsQuery($actor)->count();
+        $excellent = $this->scopedAssetsQuery($actor)
             ->where('status', AssetStatus::EXCELLENT->value)
             ->count();
 
@@ -38,15 +44,15 @@ class BrandOwnerAssetOverviewService
         return [
             'assets_in_excellent_condition' => $excellent,
             'excellent_percent' => $excellentPercent.'%',
-            'photo_compliance' => $this->photoCompliance().'%',
+            'photo_compliance' => $this->photoCompliance($actor).'%',
             'average_resolution_time' => '00:00 Mins',
             'last_audit_score' => 0,
         ];
     }
 
-    public function branchDetails(string $branchId): array
+    public function branchDetails(string $branchId, BrandOwner $actor): array
     {
-        $branch = Branch::query()->find($branchId);
+        $branch = $this->scopedBranchesQuery($actor)->find($branchId);
 
         if (! $branch) {
             throw new ModelNotFoundException("Branch not found: {$branchId}");
@@ -55,52 +61,125 @@ class BrandOwnerAssetOverviewService
         return $this->branchObject($branch);
     }
 
-    public function exportReport(string $branchId, string $format): array
+    public function exportReport(string $branchId, string $format, BrandOwner $actor): array
     {
-        $branch = Branch::query()->find($branchId);
+        $branch = $this->scopedBranchesQuery($actor)->find($branchId);
 
         if (! $branch) {
             throw new ModelNotFoundException("Branch not found: {$branchId}");
         }
 
         $details = $this->branchObject($branch);
-        $path = $this->writeExportFile($details, $format);
+        $filename = $this->writeExportFile($branch, $details, $format);
 
         return [
             'branch_id' => (string) $branch->id,
             'branch_name' => (string) ($branch->name ?? ''),
             'format' => $format,
-            'url' => PublicUrl::for($path),
+            'url' => url("api/brand-owner/asset-overview/branch/{$branch->id}/export/{$filename}"),
             'message' => "Report exported successfully in {$format} format.",
         ];
     }
 
-    private function writeExportFile(array $details, string $format): string
+    /** @return array{disk: string, path: string, file_name: string} */
+    public function resolveDownload(string $branchId, string $file, BrandOwner $actor): array
+    {
+        $branch = $this->scopedBranchesQuery($actor)->find($branchId);
+        if (! $branch) {
+            throw new ModelNotFoundException("Branch not found: {$branchId}");
+        }
+
+        if (! preg_match('/^asset_overview_[A-Za-z0-9_-]+\.(csv|pdf|html)$/', $file)) {
+            throw new ModelNotFoundException("Export file not found: {$file}");
+        }
+
+        $scopedCandidate = self::EXPORT_DIR."/{$branch->id}/{$file}";
+        $scopedDisk = FixedAssetMediaService::resolveExistingDisk($scopedCandidate);
+        if ($scopedDisk !== null) {
+            return [
+                'disk' => $scopedDisk,
+                'path' => $scopedCandidate,
+                'file_name' => $file,
+            ];
+        }
+
+        $legacyCandidate = self::EXPORT_DIR."/{$file}";
+        $legacyDisk = FixedAssetMediaService::resolveExistingDisk($legacyCandidate);
+        if ($legacyDisk !== null && $this->legacyExportMatchesBranch($legacyDisk, $legacyCandidate, $branch)) {
+            return [
+                'disk' => $legacyDisk,
+                'path' => $legacyCandidate,
+                'file_name' => $file,
+            ];
+        }
+
+        throw new ModelNotFoundException("Export file not found: {$file}");
+    }
+
+    private function legacyExportMatchesBranch(string $disk, string $path, Branch $branch): bool
+    {
+        $branchName = trim((string) ($branch->name ?? ''));
+        if ($branchName === '') {
+            return false;
+        }
+
+        $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+        if (! in_array($ext, ['csv', 'html'], true)) {
+            return false;
+        }
+
+        $content = Storage::disk($disk)->get($path);
+
+        return is_string($content) && (str_contains($content, $branchName) || str_contains($content, e($branchName)));
+    }
+
+    private function scopedBranchesQuery(BrandOwner $actor): Builder
+    {
+        return $this->incidents->ownerBranches($actor);
+    }
+
+    private function scopedAssetsQuery(BrandOwner $actor): Builder
+    {
+        return FixedAsset::query()->whereIn('branch_id', $this->scopedBranchesQuery($actor)->select('id'));
+    }
+
+    private function writeExportFile(Branch $branch, array $details, string $format): string
     {
         $isExcel = strtolower($format) === 'excel';
         $extension = $isExcel ? 'csv' : 'pdf';
         $filename = 'asset_overview_'.now()->format('Ymd_His').'_'.Str::random(6).'.'.$extension;
-        $path = self::EXPORT_DIR.'/'.$filename;
+        $dir = self::EXPORT_DIR."/{$branch->id}";
+        $path = "{$dir}/{$filename}";
 
         if ($isExcel) {
-            Storage::disk('public')->put($path, $this->exportCsv($details));
+            $written = Storage::disk('local')->put($path, $this->exportCsv($details));
+            if ($written !== true || ! Storage::disk('local')->exists($path)) {
+                throw new RuntimeException('Failed writing private asset overview CSV export.');
+            }
 
-            return $path;
+            return $filename;
         }
 
         $html = $this->exportHtml($details);
         $pdf = $this->renderPdf($html);
 
         if ($pdf !== null && substr($pdf, 0, 4) === '%PDF') {
-            Storage::disk('public')->put($path, $pdf);
+            $written = Storage::disk('local')->put($path, $pdf);
+            if ($written !== true || ! Storage::disk('local')->exists($path)) {
+                throw new RuntimeException('Failed writing private asset overview PDF export.');
+            }
 
-            return $path;
+            return $filename;
         }
 
-        $htmlPath = self::EXPORT_DIR.'/'.str_replace('.pdf', '.html', $filename);
-        Storage::disk('public')->put($htmlPath, $html);
+        $htmlFilename = str_replace('.pdf', '.html', $filename);
+        $htmlPath = "{$dir}/{$htmlFilename}";
+        $written = Storage::disk('local')->put($htmlPath, $html);
+        if ($written !== true || ! Storage::disk('local')->exists($htmlPath)) {
+            throw new RuntimeException('Failed writing private asset overview HTML export.');
+        }
 
-        return $htmlPath;
+        return $htmlFilename;
     }
 
     private function exportCsv(array $details): string
@@ -185,9 +264,9 @@ class BrandOwnerAssetOverviewService
         return null;
     }
 
-    private function branches(): array
+    private function branches(BrandOwner $actor): array
     {
-        return Branch::query()
+        return $this->scopedBranchesQuery($actor)
             ->with(['branchManager:id,name,image,branch_id'])
             ->orderBy('name')
             ->get()
@@ -210,7 +289,7 @@ class BrandOwnerAssetOverviewService
             'id' => (string) $branch->id,
             'branch_name' => (string) ($branch->name ?? ''),
             'manager_name' => (string) ($manager?->name ?? ''),
-            'manager_image_url' => $manager?->image ? asset('storage/'.$manager->image) : null,
+            'manager_image_url' => $manager?->image ? FixedAssetMediaService::displayUrl($manager->image) : null,
             'assets_count' => $assets->count(),
             'excellent_count' => (int) ($statusCounts[AssetStatus::EXCELLENT->value] ?? 0),
             'attention_count' => (int) ($statusCounts[AssetStatus::NEED_ATTENTION->value] ?? 0),
@@ -247,20 +326,20 @@ class BrandOwnerAssetOverviewService
             'last_audit_date' => $asset->last_updated_at?->format('M d, Y') ?? '',
             'photo_date' => $asset->updated_at?->isToday() ? 'Today' : ($asset->updated_at?->format('M d, Y') ?? ''),
             'transfers_count' => $transfers,
-            'image_url' => $asset->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($asset->image) : '',
+            'image_url' => $asset->image ? FixedAssetMediaService::displayUrl($asset->image) : '',
         ];
     }
 
-    private function networkStatistics(): array
+    private function networkStatistics(BrandOwner $actor): array
     {
-        $total = FixedAsset::query()->count();
-        $excellent = FixedAsset::query()
+        $total = $this->scopedAssetsQuery($actor)->count();
+        $excellent = $this->scopedAssetsQuery($actor)
             ->where('status', AssetStatus::EXCELLENT->value)
             ->count();
 
         $excellentPercent = $total > 0 ? (int) round(($excellent / $total) * 100) : 0;
 
-        $avgAgeYears = (float) FixedAsset::query()
+        $avgAgeYears = (float) $this->scopedAssetsQuery($actor)
             ->whereNotNull('acquired_at')
             ->get()
             ->avg(fn (FixedAsset $a) => $a->acquired_at->floatDiffInYears(now()));
@@ -268,21 +347,21 @@ class BrandOwnerAssetOverviewService
         return [
             'total_assets' => $total,
             'excellent_status' => $excellentPercent.'%',
-            'photo_accuracy' => $this->photoCompliance().'%',
+            'photo_accuracy' => $this->photoCompliance($actor).'%',
             'average_asset_age' => $avgAgeYears > 0
                 ? number_format($avgAgeYears, 1).' Years'
                 : '0 Years',
         ];
     }
 
-    private function photoCompliance(): int
+    private function photoCompliance(BrandOwner $actor): int
     {
-        $total = FixedAsset::query()->count();
+        $total = $this->scopedAssetsQuery($actor)->count();
         if ($total === 0) {
             return 0;
         }
 
-        $withImage = FixedAsset::query()
+        $withImage = $this->scopedAssetsQuery($actor)
             ->whereNotNull('image')
             ->where('image', '!=', '')
             ->count();

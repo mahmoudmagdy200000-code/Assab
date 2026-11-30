@@ -285,6 +285,19 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
 
         // Non-fixed-assets path (e.g. manager avatar) stays on /storage/
         $this->assertStringContainsString('/storage/managers/avatar.jpg', FixedAssetMediaService::displayUrl('managers/avatar.jpg'));
+
+        // Legacy absolute Fixed Assets & Asset Overview URLs MUST NOT bypass classification policy
+        $this->assertSame('', FixedAssetMediaService::displayUrl('https://api.example.com/storage/fixed-assets/modification_doc/secret.jpg'));
+        $this->assertSame('', FixedAssetMediaService::displayUrl('https://api.example.com/public/storage/fixed-assets/invoices/inv.pdf'));
+        $this->assertSame('', FixedAssetMediaService::displayUrl('https://api.example.com/storage/fixed-assets/handover/legacy.jpg'));
+        $this->assertSame('', FixedAssetMediaService::displayUrl('https://api.example.com/storage/fixed-assets/reports/report.pdf'));
+        $this->assertSame('', FixedAssetMediaService::displayUrl('https://api.example.com/storage/brand-owner/asset-overview/legacy.csv'));
+
+        $upgradedDisplayUrl = FixedAssetMediaService::displayUrl('https://api.example.com/storage/fixed-assets/assets/sample-asset.png');
+        $this->assertStringContainsString('/api/v1/fixed-assets/media/', $upgradedDisplayUrl);
+        $this->assertStringNotContainsString('/storage/', $upgradedDisplayUrl);
+        $this->get($upgradedDisplayUrl)->assertOk();
+        $this->assertSame('https://cdn.example.com/managers/avatar.jpg', FixedAssetMediaService::displayUrl('https://cdn.example.com/managers/avatar.jpg'));
     }
 
     public function test_confidential_reports_disposal_and_transfer_evidence_enforce_resource_scoped_auth(): void
@@ -587,6 +600,276 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         // Retry with working disk dedupes and completes cleanly with 0 residual public files
         $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
         Storage::disk('public')->assertMissing($path);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+    }
+
+    public function test_brand_owner_asset_overview_is_scoped_and_exports_privately(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $f = $this->createTenantFixture();
+        $assetA = FixedAsset::create([
+            'branch_id' => $f['branchA']->id,
+            'code' => 'OV-A1',
+            'name' => 'Alpha Oven',
+            'image' => 'fixed-assets/assets/alpha-oven.png',
+            'status' => AssetStatus::EXCELLENT,
+        ]);
+        FixedAsset::create([
+            'branch_id' => $f['brand2Branch']->id,
+            'code' => 'OV-B2',
+            'name' => 'Foreign Brand Fryer',
+            'status' => AssetStatus::PROBLEM,
+        ]);
+        FixedAsset::create([
+            'branch_id' => $f['otherBranch']->id,
+            'code' => 'OV-X1',
+            'name' => 'Foreign Company Fridge',
+            'status' => AssetStatus::EXCELLENT,
+        ]);
+
+        // Unmapped BrandOwner (no identity map / brand link) must see zero branches and 404 on branch/export
+        $unmappedOwner = BrandOwner::create([
+            'name' => 'Unmapped Owner',
+            'email' => fake()->unique()->safeEmail(),
+            'password' => 'secret-pass',
+            'is_active' => true,
+            'status' => 'active',
+        ]);
+
+        $this->actingAs($unmappedOwner, 'sanctum');
+        $this->getJson('/api/brand-owner/asset-overview')
+            ->assertOk()
+            ->assertJsonCount(0, 'data.branches')
+            ->assertJsonPath('data.network_statistics.total_assets', 0);
+        $this->getJson('/api/brand-owner/asset-overview/performance-summary')
+            ->assertOk()
+            ->assertJsonPath('data.assets_in_excellent_condition', 0);
+        $this->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}")->assertNotFound();
+        $this->postJson('/api/brand-owner/asset-overview/export', [
+            'branch_id' => $f['branchA']->id,
+            'format' => 'excel',
+        ])->assertNotFound();
+
+        // Owner A sees ONLY branchA & branchB (2 branches, 1 asset), never foreign brand/company assets
+        $this->actingAs($f['owner'], 'sanctum');
+        $ov = $this->getJson('/api/brand-owner/asset-overview')->assertOk();
+        $this->assertCount(2, $ov->json('data.branches'));
+        $this->assertSame(1, $ov->json('data.network_statistics.total_assets'));
+        $this->assertSame(1, $ov->json('data.performance_summary.assets_in_excellent_condition'));
+
+        $this->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}")
+            ->assertOk()
+            ->assertJsonPath('data.assets.0.id', $assetA->id);
+
+        // Cross-brand and cross-company owners cannot see branchA
+        foreach ([$f['brand2Owner'], $f['otherOwner']] as $foreignOwner) {
+            $this->actingAs($foreignOwner, 'sanctum');
+            $this->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}")->assertNotFound();
+            $this->postJson('/api/brand-owner/asset-overview/export', [
+                'branch_id' => $f['branchA']->id,
+                'format' => 'excel',
+            ])->assertNotFound();
+        }
+
+        // Export writes privately to local disk (never public) and returns authenticated download endpoint
+        $this->actingAs($f['owner'], 'sanctum');
+        $exportRes = $this->postJson('/api/brand-owner/asset-overview/export', [
+            'branch_id' => $f['branchA']->id,
+            'format' => 'excel',
+        ])->assertOk();
+
+        $downloadUrl = $exportRes->json('data.url');
+        $this->assertStringContainsString("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/", $downloadUrl);
+        $this->assertStringNotContainsString('/storage/', $downloadUrl);
+        $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
+
+        $fileName = basename((string) parse_url($downloadUrl, PHP_URL_PATH));
+        Storage::disk('local')->assertExists("brand-owner/asset-overview/{$f['branchA']->id}/{$fileName}");
+
+        // Authorized download succeeds with private headers
+        $dl = $this->get($downloadUrl)->assertOk();
+        $this->assertStringContainsString('Alpha Oven', $dl->streamedContent());
+
+        // Cross-branch URL swap by same owner fails 404; copied URL fails for foreign/unmapped/anonymous/manager
+        $swappedUrl = str_replace($f['branchA']->id, $f['branchB']->id, $downloadUrl);
+        $this->getJson($swappedUrl)->assertNotFound();
+
+        foreach ([$f['brand2Owner'], $f['otherOwner'], $unmappedOwner] as $unauthorizedOwner) {
+            $this->actingAs($unauthorizedOwner, 'sanctum');
+            $this->getJson($downloadUrl)->assertNotFound();
+        }
+        $this->actingAs($f['managerA'], 'sanctum')->getJson($downloadUrl)->assertForbidden();
+        auth()->forgetGuards();
+        $this->getJson($downloadUrl)->assertUnauthorized();
+
+        // Historical asset-overview export on public disk is migrated to local while unrelated public files survive
+        $legacyOverviewFile = 'asset_overview_20261101_000000_legacy.csv';
+        $legacyOverviewPath = "brand-owner/asset-overview/{$legacyOverviewFile}";
+        $otherLegacyOverviewFile = 'asset_overview_20261101_000000_foreign.csv';
+        $otherLegacyOverviewPath = "brand-owner/asset-overview/{$otherLegacyOverviewFile}";
+        $unrelatedPublic = 'brand-owner/public-logo.png';
+        Storage::disk('public')->put($legacyOverviewPath, "Branch,{$f['branchA']->name}\n");
+        Storage::disk('public')->put($otherLegacyOverviewPath, "Branch,{$f['otherBranch']->name}\n");
+        Storage::disk('public')->put($unrelatedPublic, 'logo-bytes');
+
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        Storage::disk('public')->assertMissing($legacyOverviewPath);
+        Storage::disk('public')->assertMissing($otherLegacyOverviewPath);
+        Storage::disk('local')->assertExists($legacyOverviewPath);
+        Storage::disk('local')->assertExists($otherLegacyOverviewPath);
+        Storage::disk('public')->assertExists($unrelatedPublic);
+
+        // Authorized Owner A retains download access to migrated historical export for branchA,
+        // CANNOT cross-read foreign legacy flat export via branchA, and foreign owner denied
+        $this->actingAs($f['owner'], 'sanctum')
+            ->get("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyOverviewFile}")
+            ->assertOk();
+        $this->actingAs($f['owner'], 'sanctum')
+            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$otherLegacyOverviewFile}")
+            ->assertNotFound();
+        $this->actingAs($f['otherOwner'], 'sanctum')
+            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyOverviewFile}")
+            ->assertNotFound();
+    }
+
+    public function test_migration_manifest_write_failure_preserves_public_originals_and_dry_run_rollback_never_mutates(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $pubPath = 'fixed-assets/modification_doc/durable.jpg';
+        $prevPrivate = 'fixed-assets/handover-evidence/untouched.jpg';
+        Storage::disk('public')->put($pubPath, 'durable-bytes');
+        Storage::disk('local')->put($prevPrivate, 'untouched-bytes');
+
+        // 1. Inject manifest / latest.json write failure -> command fails nonzero and NEVER deletes public original
+        $realLocal = Storage::disk('local');
+        $failingManifestDisk = new class($realLocal)
+        {
+            public function __construct(private readonly mixed $inner) {}
+
+            public function put($path, $contents, $options = []): bool
+            {
+                if (str_contains((string) $path, 'fixed-assets-migration/manifests/')) {
+                    return false;
+                }
+
+                return $this->inner->put($path, $contents, $options);
+            }
+
+            public function __call(string $name, array $arguments): mixed
+            {
+                return $this->inner->{$name}(...$arguments);
+            }
+        };
+
+        Storage::set('local', $failingManifestDisk);
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        } finally {
+            Storage::set('local', $realLocal);
+        }
+
+        Storage::disk('public')->assertExists($pubPath);
+        $this->assertSame('untouched-bytes', Storage::disk('local')->get($prevPrivate));
+
+        // 2. Simulate interrupted migration ('in_progress' manifest with 'copied_pending_delete' entry)
+        $batchId = '20261201000000-interrupted';
+        $manifestPath = "fixed-assets-migration/manifests/{$batchId}.json";
+        $backupPath = "fixed-assets-migration/backups/{$batchId}/{$pubPath}";
+        $hash = hash('sha256', 'durable-bytes');
+        Storage::disk('local')->put($backupPath, 'durable-bytes');
+        Storage::disk('local')->put($manifestPath, json_encode([
+            'batch_id' => $batchId,
+            'status' => 'in_progress',
+            'entries' => [[
+                'path' => $pubPath,
+                'status' => 'copied_pending_delete',
+                'sha256' => $hash,
+                'size' => 13,
+                'backup_path' => $backupPath,
+                'previously_existed_in_local' => false,
+            ]],
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        Storage::disk('local')->put('fixed-assets-migration/manifests/latest.json', json_encode([
+            'batch_id' => $batchId,
+            'manifest_path' => $manifestPath,
+            'status' => 'in_progress',
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        // Forward retry completes cleanly: dedupes/copies, deletes public, marks manifest completed
+        Storage::disk('local')->put($pubPath, 'durable-bytes');
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        Storage::disk('public')->assertMissing($pubPath);
+        Storage::disk('local')->assertExists($pubPath);
+
+        // 3. --rollback --dry-run MUST NOT mutate storage or manifest (even if local file is missing)
+        $latestMeta = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $activeManifestPath = $latestMeta['manifest_path'];
+        $beforeManifest = (string) Storage::disk('local')->get($activeManifestPath);
+
+        Storage::disk('local')->delete($pubPath);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')->assertSuccessful();
+        Storage::disk('local')->assertMissing($pubPath);
+        $this->assertSame($beforeManifest, (string) Storage::disk('local')->get($activeManifestPath));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // 4. Actual --rollback restores missing file from backup inside local storage without touching public or prevPrivate
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
+        Storage::disk('local')->assertExists($pubPath);
+        $this->assertSame('durable-bytes', Storage::disk('local')->get($pubPath));
+        $this->assertSame('untouched-bytes', Storage::disk('local')->get($prevPrivate));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // 5. Partial failure: latest.json fails specifically on second file after first file succeeds ->
+        // first file migrated cleanly, second file preserved on public, nonzero exit, retry completes cleanly
+        $file1 = 'fixed-assets/assets/partial-1.png';
+        $file2 = 'fixed-assets/assets/partial-2.png';
+        Storage::disk('public')->put($file1, 'partial-1-bytes');
+        Storage::disk('public')->put($file2, 'partial-2-bytes');
+
+        $latestFailures = new class($realLocal)
+        {
+            public int $latestWrites = 0;
+
+            public function __construct(private readonly mixed $inner) {}
+
+            public function put($path, $contents, $options = []): bool
+            {
+                if ((string) $path === 'fixed-assets-migration/manifests/latest.json') {
+                    $this->latestWrites++;
+                    // Allow initial manifest + file1 pre/post-delete, fail on file2 pre-delete
+                    if ($this->latestWrites >= 4) {
+                        return false;
+                    }
+                }
+
+                return $this->inner->put($path, $contents, $options);
+            }
+
+            public function __call(string $name, array $arguments): mixed
+            {
+                return $this->inner->{$name}(...$arguments);
+            }
+        };
+
+        Storage::set('local', $latestFailures);
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        } finally {
+            Storage::set('local', $realLocal);
+        }
+
+        Storage::disk('public')->assertMissing($file1);
+        Storage::disk('local')->assertExists($file1);
+        Storage::disk('public')->assertExists($file2);
+
+        // Retry completes remaining file cleanly
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        Storage::disk('public')->assertMissing($file2);
+        Storage::disk('local')->assertExists($file2);
         $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
     }
 }

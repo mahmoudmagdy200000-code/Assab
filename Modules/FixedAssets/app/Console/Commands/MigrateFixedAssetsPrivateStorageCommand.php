@@ -12,20 +12,28 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     public const BACKUP_DIR = 'fixed-assets-migration/backups';
 
+    /** @var array<int, string> */
+    private const MANAGED_ROOTS = [
+        'fixed-assets',
+        'brand-owner/asset-overview',
+    ];
+
     protected $signature = 'fixed-assets:migrate-private-storage
-        {--dry-run : Preview files without moving, backing up, or deleting anything}
+        {--dry-run : Preview files without moving, backing up, restoring, or deleting anything}
         {--rollback : Verify/restore migrated entries in private storage from manifest backup without reopening public access}
         {--manifest= : Specific manifest batch ID to use during --rollback}';
 
-    protected $description = 'Idempotently migrate Fixed Assets files from public storage to private (local) storage with manifest, verified private backups, completion guarantees, and non-public rollback.';
+    protected $description = 'Idempotently migrate Fixed Assets & Asset Overview export files from public storage to private (local) storage with durable pre-delete manifests, verified backups, completion guarantees, and non-public rollback.';
 
     public function handle(): int
     {
+        $dryRun = (bool) $this->option('dry-run');
+
         if ((bool) $this->option('rollback')) {
-            return $this->handleSafeRollback();
+            return $this->handleSafeRollback($dryRun);
         }
 
-        return $this->handleForwardMigration((bool) $this->option('dry-run'));
+        return $this->handleForwardMigration($dryRun);
     }
 
     private function handleForwardMigration(bool $dryRun): int
@@ -33,21 +41,24 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         $publicDisk = Storage::disk('public');
         $localDisk = Storage::disk('local');
 
-        $files = array_values(array_filter(
-            $publicDisk->allFiles('fixed-assets'),
-            fn (string $path) => str_starts_with($path, 'fixed-assets/')
-                && ! str_contains($path, '..')
-                && ! str_contains($path, '\\')
-                && ! str_contains($path, "\0"),
-        ));
-        sort($files);
+        $files = $this->scanManagedPublicFiles($publicDisk);
 
         $batchId = now()->format('YmdHis').'-'.Str::lower(Str::random(8));
+        $manifestPath = self::MANIFEST_DIR."/{$batchId}.json";
         $entries = [];
         $moved = 0;
         $deduped = 0;
         $conflicts = 0;
         $failures = 0;
+
+        if (! $dryRun && $files !== []) {
+            $initialManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
+            if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $initialManifest)) {
+                $this->error('MANIFEST_FAILED: Could not persist/verify initial migration manifest before modifying public storage.');
+
+                return self::FAILURE;
+            }
+        }
 
         foreach ($files as $path) {
             $sourceHash = $this->sha256($publicDisk->readStream($path));
@@ -74,6 +85,15 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     ];
                     $conflicts++;
 
+                    if (! $dryRun) {
+                        $inProgress = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
+                        if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $inProgress)) {
+                            $this->error('MANIFEST_FAILED: Could not persist conflict record.');
+
+                            return self::FAILURE;
+                        }
+                    }
+
                     continue;
                 }
 
@@ -92,23 +112,39 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     continue;
                 }
 
-                if (! $this->deleteAndVerifyAbsent($publicDisk, $path)) {
-                    $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
-                    $entries[] = ['path' => $path, 'status' => 'delete_failed', 'sha256' => $sourceHash, 'backup_path' => $backupPath];
-                    $failures++;
-
-                    continue;
-                }
-
+                $entryIndex = count($entries);
                 $entries[] = [
                     'path' => $path,
-                    'status' => 'deduped',
+                    'status' => 'copied_pending_delete',
                     'sha256' => $sourceHash,
                     'size' => $size,
                     'backup_path' => $backupPath,
                     'previously_existed_in_local' => true,
                 ];
+
+                $preDeleteManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
+                if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $preDeleteManifest)) {
+                    $this->error("MANIFEST_FAILED: Could not persist/verify manifest before deleting public:{$path}; aborting without deleting original.");
+
+                    return self::FAILURE;
+                }
+
+                if (! $this->deleteAndVerifyAbsent($publicDisk, $path)) {
+                    $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
+                    $entries[$entryIndex]['status'] = 'delete_failed';
+                    $failures++;
+                    $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries));
+
+                    continue;
+                }
+
+                $entries[$entryIndex]['status'] = 'deduped';
                 $deduped++;
+                if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries))) {
+                    $this->error("MANIFEST_FAILED: Could not persist post-delete manifest after deduping {$path}.");
+
+                    return self::FAILURE;
+                }
 
                 continue;
             }
@@ -120,7 +156,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
-            if (! $this->writeVerifiedCopy($publicDisk, $path, $backupPath === '' ? $localDisk : $localDisk, $backupPath, $sourceHash)) {
+            if (! $this->writeVerifiedCopy($publicDisk, $path, $localDisk, $backupPath, $sourceHash)) {
                 $this->error("BACKUP_FAILED: Could not write verified backup for {$path}");
                 $entries[] = ['path' => $path, 'status' => 'backup_failed', 'sha256' => $sourceHash];
                 $failures++;
@@ -136,23 +172,40 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
-            if (! $this->deleteAndVerifyAbsent($publicDisk, $path)) {
-                $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
-                $entries[] = ['path' => $path, 'status' => 'delete_failed', 'sha256' => $sourceHash, 'backup_path' => $backupPath];
-                $failures++;
-
-                continue;
-            }
-
+            $entryIndex = count($entries);
             $entries[] = [
                 'path' => $path,
-                'status' => 'moved',
+                'status' => 'copied_pending_delete',
                 'sha256' => $sourceHash,
                 'size' => $size,
                 'backup_path' => $backupPath,
                 'previously_existed_in_local' => false,
             ];
+
+            // Persist & verify durable manifest + latest.json BEFORE deleting public original.
+            $preDeleteManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
+            if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $preDeleteManifest)) {
+                $this->error("MANIFEST_FAILED: Could not persist/verify manifest before deleting public:{$path}; preserving public original.");
+
+                return self::FAILURE;
+            }
+
+            if (! $this->deleteAndVerifyAbsent($publicDisk, $path)) {
+                $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
+                $entries[$entryIndex]['status'] = 'delete_failed';
+                $failures++;
+                $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries));
+
+                continue;
+            }
+
+            $entries[$entryIndex]['status'] = 'moved';
             $moved++;
+            if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries))) {
+                $this->error("MANIFEST_FAILED: Could not persist post-delete manifest after moving {$path}.");
+
+                return self::FAILURE;
+            }
         }
 
         if ($dryRun) {
@@ -162,35 +215,30 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         if ($conflicts === 0 && $failures === 0) {
-            $this->pruneEmptyDirectories($publicDisk, 'fixed-assets');
+            foreach (self::MANAGED_ROOTS as $root) {
+                $this->pruneEmptyDirectories($publicDisk, $root);
+            }
         }
 
-        $residual = $publicDisk->allFiles('fixed-assets');
+        $residual = $this->scanManagedPublicFiles($publicDisk);
         $complete = ($conflicts === 0 && $failures === 0 && count($residual) === 0);
 
-        $manifest = [
-            'batch_id' => $batchId,
-            'status' => $complete ? 'completed' : 'incomplete',
-            'migrated_at' => now()->toIso8601String(),
-            'moved' => $moved,
-            'deduped' => $deduped,
-            'conflicts' => $conflicts,
-            'failures' => $failures,
-            'residual_public_files' => $residual,
-            'entries' => $entries,
-        ];
-
-        $manifestPath = self::MANIFEST_DIR."/{$batchId}.json";
         if ($entries !== [] || ! $complete) {
-            $localDisk->put($manifestPath, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-        }
-        if ($entries !== []) {
-            $localDisk->put(self::MANIFEST_DIR.'/latest.json', json_encode([
-                'batch_id' => $batchId,
-                'manifest_path' => $manifestPath,
-                'status' => $manifest['status'],
-                'updated_at' => now()->toIso8601String(),
-            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+            $finalManifest = $this->buildManifest(
+                $batchId,
+                $complete ? 'completed' : 'incomplete',
+                $moved,
+                $deduped,
+                $conflicts,
+                $failures,
+                $residual,
+                $entries,
+            );
+            if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $finalManifest)) {
+                $this->error('MANIFEST_FAILED: Could not persist/verify final migration manifest.');
+
+                return self::FAILURE;
+            }
         }
 
         if (! $complete) {
@@ -213,10 +261,10 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     /**
      * Safe private rollback: NEVER copies files to public storage and NEVER touches
-     * previously private or newly created files. Verifies/restores migrated entries
-     * inside private (local) storage using the manifest and SHA-256 verified backups.
+     * previously private or newly created files. When --dry-run is passed, performs
+     * read-only verification without mutating any storage or manifest.
      */
-    private function handleSafeRollback(): int
+    private function handleSafeRollback(bool $dryRun): int
     {
         $localDisk = Storage::disk('local');
         $publicDisk = Storage::disk('public');
@@ -253,7 +301,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
         foreach ($manifest['entries'] as $entry) {
             $status = $entry['status'] ?? '';
-            if (! in_array($status, ['moved', 'deduped'], true)) {
+            if (! in_array($status, ['moved', 'deduped', 'copied_pending_delete', 'delete_failed'], true)) {
                 continue;
             }
 
@@ -288,6 +336,13 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
+            if ($dryRun) {
+                $this->line("[DRY-RUN] RESTORE local:{$backupPath} -> local:{$path}");
+                $restored++;
+
+                continue;
+            }
+
             if (! $this->writeVerifiedCopy($localDisk, $backupPath, $localDisk, $path, $expectedHash)) {
                 $this->error("ROLLBACK_ERROR: Failed restoring {$path} into private storage.");
                 $errors++;
@@ -298,17 +353,34 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $restored++;
         }
 
-        $residualPublic = $publicDisk->allFiles('fixed-assets');
+        $residualPublic = $this->scanManagedPublicFiles($publicDisk);
         if ($residualPublic !== []) {
-            $this->error('ROLLBACK_WARNING: Residual public Fixed Assets files detected; public exposure remains unsafe.');
+            $this->error('ROLLBACK_WARNING: Residual public managed files detected; public exposure remains unsafe.');
             $errors++;
+        }
+
+        if ($dryRun) {
+            $this->info(sprintf(
+                'Dry-run safe rollback: verified=%d would_restore=%d errors=%d residual_public=%d',
+                $verified,
+                $restored,
+                $errors,
+                count($residualPublic),
+            ));
+
+            return $errors > 0 ? self::FAILURE : self::SUCCESS;
         }
 
         $manifest['rolled_back_at'] = now()->toIso8601String();
         $manifest['rollback_verified'] = $verified;
         $manifest['rollback_restored'] = $restored;
         $manifest['rollback_errors'] = $errors;
-        $localDisk->put($manifestPath, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        if (! $this->writeVerifiedJson($localDisk, $manifestPath, $manifest)) {
+            $this->error('MANIFEST_FAILED: Could not persist rollback audit state.');
+
+            return self::FAILURE;
+        }
 
         if ($errors > 0) {
             return self::FAILURE;
@@ -323,6 +395,89 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         return self::SUCCESS;
     }
 
+    /** @return array<int, string> */
+    private function scanManagedPublicFiles($publicDisk): array
+    {
+        $collected = [];
+        foreach (self::MANAGED_ROOTS as $root) {
+            $prefix = $root.'/';
+            foreach ($publicDisk->allFiles($root) as $path) {
+                if (
+                    str_starts_with($path, $prefix)
+                    && ! str_contains($path, '..')
+                    && ! str_contains($path, '\\')
+                    && ! str_contains($path, "\0")
+                ) {
+                    $collected[] = $path;
+                }
+            }
+        }
+        $collected = array_values(array_unique($collected));
+        sort($collected);
+
+        return $collected;
+    }
+
+    private function buildManifest(
+        string $batchId,
+        string $status,
+        int $moved,
+        int $deduped,
+        int $conflicts,
+        int $failures,
+        array $residual,
+        array $entries,
+    ): array {
+        return [
+            'batch_id' => $batchId,
+            'status' => $status,
+            'migrated_at' => now()->toIso8601String(),
+            'moved' => $moved,
+            'deduped' => $deduped,
+            'conflicts' => $conflicts,
+            'failures' => $failures,
+            'residual_public_files' => $residual,
+            'entries' => $entries,
+        ];
+    }
+
+    private function persistManifestAndLatest($localDisk, string $manifestPath, string $batchId, array $manifest): bool
+    {
+        if (! $this->writeVerifiedJson($localDisk, $manifestPath, $manifest)) {
+            return false;
+        }
+
+        return $this->writeVerifiedJson($localDisk, self::MANIFEST_DIR.'/latest.json', [
+            'batch_id' => $batchId,
+            'manifest_path' => $manifestPath,
+            'status' => $manifest['status'],
+            'updated_at' => now()->toIso8601String(),
+        ]);
+    }
+
+    private function writeVerifiedJson($disk, string $path, array $payload): bool
+    {
+        $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if (! is_string($encoded) || $encoded === '') {
+            return false;
+        }
+
+        $expectedHash = hash('sha256', $encoded);
+        $written = $disk->put($path, $encoded);
+        if ($written !== true || ! $disk->exists($path)) {
+            return false;
+        }
+
+        $readBack = $disk->get($path);
+        if (! is_string($readBack) || hash('sha256', $readBack) !== $expectedHash) {
+            return false;
+        }
+
+        $decoded = json_decode($readBack, true);
+
+        return is_array($decoded);
+    }
+
     private function writeVerifiedCopy($sourceDisk, string $sourcePath, $targetDisk, string $targetPath, string $expectedHash): bool
     {
         $stream = $sourceDisk->readStream($sourcePath);
@@ -335,7 +490,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             fclose($stream);
         }
 
-        if (! $written || ! $targetDisk->exists($targetPath)) {
+        if ($written !== true || ! $targetDisk->exists($targetPath)) {
             return false;
         }
 
