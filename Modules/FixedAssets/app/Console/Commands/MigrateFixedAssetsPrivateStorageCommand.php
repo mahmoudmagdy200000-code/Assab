@@ -356,8 +356,16 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
-            if ($localDisk->exists($path) && $this->sha256($localDisk->readStream($path)) === $expectedHash) {
-                $verified++;
+            if ($localDisk->exists($path)) {
+                $actualHash = $this->sha256($localDisk->readStream($path));
+                if ($actualHash === $expectedHash) {
+                    $verified++;
+
+                    continue;
+                }
+
+                $this->error("ROLLBACK_CONFLICT: Destination private file exists with different content at {$path}; preserving existing private file.");
+                $errors++;
 
                 continue;
             }
@@ -637,7 +645,9 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
     private function resolveSingleBatch($localDisk, string $batchId, string $manifestPath): array
     {
         $manifest = $this->readValidManifest($localDisk, $manifestPath);
-        if ($manifest !== null) {
+        $hasJournalDir = $localDisk->exists(self::JOURNAL_DIR."/{$batchId}");
+
+        if (! $hasJournalDir) {
             return [
                 'manifest' => $manifest,
                 'corrupted_journal_entries' => 0,
@@ -647,13 +657,85 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         $journal = $this->reconstructManifestFromJournal($localDisk, $batchId);
+        $corruptedEntries = $journal['corrupted_entries'];
+        $corruptedMessages = $journal['corrupted_messages'];
+
+        if ($manifest !== null) {
+            if ($journal['manifest'] !== null && $corruptedEntries === 0) {
+                $mismatchMessages = $this->verifyManifestMatchesJournal($batchId, $manifest, $journal['manifest']);
+                if ($mismatchMessages !== []) {
+                    $corruptedEntries += count($mismatchMessages);
+                    array_push($corruptedMessages, ...$mismatchMessages);
+                }
+            }
+
+            return [
+                'manifest' => $manifest,
+                'corrupted_journal_entries' => $corruptedEntries,
+                'corrupted_messages' => $corruptedMessages,
+                'empty_clean_journal' => false,
+            ];
+        }
 
         return [
             'manifest' => $journal['manifest'],
-            'corrupted_journal_entries' => $journal['corrupted_entries'],
-            'corrupted_messages' => $journal['corrupted_messages'],
-            'empty_clean_journal' => ($journal['manifest'] === null && $journal['valid_events'] > 0 && $journal['corrupted_entries'] === 0),
+            'corrupted_journal_entries' => $corruptedEntries,
+            'corrupted_messages' => $corruptedMessages,
+            'empty_clean_journal' => ($journal['manifest'] === null && $journal['valid_events'] > 0 && $corruptedEntries === 0),
         ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $manifest
+     * @param  array<string, mixed>  $journalManifest
+     * @return array<int, string>
+     */
+    private function verifyManifestMatchesJournal(string $batchId, array $manifest, array $journalManifest): array
+    {
+        $trackedStatuses = ['moved', 'deduped', 'copied_pending_delete', 'delete_failed', 'conflict'];
+        $manifestByPath = [];
+        foreach ($manifest['entries'] ?? [] as $entry) {
+            if (! is_array($entry) || ! is_string($entry['path'] ?? null)) {
+                continue;
+            }
+            if (! in_array((string) ($entry['status'] ?? ''), $trackedStatuses, true)) {
+                continue;
+            }
+            $manifestByPath[$entry['path']] = $entry;
+        }
+
+        $journalByPath = [];
+        foreach ($journalManifest['entries'] ?? [] as $entry) {
+            if (! is_array($entry) || ! is_string($entry['path'] ?? null)) {
+                continue;
+            }
+            if (! in_array((string) ($entry['status'] ?? ''), $trackedStatuses, true)) {
+                continue;
+            }
+            $journalByPath[$entry['path']] = $entry;
+        }
+
+        $messages = [];
+        foreach ($journalByPath as $path => $jEntry) {
+            if (! isset($manifestByPath[$path])) {
+                $messages[] = "ROLLBACK_ERROR: Manifest/journal mismatch in batch {$batchId}; missing manifest entry for {$path}.";
+
+                continue;
+            }
+            $mHash = (string) ($manifestByPath[$path]['sha256'] ?? $manifestByPath[$path]['public_sha256'] ?? '');
+            $jHash = (string) ($jEntry['sha256'] ?? $jEntry['public_sha256'] ?? '');
+            if ($mHash !== $jHash) {
+                $messages[] = "ROLLBACK_ERROR: Manifest/journal sha256 mismatch in batch {$batchId} for {$path}.";
+            }
+        }
+
+        foreach ($manifestByPath as $path => $mEntry) {
+            if (! isset($journalByPath[$path])) {
+                $messages[] = "ROLLBACK_ERROR: Manifest/journal mismatch in batch {$batchId}; unjournaled manifest entry for {$path}.";
+            }
+        }
+
+        return $messages;
     }
 
     private function batchSortTimestamp($localDisk, string $batchId, ?array $manifest): int

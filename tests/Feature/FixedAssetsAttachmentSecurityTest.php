@@ -1122,4 +1122,84 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $this->assertSame('newer-invoice-bytes', Storage::disk('local')->get($newerPrivate));
         $this->assertSame('unrelated-private-v1', Storage::disk('local')->get($unrelatedPrivate));
     }
+
+    public function test_stage6c1_rollback_preserves_newer_content_and_enforces_journal_integrity_even_with_valid_manifest(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $assetPath = 'fixed-assets/assets/newer-collision.png';
+        $sensitivePath = 'fixed-assets/invoices/sensitive-inv.pdf';
+        Storage::disk('public')->put($assetPath, 'v1-migrated-bytes');
+        Storage::disk('public')->put($sensitivePath, 'sensitive-v1-bytes');
+
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        $latest = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $batchId = $latest['batch_id'];
+        $manifestPath = $latest['manifest_path'];
+        $validManifestRaw = (string) Storage::disk('local')->get($manifestPath);
+
+        // 1. Overwrite destination path with newer/different private content -> rollback MUST NOT overwrite it
+        Storage::disk('local')->put($assetPath, 'newer-v2-private-bytes');
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')
+            ->expectsOutputToContain('ROLLBACK_CONFLICT')
+            ->assertExitCode(1);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('ROLLBACK_CONFLICT')
+            ->assertExitCode(1);
+
+        $this->assertSame('newer-v2-private-bytes', Storage::disk('local')->get($assetPath));
+        $this->assertSame('sensitive-v1-bytes', Storage::disk('local')->get($sensitivePath));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+        $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
+
+        // Restore v1 bytes at assetPath so destination matches cleanly before journal-integrity tests
+        Storage::disk('local')->put($assetPath, 'v1-migrated-bytes');
+
+        // 2. Valid manifest MUST NOT bypass corrupted journal integrity checks
+        $journalDir = "fixed-assets-migration/journals/{$batchId}";
+        $journalFiles = Storage::disk('local')->files($journalDir);
+        sort($journalFiles);
+        $movedJournal = collect($journalFiles)->first(fn (string $f) => str_contains($f, '-moved.json'));
+        $this->assertNotNull($movedJournal);
+        $originalJournal = (string) Storage::disk('local')->get((string) $movedJournal);
+
+        // Tamper journal entry while keeping manifest JSON 100% valid
+        $tampered = json_decode($originalJournal, true);
+        $tampered['payload']['sha256'] = str_repeat('f', 64);
+        Storage::disk('local')->put((string) $movedJournal, json_encode($tampered));
+        $this->assertSame($validManifestRaw, (string) Storage::disk('local')->get($manifestPath));
+
+        $this->artisan("fixed-assets:migrate-private-storage --rollback --manifest={$batchId} --dry-run")
+            ->expectsOutputToContain('entry_sha256 mismatch')
+            ->assertExitCode(1);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('entry_sha256 mismatch')
+            ->assertExitCode(1);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // 3. Intact journal + tampered valid-JSON manifest MUST fail safely on manifest/journal mismatch
+        Storage::disk('local')->put((string) $movedJournal, $originalJournal);
+        $tamperedManifest = json_decode($validManifestRaw, true);
+        $tamperedManifest['entries'][0]['sha256'] = str_repeat('a', 64);
+        Storage::disk('local')->put($manifestPath, json_encode($tamperedManifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')
+            ->expectsOutputToContain('Manifest/journal sha256 mismatch')
+            ->assertExitCode(1);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('Manifest/journal sha256 mismatch')
+            ->assertExitCode(1);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // Restore valid manifest and confirm clean recovery passes
+        Storage::disk('local')->put($manifestPath, $validManifestRaw);
+        $this->artisan('fixed-assets:migrate-private-storage --rollback --dry-run')->assertSuccessful();
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+        $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
+    }
 }
