@@ -5,6 +5,7 @@ namespace Modules\Admin\Services;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Modules\Admin\Exceptions\AsabException;
+use Modules\Admin\Listeners\BridgeAssetToBranchReceipt;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetDraft;
@@ -28,6 +29,7 @@ class AssetDraftService
     public function __construct(
         private readonly ExpenseInvoiceService $invoices,
         private readonly RealtimeBroadcaster $rt,
+        private readonly BridgeAssetToBranchReceipt $receiptBridge,
     ) {}
 
     /**
@@ -102,7 +104,7 @@ class AssetDraftService
         $baseCost = intdiv((int) $draft->amount, $assetCount);
         $remainder = (int) $draft->amount % $assetCount;
 
-        $created = AssetSequence::createBatch(
+        return AssetSequence::createBatch(
             $draft->company_id,
             $assetCount,
             fn (array $publicIds) => DB::transaction(function () use ($draft, $branches, $qty, $baseCost, $remainder, $publicIds) {
@@ -112,11 +114,12 @@ class AssetDraftService
                 $this->assertOpen($fresh);
 
                 $assets = [];
+                $receipts = [];
                 $unitIndex = 0;
                 foreach ($branches as $branchId) {
                     for ($i = 0; $i < $qty; $i++) {
                         $cost = $baseCost + ($unitIndex < $remainder ? 1 : 0);
-                        $assets[] = Asset::create([
+                        $asset = Asset::create([
                             'company_id' => $draft->company_id,
                             'public_id' => array_shift($publicIds),
                             'name' => $draft->asset_name,
@@ -132,26 +135,33 @@ class AssetDraftService
                             'custodian' => $draft->custodian,
                             'purchased_at' => $draft->expense_date ?? now(),
                         ]);
+                        $assets[] = $asset;
+                        if ($branchId !== null) {
+                            $receipt = $this->receiptBridge->createPendingReceiptForAsset($asset);
+                            if ($receipt === null) {
+                                throw new \LogicException('A new branch asset requires a pending receipt.');
+                            }
+                            $receipts[] = [$asset, $receipt];
+                        }
                         $unitIndex++;
                     }
                 }
                 $fresh->update(['status' => 'confirmed', 'converted_at' => now()]);
+                DB::afterCommit(function () use ($assets, $receipts, $branches, $fresh) {
+                    foreach ($assets as $asset) {
+                        $this->rt->assetConfirmationNeeded($asset);
+                    }
+                    foreach ($receipts as [$asset, $receipt]) {
+                        $this->receiptBridge->notifyBranchManager($asset, $receipt);
+                    }
+                    foreach ($branches as $branchId) {
+                        $this->rt->assetDraftConfirmed($fresh, $branchId);
+                    }
+                });
 
                 return $assets;
             }),
         );
-
-        foreach ($created as $asset) {
-            $this->rt->assetConfirmationNeeded($asset);
-            if ($asset->branch_id !== null) {
-                \Modules\Admin\Events\AssetAssignedToBranch::dispatch($asset);
-            }
-        }
-        foreach ($branches as $branchId) {
-            $this->rt->assetDraftConfirmed($draft->fresh(), $branchId);
-        }
-
-        return $created;
     }
 
     public function discard(AssetDraft $draft): void

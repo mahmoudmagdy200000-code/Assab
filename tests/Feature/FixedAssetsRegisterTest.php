@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Modules\Admin\Listeners\BridgeAssetToBranchReceipt;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
@@ -14,6 +15,7 @@ use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\OperationSequence;
 use Modules\Branch\Models\Branch;
+use Modules\FixedAssets\Models\PendingReceipt;
 use Tests\TestCase;
 
 /**
@@ -338,6 +340,108 @@ class FixedAssetsRegisterTest extends TestCase
         $this->acc()->getJson('/api/v1/company/me/assets?search=ثلاجة')->assertOk()->assertJsonCount(1, 'data');
         $this->acc()->getJson('/api/v1/company/me/assets?category=tech')->assertOk()->assertJsonCount(1, 'data');
         $this->acc()->getJson('/api/v1/company/me/assets?search=سالم')->assertOk()->assertJsonCount(1, 'data');
+    }
+
+    public function test_r2_invoice_receipt_failure_rolls_back_every_branch_and_allows_exactly_one_retry(): void
+    {
+        $statement = $this->statement();
+        $draftId = $this->convert($statement, [
+            'targetBranches' => [$this->branchA->id, $this->branchB->id],
+            'qty' => 2,
+        ])->assertCreated()->json('draftId');
+        $expenseBefore = $statement->fresh()->getRawOriginal();
+        $realBridge = app(BridgeAssetToBranchReceipt::class);
+        $bridge = \Mockery::mock(BridgeAssetToBranchReceipt::class);
+        $receiptAttempts = 0;
+        $notifications = 0;
+        $bridge->shouldReceive('createPendingReceiptForAsset')->times(8)
+            ->andReturnUsing(function (Asset $asset) use (&$receiptAttempts, $realBridge) {
+                if (++$receiptAttempts === 4) {
+                    throw new \RuntimeException('Synthetic receipt write failure');
+                }
+
+                return $realBridge->createPendingReceiptForAsset($asset);
+            });
+        $bridge->shouldReceive('notifyBranchManager')->andReturnUsing(function () use (&$notifications) {
+            $notifications++;
+        });
+        $this->app->instance(BridgeAssetToBranchReceipt::class, $bridge);
+
+        $url = "/api/v1/accountant/asset-drafts/{$draftId}/confirm";
+        $this->acc()->postJson($url)->assertStatus(500);
+        $this->assertSame(0, Asset::count());
+        $this->assertSame(0, PendingReceipt::count());
+        $this->assertSame('draft', AssetDraft::where('draft_id', $draftId)->value('status'));
+        $this->assertSame(0, $notifications);
+
+        $this->acc()->postJson($url)->assertCreated()->assertJsonCount(4, 'createdAssets');
+        $this->acc()->postJson($url)->assertConflict();
+        $this->assertSame(4, Asset::count());
+        $this->assertSame(4, PendingReceipt::count());
+        $this->assertSame(4, $notifications);
+        foreach ([$this->branchA, $this->branchB] as $branch) {
+            $this->assertSame(2, PendingReceipt::where('recipient_branch_id', $branch->id)->count());
+        }
+        $this->assertSame($expenseBefore, $statement->fresh()->getRawOriginal());
+    }
+
+    public function test_r2_restricted_register_and_exports_keep_unknown_originals_and_historical_book_value(): void
+    {
+        $fixtures = [
+            'FA-R2-01' => [1234, true, 885, $this->branchA],
+            'FA-R2-02' => [8800, false, 640, $this->branchA],
+            'FA-R2-03' => [567, null, 220, $this->branchA],
+            'FA-R2-04' => [0, true, 0, $this->branchA],
+            'FA-R2-05' => [60000, true, 55000, $this->branchB],
+        ];
+        foreach ($fixtures as $id => [$cost, $documented, $book, $branch]) {
+            Asset::create([
+                'company_id' => $this->company->id, 'public_id' => $id, 'name' => $id, 'category' => 'kitchen',
+                'branch_id' => $branch->id, 'status' => 'pending_branch', 'cost' => $cost,
+                'original_value_documented' => $documented, 'book_value' => $book,
+            ]);
+        }
+
+        $accountant = $this->scopedAccountant($this->branchA);
+        $head = $this->scopedAccountant($this->branchA);
+        AsabUserRole::where('user_id', $head->id)->update(['role_key' => 'head']);
+        CompanyUser::where('user_id', $head->id)->update(['role_key' => 'head']);
+        foreach ([$accountant, $head] as $actor) {
+            $list = [];
+            for ($page = 1; $page <= 2; $page++) {
+                $response = $this->actingAs($actor, 'sanctum')->getJson("/api/v1/accountant/assets?search=FA-R2&pageSize=2&page={$page}")
+                    ->assertOk()->assertJsonPath('meta.total', 4)
+                    ->assertJsonPath('meta.branchReport.0.totalCostHalalas', 1801)
+                    ->assertJsonPath('meta.branchReport.0.totalBookHalalas', 1745)
+                    ->assertJsonPath('meta.summary.documentedOriginalValueTotalHalalas', 1801)
+                    ->assertJsonPath('meta.summary.undocumentedCount', 1);
+                foreach ($response->json('data') as $asset) {
+                    $list[$asset['publicId']] = $asset;
+                }
+            }
+            $this->assertCount(4, $list);
+            $this->assertNull($list['FA-R2-02']['originalValueHalalas']);
+            $this->assertNull($list['FA-R2-02']['costHalalas']);
+            $this->assertSame(640, $list['FA-R2-02']['bookValueHalalas']);
+            $this->assertSame(0, $list['FA-R2-04']['originalValueHalalas']);
+            $this->actingAs($actor, 'sanctum')->getJson('/api/v1/accountant/assets?search=FA-R2-02')
+                ->assertOk()->assertJsonPath('meta.branchReport.0.totalCostHalalas', null)
+                ->assertJsonPath('meta.summary.documentedOriginalValueTotalHalalas', null);
+
+            foreach (['csv', 'xlsx'] as $format) {
+                $path = $this->actingAs($actor, 'sanctum')->get("/api/v1/accountant/assets/export?search=FA-R2&format={$format}")
+                    ->assertOk()->baseResponse->getFile()->getPathname();
+                $workbook = \PhpOffice\PhpSpreadsheet\IOFactory::load($path);
+                $rows = array_column(array_slice($workbook->getActiveSheet()->toArray(), 1), null, 0);
+                $workbook->disconnectWorksheets();
+                @unlink($path);
+                $this->assertEqualsCanonicalizing(array_keys($list), array_keys($rows));
+                $this->assertSame('—', $rows['FA-R2-02'][6]);
+                $this->assertSame('—', $rows['FA-R2-02'][8]);
+                $this->assertEquals(6.40, $rows['FA-R2-02'][10]);
+                $this->assertEquals(0, $rows['FA-R2-04'][6]);
+            }
+        }
     }
 
     public function test_filtered_exports_match_the_paged_register_and_documented_value_totals(): void

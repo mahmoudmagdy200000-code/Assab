@@ -10,6 +10,7 @@ use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\CompanyUser;
+use Modules\Admin\Models\FixedAssetImportBatch;
 use Modules\Admin\Listeners\BridgeAssetToBranchReceipt;
 use Modules\Branch\Models\Branch;
 use Modules\FixedAssets\Models\PendingReceipt;
@@ -196,6 +197,97 @@ class FixedAssetsImportStage3Test extends TestCase
     {
         $bad = UploadedFile::fake()->createWithContent('not-a-workbook.xlsx', 'this is plain text, not an xlsx file');
         $this->preview($bad)->assertStatus(422)->assertJsonPath('error.code', 'IMPORT_FILE_UNREADABLE');
+    }
+
+    public function test_r2_preview_recovery_and_confirmed_replay_respect_selection_and_scope(): void
+    {
+        $file = $this->spreadsheet('csv', [$this->values('Private A'), $this->values('Private B', $this->branchB->id)]);
+        $preview = $this->preview($file)->assertCreated();
+        $id = $preview->json('batchId');
+        [$a, $b] = array_column($preview->json('rows'), 'rowId');
+        $this->preview($file)->assertOk()->assertJsonPath('batchId', $id)->assertJsonPath('rows.0.rowId', $a);
+
+        $endpoint = "/api/v1/accountant/assets/import/{$id}/confirm";
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$a]])->assertCreated();
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$b]])
+            ->assertConflict()->assertJsonPath('error.code', 'IMPORT_SELECTION_CHANGED');
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$a]])->assertOk();
+        $batch = FixedAssetImportBatch::findOrFail($id);
+        $legacy = $batch->result;
+        unset($legacy['_selectedRowIds']);
+        $batch->update(['result' => $legacy]);
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$a]])->assertOk();
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$b]])->assertConflict();
+        AsabUserRole::where('user_id', $this->accountant->id)->update(['scope' => 'branch', 'branch_ids' => json_encode([$this->branchB->id])]);
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$a]])->assertNotFound();
+        $this->assertSame(1, Asset::count());
+        $this->assertSame(1, PendingReceipt::count());
+        $otherCompany = AsabCompany::create(['name' => 'Other Import Co', 'plan' => 'Professional', 'status' => 'active']);
+        $this->accountant->update(['company_id' => $otherCompany->id]);
+        CompanyUser::create(['company_id' => $otherCompany->id, 'user_id' => $this->accountant->id, 'role_key' => 'accountant', 'status' => 'active']);
+        $this->actingAccountant()->post($endpoint, ['file' => $file, 'selectedRowIds' => [$a]])->assertNotFound();
+    }
+
+    public function test_r2_unconfirmed_preview_recovery_never_returns_stored_out_of_scope_rows(): void
+    {
+        $file = $this->spreadsheet('csv', [$this->values('Private A'), $this->values('Private B', $this->branchB->id)]);
+        $before = $this->preview($file)->assertCreated();
+        $other = AsabUser::create(['company_id' => $this->company->id, 'name' => 'Other accountant', 'email' => 'other@fa-stage3.test', 'password' => 'secret-password', 'status' => 'active']);
+        AsabUserRole::create(['user_id' => $other->id, 'role_key' => 'accountant', 'scope' => 'branch', 'branch_ids' => [$this->branchB->id]]);
+        CompanyUser::create(['company_id' => $this->company->id, 'user_id' => $other->id, 'role_key' => 'accountant', 'status' => 'active']);
+        $id = $before->json('batchId');
+        $this->actingAs($other, 'sanctum')->post('/api/v1/accountant/assets/import/preview', ['file' => $file])
+            ->assertConflict()->assertJsonMissing(['name' => 'Private A']);
+        $this->actingAs($other, 'sanctum')->post("/api/v1/accountant/assets/import/{$id}/confirm", [
+            'file' => $file, 'selectedRowIds' => [$before->json('rows.1.rowId')],
+        ])->assertNotFound();
+
+        AsabUserRole::where('user_id', $this->accountant->id)->update(['scope' => 'branch', 'branch_ids' => json_encode([$this->branchB->id])]);
+        $this->preview($file)->assertOk()->assertJsonPath('batchId', $id)
+            ->assertJsonPath('rows.0.rowId', $before->json('rows.0.rowId'))
+            ->assertJsonPath('rows.0.asset.branchId', null)
+            ->assertJsonPath('rows.0.asset.costHalalas', null)
+            ->assertJsonPath('rows.0.selected', false)
+            ->assertJsonPath('rows.1.asset.name', 'Private B')
+            ->assertJsonMissing(['name' => 'Private A']);
+    }
+
+    public function test_r2_excel_native_date_cells_are_validated_and_persisted_as_calendar_dates(): void
+    {
+        $upload = $this->spreadsheet('xlsx', [$this->values('Native Excel dates')]);
+        $path = $upload->getRealPath();
+        $book = \PhpOffice\PhpSpreadsheet\IOFactory::load($path);
+        $book->getActiveSheet()->setCellValue('I1', 'Purchase Date');
+        $book->getActiveSheet()->setCellValue('I2', \PhpOffice\PhpSpreadsheet\Shared\Date::PHPToExcel(new \DateTimeImmutable('2026-11-29')));
+        $book->getActiveSheet()->getStyle('I2')->getNumberFormat()->setFormatCode('yyyy-mm-dd');
+        (new Xlsx($book))->save($path);
+        $book->disconnectWorksheets();
+
+        $preview = $this->preview($upload)->assertCreated()->assertJsonPath('rows.0.asset.purchaseDate', '2026-11-29');
+        $this->actingAccountant()->post('/api/v1/accountant/assets/import/'.$preview->json('batchId').'/confirm', [
+            'file' => $upload, 'selectedRowIds' => [$preview->json('rows.0.rowId')],
+        ])->assertCreated();
+        $this->assertSame('2026-11-29', Asset::sole()->purchased_at->toDateString());
+    }
+
+    public function test_r2_strict_spreadsheet_values_preserve_valid_localized_amounts_and_dates(): void
+    {
+        $branch = $this->branchA->id;
+        $csv = implode("\n", [
+            'Asset Name,Category,Branch ID,Cost (SAR),Useful Life (Months),Purchase Date',
+            "Arabic,kitchen,{$branch},١٬٢٣٤٫٥٦ ر.س,٦٠,٢٠٢٦-١١-٢٩",
+            "English,kitchen,{$branch},\"1,234.56 SAR\",48,2026-11-29",
+            "Broken,kitchen,{$branch},\"1,2\",60.0,2026-02-30",
+            "Range,kitchen,{$branch},999999999999999999999,600,2040-01-01",
+        ]);
+        $preview = $this->preview(UploadedFile::fake()->createWithContent('strict.csv', $csv))->assertCreated();
+        $preview->assertJsonPath('summary.validRows', 2)->assertJsonPath('rows.0.asset.costHalalas', 123456)
+            ->assertJsonPath('rows.0.asset.usefulLifeMonths', 60)->assertJsonPath('rows.0.asset.purchaseDate', '2026-11-29')
+            ->assertJsonPath('rows.1.asset.costHalalas', 123456);
+        foreach ([2, 3] as $offset) {
+            $this->assertSame(['COST_INVALID', 'USEFUL_LIFE_INVALID', 'PURCHASE_DATE_INVALID'],
+                array_column($preview->json("rows.{$offset}.errors"), 'code'));
+        }
     }
 
     public function test_receipt_creation_failure_rolls_back_assets_and_keeps_import_retryable(): void

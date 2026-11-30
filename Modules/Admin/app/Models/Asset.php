@@ -14,6 +14,8 @@ class Asset extends Model
 {
     use BelongsToTenant, HasUuids, SoftDeletes;
 
+    public const DOCUMENTED_ORIGINAL_VALUE_SQL = 'CASE WHEN original_value_documented = 1 OR original_value_documented IS NULL THEN cost END';
+
     protected $table = 'asab_assets';
 
     protected $fillable = [
@@ -35,6 +37,12 @@ class Asset extends Model
         'qty_problem' => 'integer',
         'received_at' => 'datetime',
     ];
+
+    /** A missing value stays unknown even when a historical flag is set. */
+    public function documentedOriginalValueHalalas(): ?int
+    {
+        return $this->original_value_documented === false ? null : $this->cost;
+    }
 
     public function custodyTransfers(): HasMany
     {

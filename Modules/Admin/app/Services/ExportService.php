@@ -674,23 +674,36 @@ class ExportService
         $branchNames = $this->branchNames($assets->pluck('branch_id'));
 
         $headings = ['رمز الأصل', 'الاسم', 'التصنيف', 'الرقم التسلسلي', 'الفرع', 'تاريخ الشراء', 'سعر الشراء (ر.س)', 'العمر الإنتاجي (شهر)', 'الإهلاك الشهري (ر.س)', 'الإهلاك السنوي (ر.س)', 'القيمة الدفترية (ر.س)', 'العهدة', 'الحالة'];
-        $rows = $assets->map(fn (Asset $a) => [
-            $a->public_id,
-            $a->name,
-            AssetEnums::categoryLabelAr($a->category) ?? '—',
-            $a->serial ?? '—',
-            $branchNames[$a->branch_id] ?? '—',
-            optional($a->purchased_at)->toDateString() ?? '',
-            $this->sar($a->cost),
-            (string) $a->useful_life_months,
-            $this->sar(AssetEnums::monthlyDepreciation((int) $a->cost, $a->useful_life_months)),
-            $this->sar(AssetEnums::annualDepreciation((int) $a->cost, $a->useful_life_months)),
-            $this->sar($a->book_value),
-            $a->custodian ?? '—',
-            AssetEnums::statusLabelAr($a->status) ?? '—',
-        ])->all();
+        $rows = $assets->map(function (Asset $a) use ($branchNames) {
+            $cost = $a->documentedOriginalValueHalalas();
+
+            return [
+                $a->public_id,
+                $a->name,
+                AssetEnums::categoryLabelAr($a->category) ?? '—',
+                $a->serial ?? '—',
+                $branchNames[$a->branch_id] ?? '—',
+                optional($a->purchased_at)->toDateString() ?? '',
+                $this->assetExportMoney($cost),
+                (string) $a->useful_life_months,
+                $this->assetExportMoney($cost === null ? null : AssetEnums::monthlyDepreciation($cost, $a->useful_life_months)),
+                $this->assetExportMoney($cost === null ? null : AssetEnums::annualDepreciation($cost, $a->useful_life_months)),
+                $this->assetExportMoney($a->book_value),
+                $a->custodian ?? '—',
+                AssetEnums::statusLabelAr($a->status) ?? '—',
+            ];
+        })->all();
 
         return $this->make($format, 'fixed-assets', $headings, $rows);
+    }
+
+    private function assetExportMoney(?int $halalas): string
+    {
+        if ($halalas === null) {
+            return '—';
+        }
+
+        return sprintf('%s%d.%02d', $halalas < 0 ? '-' : '', abs(intdiv($halalas, 100)), abs($halalas % 100));
     }
 
     /** Accountant reminders export. */

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
@@ -181,6 +182,71 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         $this->assertSame(4, $confirmResult);
         $this->assertSame('conflict', $discardAfterConfirm);
         $this->assertSame('confirmed', $confirmFirst->fresh()->status);
+    }
+
+    public function test_mysql_stage3_r2_import_rechecks_replays_and_serializes_company_serials(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable R3 MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        $company = AsabCompany::create(['name' => 'R2 Import', 'plan' => 'Professional', 'status' => 'active']);
+        $brand = AsabBrand::create(['company_id' => $company->id, 'name' => 'Import R2', 'status' => 'active']);
+        [$a, $b] = Branch::factory()->count(2)->create(['asab_company_id' => $company->id, 'asab_brand_id' => $brand->id])->all();
+        $actor = AsabUser::create(['company_id' => $company->id, 'name' => 'Import R2 Accountant', 'email' => fake()->unique()->safeEmail(), 'password' => 'test-password', 'status' => 'active']);
+        $grant = AsabUserRole::create(['user_id' => $actor->id, 'role_key' => 'accountant', 'scope' => 'all']);
+        CompanyUser::create(['company_id' => $company->id, 'user_id' => $actor->id, 'role_key' => 'accountant', 'status' => 'active']);
+        $directory = storage_path('framework/testing');
+        if (! is_dir($directory)) {
+            mkdir($directory, 0777, true);
+        }
+        $paths = [];
+        $upload = fn (string $path) => new UploadedFile($path, 'import.csv', 'text/csv', null, true);
+        $preview = function (array $rows) use ($directory, $actor, $upload, &$paths) {
+            $path = $directory.'/import-r2-'.Str::uuid().'.csv';
+            $paths[] = $path;
+            file_put_contents($path, "Asset Name,Category,Branch ID,Cost,Serial\n".implode("\n", $rows));
+            $response = $this->actingAs($actor, 'sanctum')->post('/api/v1/accountant/assets/import/preview', ['file' => $upload($path)])->assertCreated();
+
+            return [$response->json('batchId'), $path, array_column($response->json('rows'), 'rowId')];
+        };
+        $confirm = fn ($id, $path, $rows) => $this->actingAs($actor, 'sanctum')
+            ->post("/api/v1/accountant/assets/import/{$id}/confirm", ['file' => $upload($path), 'selectedRowIds' => $rows]);
+        $worker = fn ($id, $path, $rows) => ['asset_import_confirm', $actor->id, $id, ['file' => $path, 'rows' => $rows]];
+
+        try {
+            [$id, $path, $rows] = $preview(["Replay,kitchen,{$a->id},10,R2-A", "Other,kitchen,{$b->id},10,R2-B"]);
+            [$asset, $replay] = $this->race(
+                fn () => $confirm($id, $path, [$rows[0]])->assertCreated()->json('createdAssets.0.id'),
+                $worker($id, $path, [$rows[0]]),
+            );
+            $this->assertSame('200:'.$asset, $replay);
+
+            [$id, $path, $rows] = $preview(["Winner,kitchen,{$a->id},10,R2-C", "Conflicting,kitchen,{$b->id},10,R2-D"]);
+            [, $conflict] = $this->race(fn () => $confirm($id, $path, [$rows[0]])->assertCreated(), $worker($id, $path, [$rows[1]]));
+            $this->assertSame('409:IMPORT_SELECTION_CHANGED', $conflict);
+
+            [$id, $path, $rows] = $preview(["Before revoke,kitchen,{$b->id},10,R2-E"]);
+            [, $revoked] = $this->race(function () use ($confirm, $id, $path, $rows, $grant, $a) {
+                $confirm($id, $path, $rows)->assertCreated();
+                $grant->update(['scope' => 'branch', 'branch_ids' => [$a->id]]);
+            }, $worker($id, $path, $rows));
+            $this->assertSame('404:NOT_FOUND', $revoked);
+
+            [$id1, $path1, $rows1] = $preview(["First serial,kitchen,{$a->id},10,r2-shared"]);
+            [$id2, $path2, $rows2] = $preview(["Second serial,kitchen,{$a->id},20,R2-SHARED"]);
+            [, $duplicate] = $this->race(fn () => $confirm($id1, $path1, $rows1)->assertCreated(), $worker($id2, $path2, $rows2));
+            $this->assertSame('422:IMPORT_ROW_INVALID', $duplicate);
+            $this->assertSame(1, Asset::where('company_id', $company->id)->where('serial', 'r2-shared')->count());
+            $ids = Asset::where('company_id', $company->id)->pluck('id');
+            $this->assertCount(4, $ids);
+            $this->assertSame(4, PendingReceipt::whereIn('asab_asset_id', $ids)->count());
+        } finally {
+            foreach ($paths as $path) {
+                @unlink($path);
+            }
+        }
     }
 
     private function stage3Draft(): AssetDraft

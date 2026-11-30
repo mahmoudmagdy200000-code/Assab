@@ -376,10 +376,10 @@ class FixedAssetsStage1Test extends TestCase
             ['Second historical value', 9000, null],
             ['Missing value', 0, false],
         ];
-        foreach ($rows as [$name, $cost, $documented]) {
+        foreach ($rows as $index => [$name, $cost, $documented]) {
             Asset::withoutGlobalScope('tenant')->create([
                 'company_id' => $this->company->id,
-                'public_id' => 'R5-'.str_replace(' ', '-', $name),
+                'public_id' => 'R5-VALUE-'.$index,
                 'name' => $name,
                 'category' => 'tech',
                 'branch_id' => $this->branchA->id,

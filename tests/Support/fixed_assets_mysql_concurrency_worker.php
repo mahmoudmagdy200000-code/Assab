@@ -2,6 +2,7 @@
 
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\Sanctum;
 use Modules\Admin\Models\AsabUser;
@@ -50,6 +51,20 @@ try {
     } elseif ($operation === 'asset_draft_discard') {
         app(AssetDraftService::class)->discard(AssetDraft::findOrFail($id));
         $result = 'discarded';
+    } elseif ($operation === 'asset_import_confirm') {
+        Sanctum::actingAs(AsabUser::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $request = Request::create(
+            "/api/v1/accountant/assets/import/{$id}/confirm",
+            'POST',
+            ['selectedRowIds' => $payload['rows']],
+            files: ['file' => new UploadedFile($payload['file'], 'import.csv', 'text/csv', null, true)],
+            server: ['HTTP_ACCEPT' => 'application/json'],
+        );
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        $body = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $result = $response->getStatusCode().':'.($body['error']['code'] ?? $body['createdAssets'][0]['id'] ?? 'missing');
     } else {
         throw new RuntimeException('Unsupported worker operation.');
     }

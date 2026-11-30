@@ -52,14 +52,14 @@ class AssetController extends AsabController
 
             $branchReport = $this->branchReport(clone $q);
 
-            $p = $q->orderByDesc('created_at')->paginate(
+            $p = $q->orderByDesc('created_at')->orderByDesc('id')->paginate(
                 min((int) $request->query('pageSize', 20), 100), ['*'], 'page', (int) $request->query('page', 1),
             );
 
             $this->primeBranchNames($p->items());
 
             return $this->paginated($p, array_map([$this, 'present'], $p->items()), [
-                'summary' => $this->summary(),
+                'summary' => $this->summary() + $this->documentedValueSummary($branchReport),
                 'drafts' => $this->visibleDrafts($request)->map([$this->drafts, 'present'])->all(),
                 'branches' => $this->assignedBranchesList($request),
                 'brands' => $this->assignedBrandsList($request),
@@ -251,13 +251,12 @@ class AssetController extends AsabController
     /**
      * Authoritative scoped counts and totals per branch across all matching records.
      *
-     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: int, totalBookHalalas: int, undocumentedCount: int}>
+     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: ?int, totalBookHalalas: int, undocumentedCount: int}>
      */
     private function branchReport(\Illuminate\Database\Eloquent\Builder $query): array
     {
-        $rows = $query->selectRaw(
-            'branch_id, COUNT(*) as cnt, COALESCE(SUM(CASE WHEN original_value_documented = 1 OR (original_value_documented IS NULL AND cost IS NOT NULL) THEN cost ELSE 0 END), 0) as total_cost, COALESCE(SUM(book_value), 0) as total_book, COALESCE(SUM(CASE WHEN original_value_documented = 0 OR (original_value_documented IS NULL AND cost IS NULL) THEN 1 ELSE 0 END), 0) as undocumented_count',
-        )
+        $documented = Asset::DOCUMENTED_ORIGINAL_VALUE_SQL;
+        $rows = $query->selectRaw("branch_id, COUNT(*) as cnt, SUM($documented) as total_cost, COALESCE(SUM(book_value), 0) as total_book, COUNT(*) - COUNT($documented) as undocumented_count")
             ->groupBy('branch_id')
             ->get();
 
@@ -270,10 +269,20 @@ class AssetController extends AsabController
             'branchId' => $row->branch_id ? (string) $row->branch_id : null,
             'branchName' => $row->branch_id ? (string) ($names[$row->branch_id] ?? $row->branch_id) : 'غير معين لفرع',
             'count' => (int) $row->cnt,
-            'totalCostHalalas' => (int) $row->total_cost,
+            'totalCostHalalas' => $row->total_cost === null ? null : (int) $row->total_cost,
             'totalBookHalalas' => (int) $row->total_book,
             'undocumentedCount' => (int) $row->undocumented_count,
         ])->values()->all();
+    }
+
+    private function documentedValueSummary(array $branchReport): array
+    {
+        $totals = array_filter(array_column($branchReport, 'totalCostHalalas'), fn ($total) => $total !== null);
+
+        return [
+            'documentedOriginalValueTotalHalalas' => $totals === [] ? null : array_sum($totals),
+            'undocumentedCount' => array_sum(array_column($branchReport, 'undocumentedCount')),
+        ];
     }
 
     /** @return array<string, int> the register's KPI tiles */
@@ -453,8 +462,7 @@ class AssetController extends AsabController
 
     public function present(Asset $a): array
     {
-        $cost = (int) $a->cost;
-        $documented = $a->original_value_documented ?? ($a->cost !== null);
+        $cost = $a->documentedOriginalValueHalalas();
 
         return [
             'id' => $a->id,
@@ -470,8 +478,8 @@ class AssetController extends AsabController
             // `cost` verbatim, so the cost column rendered 100× too large beside
             // a correct book value (which does have its halalas alias).
             'costHalalas' => $cost,
-            'originalValueDocumented' => (bool) $documented,
-            'originalValueHalalas' => $documented ? $cost : null,
+            'originalValueDocumented' => $cost !== null,
+            'originalValueHalalas' => $cost,
             'bookValue' => $a->book_value,
             'bookValueHalalas' => $a->book_value,
             'usefulLifeMonths' => $a->useful_life_months,
