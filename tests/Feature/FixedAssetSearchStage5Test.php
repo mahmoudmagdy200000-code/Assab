@@ -122,10 +122,21 @@ class FixedAssetSearchStage5Test extends TestCase
         imagedestroy($espressoImg);
         Storage::disk('public')->put('fixed-assets/photos/espresso-machine.png', $espressoBytes);
 
-        // Unrelated pattern for Grinder & Branch B
+        $otherBrand = AsabBrand::create(['company_id' => $company->id, 'name' => 'Other Brand']);
+        $otherBrandBranch = Branch::factory()->create([
+            'asab_company_id' => $company->id, 'asab_brand_id' => $otherBrand->id,
+        ]);
+        FixedAsset::create([
+            'code' => 'FOREIGN-BRAND', 'name' => 'Identical photo in another brand',
+            'branch_id' => $otherBrandBranch->id, 'image' => 'fixed-assets/photos/espresso-b.png',
+            'status' => AssetStatus::EXCELLENT->value, 'value' => 1,
+        ]);
+
+        // Unrelated pattern for Grinder
         $grinderImg = imagecreatetruecolor(64, 64);
-        imagefilledrectangle($grinderImg, 0, 0, 63, 31, imagecolorallocate($grinderImg, 250, 10, 10));
-        imagefilledrectangle($grinderImg, 0, 32, 63, 63, imagecolorallocate($grinderImg, 10, 10, 250));
+        imagefilledrectangle($grinderImg, 0, 0, 31, 63, imagecolorallocate($grinderImg, 20, 20, 20));
+        imagefilledrectangle($grinderImg, 32, 0, 63, 63, imagecolorallocate($grinderImg, 240, 240, 240));
+        imagefilledrectangle($grinderImg, 40, 8, 42, 11, imagecolorallocate($grinderImg, 35, 35, 35));
         ob_start();
         imagepng($grinderImg);
         $grinderBytes = ob_get_clean();
@@ -142,6 +153,23 @@ class FixedAssetSearchStage5Test extends TestCase
 
         $matchedNames = collect($matchRes->json('data.data.items'))->pluck('name')->all();
         $this->assertSame(['Espresso Machine Pro'], $matchedNames);
+
+        // The same decoded PNG saved with different compression still matches.
+        $reencoded = imagecreatefromstring($espressoBytes);
+        ob_start();
+        imagepng($reencoded, null, 0);
+        $reencodedBytes = ob_get_clean();
+        $this->assertNotSame(hash('sha256', $espressoBytes), hash('sha256', $reencodedBytes));
+        $this->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
+            'image' => UploadedFile::fake()->createWithContent('reencoded.png', $reencodedBytes),
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonCount(1, 'data.data.items')
+            ->assertJsonPath('data.data.items.0.name', 'Espresso Machine Pro');
+
+        // The small detail distinguishes this photo despite near-identical downsampled colors.
+        $this->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
+            'image' => UploadedFile::fake()->createWithContent('espresso-machine.png', $grinderBytes),
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonCount(1, 'data.data.items')
+            ->assertJsonPath('data.data.items.0.name', 'Coffee Grinder Lite');
 
         // Upload unrelated image with deceptive filename "espresso.png" -> must return 0 matches (no filename fallback)
         $noiseImg = imagecreatetruecolor(64, 64);
@@ -160,6 +188,16 @@ class FixedAssetSearchStage5Test extends TestCase
 
         $this->assertCount(0, $noMatchRes->json('data.data.items'));
         $this->assertSame(0, $noMatchRes->json('data.data.summary.total_items_matching_search'));
+
+        $gif = base64_decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+        $oversizedHeader = 'IHDR'.pack('NNCCCCC', 8192, 8192, 8, 2, 0, 0, 0);
+        $oversized = substr($espressoBytes, 0, 16).substr($oversizedHeader, 4).pack('N', crc32($oversizedHeader)).substr($espressoBytes, 33);
+        $this->assertSame(8192, getimagesizefromstring($oversized)[0]);
+        foreach (['unsupported.gif' => $gif, 'too-many-pixels.png' => $oversized] as $name => $content) {
+            $this->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
+                'image' => UploadedFile::fake()->createWithContent($name, $content),
+            ], ['Accept' => 'application/json'])->assertUnprocessable();
+        }
 
         // Invalid non-image upload -> 422
         $this->actingAs($managerA, 'sanctum')

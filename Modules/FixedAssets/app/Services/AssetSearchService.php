@@ -4,6 +4,8 @@ namespace Modules\FixedAssets\Services;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Modules\FixedAssets\Enums\AssetStatus;
@@ -14,6 +16,10 @@ use Modules\FixedAssets\Models\FixedAsset;
 
 class AssetSearchService
 {
+    private const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+    private const MAX_IMAGE_PIXELS = 12_500_000;
+
     public function search(array $payload, string $branchId, ?string $authUserId): array
     {
         $base = FixedAsset::query()
@@ -66,17 +72,18 @@ class AssetSearchService
 
     public function searchByImage(string $branchId, ?UploadedFile $file = null): array
     {
-        $realPath = $file?->getRealPath();
-        $uploadedBytes = ($realPath && is_file($realPath)) ? @file_get_contents($realPath) : false;
-        if ($uploadedBytes === false || $uploadedBytes === '') {
-            throw new \Symfony\Component\HttpKernel\Exception\HttpException(422, 'Uploaded image could not be read.');
+        if (! function_exists('imagecreatefromstring')) {
+            throw new HttpException(503, 'Duplicate photo search is unavailable.');
         }
 
-        $uploadedSha256 = hash('sha256', $uploadedBytes);
-        $uploadedSig = $this->computeRgbSignature($uploadedBytes);
-        if ($uploadedSig === null) {
-            throw new \Symfony\Component\HttpKernel\Exception\HttpException(422, 'Uploaded image content could not be decoded.');
+        $path = $file?->getRealPath();
+        $uploadedBytes = $this->readBoundedImage($path ? @fopen($path, 'rb') : null);
+        $dimensions = $uploadedBytes === null ? null : $this->dimensions($uploadedBytes);
+        $uploadedDigest = $dimensions === null ? null : $this->pixelDigest($uploadedBytes);
+        if ($uploadedDigest === null) {
+            throw new HttpException(422, 'Use a readable JPEG, PNG or WebP photo within the image size limits.');
         }
+        $uploadedSha256 = hash('sha256', $uploadedBytes);
 
         $base = FixedAsset::query()
             ->with(['zone', 'assetType', 'assignedTo'])
@@ -87,24 +94,22 @@ class AssetSearchService
         $candidates = (clone $base)
             ->whereNotNull('image')
             ->where('image', '!=', '')
-            ->orderBy('name')
-            ->get();
+            ->lazyById(50);
 
-        $items = $candidates->filter(function (FixedAsset $asset) use ($uploadedSha256, $uploadedSig) {
-            $storedBytes = $this->readAssetImageBytes((string) $asset->image);
-            if ($storedBytes === null || $storedBytes === '') {
+        $items = $candidates->filter(function (FixedAsset $asset) use ($uploadedSha256, $uploadedDigest, $dimensions) {
+            $bytes = $this->readAssetImageBytes((string) $asset->image);
+            if ($bytes === null) {
                 return false;
             }
-            if (hash_equals($uploadedSha256, hash('sha256', $storedBytes))) {
+            if (hash_equals($uploadedSha256, hash('sha256', $bytes))) {
                 return true;
             }
-            $storedSig = $this->computeRgbSignature($storedBytes);
-            if ($storedSig === null) {
+            if ($this->dimensions($bytes) !== $dimensions) {
                 return false;
             }
 
-            return $this->meanAbsDiff($uploadedSig, $storedSig) <= 12.0;
-        })->values();
+            return $this->pixelDigest($bytes) === $uploadedDigest;
+        })->collect()->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)->values();
 
         $statusCounts = [
             AssetStatus::EXCELLENT->value => 0,
@@ -131,74 +136,72 @@ class AssetSearchService
         ];
     }
 
+    /** @return array{width: int, height: int}|null */
+    private function dimensions(string $bytes): ?array
+    {
+        $info = @getimagesizefromstring($bytes);
+        if (! $info || ! in_array($info[2], [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP], true)
+            || $info[0] > 8192 || $info[1] > 8192 || $info[0] * $info[1] > self::MAX_IMAGE_PIXELS) {
+            return null;
+        }
+
+        return ['width' => $info[0], 'height' => $info[1]];
+    }
+
+    private function readBoundedImage(mixed $stream): ?string
+    {
+        if (! is_resource($stream)) {
+            return null;
+        }
+
+        try {
+            $bytes = stream_get_contents($stream, self::MAX_IMAGE_BYTES + 1);
+
+            return is_string($bytes) && $bytes !== '' && strlen($bytes) <= self::MAX_IMAGE_BYTES ? $bytes : null;
+        } finally {
+            fclose($stream);
+        }
+    }
+
     private function readAssetImageBytes(string $path): ?string
     {
         foreach (['public', 'local'] as $diskName) {
-            $disk = \Illuminate\Support\Facades\Storage::disk($diskName);
+            $disk = Storage::disk($diskName);
             if ($disk->exists($path)) {
-                $bytes = $disk->get($path);
-                if (is_string($bytes) && $bytes !== '') {
-                    return $bytes;
-                }
+                return $this->readBoundedImage($disk->readStream($path));
             }
         }
 
         return null;
     }
 
-    /**
-     * Computes an 8x8 RGB visual content signature (192 channel samples).
-     *
-     * @return list<int>|null
-     */
-    private function computeRgbSignature(string $bytes): ?array
+    /** A canonical lossless encoding preserves the full decoded image and alpha channel. */
+    private function pixelDigest(string $bytes): ?string
     {
-        if (! function_exists('imagecreatefromstring')) {
+        $image = @imagecreatefromstring($bytes);
+        if ($image === false || ! imagepalettetotruecolor($image)) {
             return null;
         }
-        $src = @imagecreatefromstring($bytes);
-        if ($src === false) {
-            return null;
-        }
-        $resized = imagecreatetruecolor(8, 8);
-        if ($resized === false) {
-            imagedestroy($src);
 
+        imagesavealpha($image, true);
+        imageinterlace($image, false);
+        $encoded = fopen('php://temp/maxmemory:1048576', 'w+b');
+        if ($encoded === false) {
             return null;
         }
-        imagecopyresampled($resized, $src, 0, 0, 0, 0, 8, 8, imagesx($src), imagesy($src));
-        imagedestroy($src);
 
-        $samples = [];
-        for ($y = 0; $y < 8; $y++) {
-            for ($x = 0; $x < 8; $x++) {
-                $rgb = imagecolorat($resized, $x, $y);
-                $samples[] = ($rgb >> 16) & 0xFF;
-                $samples[] = ($rgb >> 8) & 0xFF;
-                $samples[] = $rgb & 0xFF;
+        try {
+            if (! imagepng($image, $encoded, 1, PNG_NO_FILTER) || ! rewind($encoded)) {
+                return null;
             }
-        }
-        imagedestroy($resized);
 
-        return $samples;
-    }
+            $hash = hash_init('sha256');
+            hash_update_stream($hash, $encoded);
 
-    /**
-     * @param  list<int>  $a
-     * @param  list<int>  $b
-     */
-    private function meanAbsDiff(array $a, array $b): float
-    {
-        $count = min(count($a), count($b));
-        if ($count === 0) {
-            return 255.0;
+            return hash_final($hash);
+        } finally {
+            fclose($encoded);
         }
-        $sum = 0;
-        for ($i = 0; $i < $count; $i++) {
-            $sum += abs($a[$i] - $b[$i]);
-        }
-
-        return $sum / $count;
     }
 
     private function applyGeneralFilters(Builder $q, array $payload): Builder
