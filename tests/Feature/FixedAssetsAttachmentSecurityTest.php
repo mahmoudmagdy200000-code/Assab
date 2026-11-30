@@ -704,34 +704,50 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         auth()->forgetGuards();
         $this->getJson($downloadUrl)->assertUnauthorized();
 
-        // Historical asset-overview export on public disk is migrated to local while unrelated public files survive
-        $legacyOverviewFile = 'asset_overview_20261101_000000_legacy.csv';
-        $legacyOverviewPath = "brand-owner/asset-overview/{$legacyOverviewFile}";
-        $otherLegacyOverviewFile = 'asset_overview_20261101_000000_foreign.csv';
-        $otherLegacyOverviewPath = "brand-owner/asset-overview/{$otherLegacyOverviewFile}";
+        // Historical flat asset-overview exports lacking branch UUID directory are migrated privately
+        // and DENIED (404) until reconciled, even if their content/name matches the branch name.
+        $f['branchA']->update(['name' => 'Main']);
+        $f['brand2Branch']->update(['name' => 'Main Street']);
+        $f['otherBranch']->update(['name' => 'Main']);
+
+        $legacyFlatOwnedName = 'asset_overview_20261101_000000_legacy.csv';
+        $legacyFlatOwnedPath = "brand-owner/asset-overview/{$legacyFlatOwnedName}";
+        $legacyFlatOverlappingName = 'asset_overview_20261101_000000_Main.csv';
+        $legacyFlatOverlappingPath = "brand-owner/asset-overview/{$legacyFlatOverlappingName}";
         $unrelatedPublic = 'brand-owner/public-logo.png';
-        Storage::disk('public')->put($legacyOverviewPath, "Branch,{$f['branchA']->name}\n");
-        Storage::disk('public')->put($otherLegacyOverviewPath, "Branch,{$f['otherBranch']->name}\n");
+
+        Storage::disk('public')->put($legacyFlatOwnedPath, "Branch,Main\n");
+        Storage::disk('public')->put($legacyFlatOverlappingPath, "Branch,Main Street\nForeign content mentioning Main\n");
         Storage::disk('public')->put($unrelatedPublic, 'logo-bytes');
 
         $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
-        Storage::disk('public')->assertMissing($legacyOverviewPath);
-        Storage::disk('public')->assertMissing($otherLegacyOverviewPath);
-        Storage::disk('local')->assertExists($legacyOverviewPath);
-        Storage::disk('local')->assertExists($otherLegacyOverviewPath);
+        Storage::disk('public')->assertMissing($legacyFlatOwnedPath);
+        Storage::disk('public')->assertMissing($legacyFlatOverlappingPath);
+        Storage::disk('local')->assertExists($legacyFlatOwnedPath);
+        Storage::disk('local')->assertExists($legacyFlatOverlappingPath);
         Storage::disk('public')->assertExists($unrelatedPublic);
 
-        // Authorized Owner A retains download access to migrated historical export for branchA,
-        // CANNOT cross-read foreign legacy flat export via branchA, and foreign owner denied
+        // Name-based legacy flat files without trusted branch UUID evidence are retained privately & denied
         $this->actingAs($f['owner'], 'sanctum')
-            ->get("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyOverviewFile}")
-            ->assertOk();
+            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyFlatOwnedName}")
+            ->assertNotFound();
         $this->actingAs($f['owner'], 'sanctum')
-            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$otherLegacyOverviewFile}")
+            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyFlatOverlappingName}")
             ->assertNotFound();
-        $this->actingAs($f['otherOwner'], 'sanctum')
-            ->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$legacyOverviewFile}")
-            ->assertNotFound();
+
+        // Identical branch names ("Main") across different companies cannot access each other's scoped UUID exports
+        $this->actingAs($f['otherOwner'], 'sanctum');
+        $otherExport = $this->postJson('/api/brand-owner/asset-overview/export', [
+            'branch_id' => $f['otherBranch']->id,
+            'format' => 'excel',
+        ])->assertOk();
+        $otherUrl = $otherExport->json('data.url');
+        $otherFile = basename((string) parse_url($otherUrl, PHP_URL_PATH));
+        $this->get($otherUrl)->assertOk();
+
+        $this->actingAs($f['owner'], 'sanctum');
+        $this->getJson($otherUrl)->assertNotFound();
+        $this->getJson("/api/brand-owner/asset-overview/branch/{$f['branchA']->id}/export/{$otherFile}")->assertNotFound();
     }
 
     public function test_migration_manifest_write_failure_preserves_public_originals_and_dry_run_rollback_never_mutates(): void
@@ -838,7 +854,7 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
 
             public function put($path, $contents, $options = []): bool
             {
-                if ((string) $path === 'fixed-assets-migration/manifests/latest.json') {
+                if (str_starts_with((string) $path, 'fixed-assets-migration/manifests/latest.json')) {
                     $this->latestWrites++;
                     // Allow initial manifest + file1 pre/post-delete, fail on file2 pre-delete
                     if ($this->latestWrites >= 4) {
@@ -871,5 +887,70 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         Storage::disk('public')->assertMissing($file2);
         Storage::disk('local')->assertExists($file2);
         $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // 6. R4: Partial-write corruption AFTER successful public source deletion:
+        // Simulate latest.json AND manifest JSON being truncated/corrupted after source deletion,
+        // plus missing local copy -> rollback MUST reconstruct from immutable verified journal and restore!
+        $corruptBatchFile = 'fixed-assets/assets/post-delete-corrupt.png';
+        Storage::disk('public')->put($corruptBatchFile, 'post-delete-journal-bytes');
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        Storage::disk('public')->assertMissing($corruptBatchFile);
+
+        $latestBeforeCorrupt = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $targetManifest = $latestBeforeCorrupt['manifest_path'];
+
+        // Corrupt both latest.json and the batch manifest JSON AND remove the local migrated copy
+        Storage::disk('local')->put('fixed-assets-migration/manifests/latest.json', '{"broken":');
+        Storage::disk('local')->put($targetManifest, '{"entries": [CORRUPT');
+        Storage::disk('local')->delete($corruptBatchFile);
+        Storage::disk('local')->assertMissing($corruptBatchFile);
+
+        // Rollback ignores corrupted latest.json & manifest, recovers from immutable verified journal & backup
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')->assertSuccessful();
+        Storage::disk('local')->assertExists($corruptBatchFile);
+        $this->assertSame('post-delete-journal-bytes', Storage::disk('local')->get($corruptBatchFile));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // 7. R4: Partial temp write during atomic replacement preserves the prior valid manifest & latest.json
+        $priorManifest = (string) Storage::disk('local')->get($targetManifest);
+        $partialTempFail = new class($realLocal)
+        {
+            public function __construct(private readonly mixed $inner) {}
+
+            public function put($path, $contents, $options = []): bool
+            {
+                if (str_contains((string) $path, '.tmp.') && str_contains((string) $path, 'fixed-assets-migration/manifests/')) {
+                    // Simulate partial/corrupt temp write that fails verification or fails mid-write
+                    $this->inner->put($path, '{"truncated":');
+
+                    return false;
+                }
+
+                return $this->inner->put($path, $contents, $options);
+            }
+
+            public function __call(string $name, array $arguments): mixed
+            {
+                return $this->inner->{$name}(...$arguments);
+            }
+        };
+        $blockedFile = 'fixed-assets/assets/atomic-protect.png';
+        Storage::disk('public')->put($blockedFile, 'atomic-bytes');
+        Storage::set('local', $partialTempFail);
+        try {
+            $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        } finally {
+            Storage::set('local', $realLocal);
+        }
+        $this->assertSame($priorManifest, (string) Storage::disk('local')->get($targetManifest));
+        Storage::disk('public')->assertExists($blockedFile);
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+
+        // 8. R4: Skipped/unsafe managed public file NEVER returns SUCCESS while residual public files remain
+        $unsafeSkipped = 'fixed-assets/..unsafe/residual.txt';
+        Storage::disk('public')->put($unsafeSkipped, 'unsafe-residual');
+        $this->artisan('fixed-assets:migrate-private-storage')->assertExitCode(1);
+        Storage::disk('public')->delete($unsafeSkipped);
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
     }
 }

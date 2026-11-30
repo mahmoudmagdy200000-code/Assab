@@ -5,10 +5,13 @@ namespace Modules\FixedAssets\Console\Commands;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Throwable;
 
 class MigrateFixedAssetsPrivateStorageCommand extends Command
 {
     public const MANIFEST_DIR = 'fixed-assets-migration/manifests';
+
+    public const JOURNAL_DIR = 'fixed-assets-migration/journals';
 
     public const BACKUP_DIR = 'fixed-assets-migration/backups';
 
@@ -20,13 +23,16 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     protected $signature = 'fixed-assets:migrate-private-storage
         {--dry-run : Preview files without moving, backing up, restoring, or deleting anything}
-        {--rollback : Verify/restore migrated entries in private storage from manifest backup without reopening public access}
+        {--rollback : Verify/restore migrated entries in private storage from manifest/journal backup without reopening public access}
         {--manifest= : Specific manifest batch ID to use during --rollback}';
 
-    protected $description = 'Idempotently migrate Fixed Assets & Asset Overview export files from public storage to private (local) storage with durable pre-delete manifests, verified backups, completion guarantees, and non-public rollback.';
+    protected $description = 'Idempotently migrate Fixed Assets & Asset Overview export files from public storage to private (local) storage with immutable verified journals, atomic manifest replacement, completion guarantees, and non-public rollback.';
+
+    private int $journalSeq = 0;
 
     public function handle(): int
     {
+        $this->journalSeq = 0;
         $dryRun = (bool) $this->option('dry-run');
 
         if ((bool) $this->option('rollback')) {
@@ -41,7 +47,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         $publicDisk = Storage::disk('public');
         $localDisk = Storage::disk('local');
 
-        $files = $this->scanManagedPublicFiles($publicDisk);
+        $files = $this->scanAllManagedPublicFiles($publicDisk);
 
         $batchId = now()->format('YmdHis').'-'.Str::lower(Str::random(8));
         $manifestPath = self::MANIFEST_DIR."/{$batchId}.json";
@@ -52,6 +58,12 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         $failures = 0;
 
         if (! $dryRun && $files !== []) {
+            if (! $this->appendVerifiedJournal($localDisk, $batchId, 'init', ['batch_id' => $batchId, 'total_files' => count($files)])) {
+                $this->error('JOURNAL_FAILED: Could not persist initial immutable migration journal.');
+
+                return self::FAILURE;
+            }
+
             $initialManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
             if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $initialManifest)) {
                 $this->error('MANIFEST_FAILED: Could not persist/verify initial migration manifest before modifying public storage.');
@@ -61,6 +73,17 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         foreach ($files as $path) {
+            if (! $this->isSafeManagedPath($path)) {
+                $this->error("UNSAFE_SKIPPED_PATH: Managed public file has unsafe path {$path}; refusing to complete.");
+                $entries[] = ['path' => $path, 'status' => 'skipped_unsafe'];
+                $failures++;
+                if (! $dryRun) {
+                    $this->appendVerifiedJournal($localDisk, $batchId, 'skipped_unsafe', ['path' => $path]);
+                }
+
+                continue;
+            }
+
             $sourceHash = $this->sha256($publicDisk->readStream($path));
             if ($sourceHash === null) {
                 $this->error("INCOMPLETE: Could not read public:{$path}");
@@ -86,6 +109,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     $conflicts++;
 
                     if (! $dryRun) {
+                        $this->appendVerifiedJournal($localDisk, $batchId, 'conflict', ['path' => $path, 'public_sha256' => $sourceHash, 'local_sha256' => $localHash]);
                         $inProgress = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
                         if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $inProgress)) {
                             $this->error('MANIFEST_FAILED: Could not persist conflict record.');
@@ -112,8 +136,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     continue;
                 }
 
-                $entryIndex = count($entries);
-                $entries[] = [
+                $entry = [
                     'path' => $path,
                     'status' => 'copied_pending_delete',
                     'sha256' => $sourceHash,
@@ -121,6 +144,14 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     'backup_path' => $backupPath,
                     'previously_existed_in_local' => true,
                 ];
+                $entryIndex = count($entries);
+                $entries[] = $entry;
+
+                if (! $this->appendVerifiedJournal($localDisk, $batchId, 'copied_pending_delete', $entry)) {
+                    $this->error("JOURNAL_FAILED: Could not record immutable journal before deleting public:{$path}; preserving public original.");
+
+                    return self::FAILURE;
+                }
 
                 $preDeleteManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
                 if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $preDeleteManifest)) {
@@ -133,6 +164,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                     $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
                     $entries[$entryIndex]['status'] = 'delete_failed';
                     $failures++;
+                    $this->appendVerifiedJournal($localDisk, $batchId, 'delete_failed', $entries[$entryIndex]);
                     $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries));
 
                     continue;
@@ -140,6 +172,11 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
                 $entries[$entryIndex]['status'] = 'deduped';
                 $deduped++;
+                if (! $this->appendVerifiedJournal($localDisk, $batchId, 'deduped', $entries[$entryIndex])) {
+                    $this->error("JOURNAL_FAILED: Could not record post-delete dedupe journal for {$path}.");
+
+                    return self::FAILURE;
+                }
                 if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries))) {
                     $this->error("MANIFEST_FAILED: Could not persist post-delete manifest after deduping {$path}.");
 
@@ -172,8 +209,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
-            $entryIndex = count($entries);
-            $entries[] = [
+            $entry = [
                 'path' => $path,
                 'status' => 'copied_pending_delete',
                 'sha256' => $sourceHash,
@@ -181,8 +217,16 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 'backup_path' => $backupPath,
                 'previously_existed_in_local' => false,
             ];
+            $entryIndex = count($entries);
+            $entries[] = $entry;
 
-            // Persist & verify durable manifest + latest.json BEFORE deleting public original.
+            if (! $this->appendVerifiedJournal($localDisk, $batchId, 'copied_pending_delete', $entry)) {
+                $this->error("JOURNAL_FAILED: Could not record immutable journal before deleting public:{$path}; preserving public original.");
+
+                return self::FAILURE;
+            }
+
+            // Persist & verify durable manifest + latest.json atomically BEFORE deleting public original.
             $preDeleteManifest = $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries);
             if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $preDeleteManifest)) {
                 $this->error("MANIFEST_FAILED: Could not persist/verify manifest before deleting public:{$path}; preserving public original.");
@@ -194,6 +238,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 $this->error("DELETE_FAILED: Could not delete public:{$path} or file still exists.");
                 $entries[$entryIndex]['status'] = 'delete_failed';
                 $failures++;
+                $this->appendVerifiedJournal($localDisk, $batchId, 'delete_failed', $entries[$entryIndex]);
                 $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries));
 
                 continue;
@@ -201,6 +246,11 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
             $entries[$entryIndex]['status'] = 'moved';
             $moved++;
+            if (! $this->appendVerifiedJournal($localDisk, $batchId, 'moved', $entries[$entryIndex])) {
+                $this->error("JOURNAL_FAILED: Could not record post-delete move journal for {$path}.");
+
+                return self::FAILURE;
+            }
             if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $this->buildManifest($batchId, 'in_progress', $moved, $deduped, $conflicts, $failures, [], $entries))) {
                 $this->error("MANIFEST_FAILED: Could not persist post-delete manifest after moving {$path}.");
 
@@ -220,7 +270,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             }
         }
 
-        $residual = $this->scanManagedPublicFiles($publicDisk);
+        $residual = $this->scanAllManagedPublicFiles($publicDisk);
         $complete = ($conflicts === 0 && $failures === 0 && count($residual) === 0);
 
         if ($entries !== [] || ! $complete) {
@@ -234,6 +284,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 $residual,
                 $entries,
             );
+            $this->appendVerifiedJournal($localDisk, $batchId, $complete ? 'completed' : 'incomplete', ['residual_count' => count($residual)]);
             if (! $this->persistManifestAndLatest($localDisk, $manifestPath, $batchId, $finalManifest)) {
                 $this->error('MANIFEST_FAILED: Could not persist/verify final migration manifest.');
 
@@ -261,39 +312,24 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     /**
      * Safe private rollback: NEVER copies files to public storage and NEVER touches
-     * previously private or newly created files. When --dry-run is passed, performs
-     * read-only verification without mutating any storage or manifest.
+     * previously private or newly created files. Recovers from manifest OR immutable
+     * verified journal entries even if latest.json or manifest JSON is corrupted.
      */
     private function handleSafeRollback(bool $dryRun): int
     {
         $localDisk = Storage::disk('local');
         $publicDisk = Storage::disk('public');
 
-        $manifestArg = $this->option('manifest');
-        if (is_string($manifestArg) && $manifestArg !== '') {
-            $manifestPath = str_ends_with($manifestArg, '.json')
-                ? $manifestArg
-                : self::MANIFEST_DIR."/{$manifestArg}.json";
-        } else {
-            $latestRaw = $localDisk->exists(self::MANIFEST_DIR.'/latest.json')
-                ? $localDisk->get(self::MANIFEST_DIR.'/latest.json')
-                : null;
-            $latest = is_string($latestRaw) ? json_decode($latestRaw, true) : null;
-            $manifestPath = is_array($latest) ? ($latest['manifest_path'] ?? null) : null;
-        }
-
-        if (! is_string($manifestPath) || ! $localDisk->exists($manifestPath)) {
-            $this->error('ROLLBACK_ABORTED: No valid private migration manifest found.');
+        $resolved = $this->resolveRecoveryRecord($localDisk, $this->option('manifest'));
+        if ($resolved === null) {
+            $this->error('ROLLBACK_ABORTED: No valid private migration manifest or verified journal found.');
 
             return self::FAILURE;
         }
 
-        $manifest = json_decode((string) $localDisk->get($manifestPath), true);
-        if (! is_array($manifest) || ! isset($manifest['entries']) || ! is_array($manifest['entries'])) {
-            $this->error('ROLLBACK_ABORTED: Migration manifest is invalid.');
-
-            return self::FAILURE;
-        }
+        $manifestPath = $resolved['manifest_path'];
+        $manifest = $resolved['manifest'];
+        $batchId = (string) ($manifest['batch_id'] ?? '');
 
         $verified = 0;
         $restored = 0;
@@ -353,7 +389,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $restored++;
         }
 
-        $residualPublic = $this->scanManagedPublicFiles($publicDisk);
+        $residualPublic = $this->scanAllManagedPublicFiles($publicDisk);
         if ($residualPublic !== []) {
             $this->error('ROLLBACK_WARNING: Residual public managed files detected; public exposure remains unsafe.');
             $errors++;
@@ -376,7 +412,17 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         $manifest['rollback_restored'] = $restored;
         $manifest['rollback_errors'] = $errors;
 
-        if (! $this->writeVerifiedJson($localDisk, $manifestPath, $manifest)) {
+        if ($batchId !== '' && ! $this->appendVerifiedJournal($localDisk, $batchId, 'rolled_back', [
+            'verified' => $verified,
+            'restored' => $restored,
+            'errors' => $errors,
+        ])) {
+            $this->error('JOURNAL_FAILED: Could not persist rollback journal entry.');
+
+            return self::FAILURE;
+        }
+
+        if ($manifestPath !== null && ! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
             $this->error('MANIFEST_FAILED: Could not persist rollback audit state.');
 
             return self::FAILURE;
@@ -395,27 +441,190 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         return self::SUCCESS;
     }
 
-    /** @return array<int, string> */
-    private function scanManagedPublicFiles($publicDisk): array
+    /**
+     * Resolve recovery record resiliently:
+     * 1. Explicit --manifest batch (manifest JSON, falling back to its immutable journal).
+     * 2. latest.json pointer (only if valid and points to a valid manifest/journal).
+     * 3. Fallback scan of all manifests and immutable journals (newest valid batch wins).
+     *
+     * @return array{manifest_path: ?string, manifest: array<string, mixed>}|null
+     */
+    private function resolveRecoveryRecord($localDisk, mixed $manifestOption): ?array
+    {
+        if (is_string($manifestOption) && $manifestOption !== '') {
+            $batchId = str_ends_with($manifestOption, '.json')
+                ? pathinfo($manifestOption, PATHINFO_FILENAME)
+                : $manifestOption;
+            $manifestPath = str_ends_with($manifestOption, '.json')
+                ? $manifestOption
+                : self::MANIFEST_DIR."/{$batchId}.json";
+
+            $manifest = $this->readValidManifest($localDisk, $manifestPath);
+            if ($manifest !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+            }
+
+            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
+
+            return $reconstructed !== null
+                ? ['manifest_path' => $manifestPath, 'manifest' => $reconstructed]
+                : null;
+        }
+
+        $latest = $this->readValidJson($localDisk, self::MANIFEST_DIR.'/latest.json');
+        if (is_array($latest) && is_string($latest['manifest_path'] ?? null)) {
+            $manifestPath = $latest['manifest_path'];
+            $manifest = $this->readValidManifest($localDisk, $manifestPath);
+            if ($manifest !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+            }
+            $batchId = is_string($latest['batch_id'] ?? null)
+                ? $latest['batch_id']
+                : pathinfo($manifestPath, PATHINFO_FILENAME);
+            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
+            if ($reconstructed !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $reconstructed];
+            }
+        }
+
+        // latest.json missing or corrupted -> recover from newest valid journal or manifest
+        $journalDirs = $localDisk->directories(self::JOURNAL_DIR);
+        rsort($journalDirs);
+        foreach ($journalDirs as $dir) {
+            $batchId = basename($dir);
+            $manifestPath = self::MANIFEST_DIR."/{$batchId}.json";
+            $manifest = $this->readValidManifest($localDisk, $manifestPath);
+            if ($manifest !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+            }
+            $reconstructed = $this->reconstructManifestFromJournal($localDisk, $batchId);
+            if ($reconstructed !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $reconstructed];
+            }
+        }
+
+        $manifestFiles = array_values(array_filter(
+            $localDisk->files(self::MANIFEST_DIR),
+            fn (string $f) => str_ends_with($f, '.json') && basename($f) !== 'latest.json' && ! str_contains($f, '.tmp.'),
+        ));
+        rsort($manifestFiles);
+        foreach ($manifestFiles as $manifestPath) {
+            $manifest = $this->readValidManifest($localDisk, $manifestPath);
+            if ($manifest !== null) {
+                return ['manifest_path' => $manifestPath, 'manifest' => $manifest];
+            }
+        }
+
+        return null;
+    }
+
+    private function readValidManifest($disk, string $path): ?array
+    {
+        $decoded = $this->readValidJson($disk, $path);
+        if (! is_array($decoded) || ! isset($decoded['entries']) || ! is_array($decoded['entries'])) {
+            return null;
+        }
+
+        return $decoded;
+    }
+
+    private function readValidJson($disk, string $path): ?array
+    {
+        if (! $disk->exists($path)) {
+            return null;
+        }
+        $raw = $disk->get($path);
+        if (! is_string($raw) || $raw === '') {
+            return null;
+        }
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    private function reconstructManifestFromJournal($localDisk, string $batchId): ?array
+    {
+        $dir = self::JOURNAL_DIR."/{$batchId}";
+        if (! $localDisk->exists($dir)) {
+            return null;
+        }
+
+        $files = array_values(array_filter(
+            $localDisk->files($dir),
+            fn (string $f) => str_ends_with($f, '.json') && ! str_contains($f, '.tmp.'),
+        ));
+        sort($files);
+
+        $entriesByPath = [];
+        $validEvents = 0;
+
+        foreach ($files as $file) {
+            $record = $this->readValidJson($localDisk, $file);
+            if (! is_array($record)) {
+                continue;
+            }
+            $expectedHash = (string) ($record['entry_sha256'] ?? '');
+            $payload = $record['payload'] ?? null;
+            $event = (string) ($record['event'] ?? '');
+            if ($expectedHash === '' || ! is_array($payload) || $event === '') {
+                continue;
+            }
+
+            $canonical = json_encode(['batch_id' => $record['batch_id'] ?? '', 'seq' => $record['seq'] ?? 0, 'event' => $event, 'payload' => $payload], JSON_UNESCAPED_SLASHES);
+            if (! is_string($canonical) || hash('sha256', $canonical) !== $expectedHash) {
+                continue;
+            }
+
+            $validEvents++;
+            if (in_array($event, ['copied_pending_delete', 'moved', 'deduped', 'delete_failed', 'conflict'], true) && is_string($payload['path'] ?? null)) {
+                $entriesByPath[$payload['path']] = $payload;
+            }
+        }
+
+        if ($validEvents === 0 || $entriesByPath === []) {
+            return null;
+        }
+
+        return [
+            'batch_id' => $batchId,
+            'status' => 'reconstructed_from_journal',
+            'entries' => array_values($entriesByPath),
+        ];
+    }
+
+    /**
+     * Scan ALL files under managed public roots, including skipped or malformed names,
+     * so completion verification never silently ignores residual public files.
+     *
+     * @return array<int, string>
+     */
+    private function scanAllManagedPublicFiles($publicDisk): array
     {
         $collected = [];
         foreach (self::MANAGED_ROOTS as $root) {
-            $prefix = $root.'/';
             foreach ($publicDisk->allFiles($root) as $path) {
-                if (
-                    str_starts_with($path, $prefix)
-                    && ! str_contains($path, '..')
-                    && ! str_contains($path, '\\')
-                    && ! str_contains($path, "\0")
-                ) {
-                    $collected[] = $path;
-                }
+                $collected[] = $path;
             }
         }
         $collected = array_values(array_unique($collected));
         sort($collected);
 
         return $collected;
+    }
+
+    private function isSafeManagedPath(string $path): bool
+    {
+        if (str_contains($path, '..') || str_contains($path, '\\') || str_contains($path, "\0")) {
+            return false;
+        }
+
+        foreach (self::MANAGED_ROOTS as $root) {
+            if (str_starts_with($path, $root.'/')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function buildManifest(
@@ -441,13 +650,42 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         ];
     }
 
-    private function persistManifestAndLatest($localDisk, string $manifestPath, string $batchId, array $manifest): bool
+    private function appendVerifiedJournal($localDisk, string $batchId, string $event, array $payload): bool
     {
-        if (! $this->writeVerifiedJson($localDisk, $manifestPath, $manifest)) {
+        $this->journalSeq++;
+        $seq = $this->journalSeq;
+        $paddedSeq = str_pad((string) $seq, 5, '0', STR_PAD_LEFT);
+        $journalPath = self::JOURNAL_DIR."/{$batchId}/{$paddedSeq}-{$event}.json";
+
+        $canonical = json_encode([
+            'batch_id' => $batchId,
+            'seq' => $seq,
+            'event' => $event,
+            'payload' => $payload,
+        ], JSON_UNESCAPED_SLASHES);
+        if (! is_string($canonical)) {
             return false;
         }
 
-        return $this->writeVerifiedJson($localDisk, self::MANIFEST_DIR.'/latest.json', [
+        $record = [
+            'batch_id' => $batchId,
+            'seq' => $seq,
+            'event' => $event,
+            'recorded_at' => now()->toIso8601String(),
+            'entry_sha256' => hash('sha256', $canonical),
+            'payload' => $payload,
+        ];
+
+        return $this->writeAtomicVerifiedJson($localDisk, $journalPath, $record);
+    }
+
+    private function persistManifestAndLatest($localDisk, string $manifestPath, string $batchId, array $manifest): bool
+    {
+        if (! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
+            return false;
+        }
+
+        return $this->writeAtomicVerifiedJson($localDisk, self::MANIFEST_DIR.'/latest.json', [
             'batch_id' => $batchId,
             'manifest_path' => $manifestPath,
             'status' => $manifest['status'],
@@ -455,7 +693,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         ]);
     }
 
-    private function writeVerifiedJson($disk, string $path, array $payload): bool
+    private function writeAtomicVerifiedJson($disk, string $path, array $payload): bool
     {
         $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
         if (! is_string($encoded) || $encoded === '') {
@@ -463,19 +701,39 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         $expectedHash = hash('sha256', $encoded);
-        $written = $disk->put($path, $encoded);
-        if ($written !== true || ! $disk->exists($path)) {
+        $tmpPath = $path.'.tmp.'.Str::lower(Str::random(8));
+
+        try {
+            $written = $disk->put($tmpPath, $encoded);
+            if ($written !== true || ! $disk->exists($tmpPath)) {
+                return false;
+            }
+
+            $readBack = $disk->get($tmpPath);
+            if (! is_string($readBack) || hash('sha256', $readBack) !== $expectedHash || ! is_array(json_decode($readBack, true))) {
+                $disk->delete($tmpPath);
+
+                return false;
+            }
+
+            if ($disk->move($tmpPath, $path) !== true || ! $disk->exists($path)) {
+                $disk->delete($tmpPath);
+
+                return false;
+            }
+
+            $finalReadBack = $disk->get($path);
+
+            return is_string($finalReadBack) && hash('sha256', $finalReadBack) === $expectedHash;
+        } catch (Throwable) {
+            try {
+                $disk->delete($tmpPath);
+            } catch (Throwable) {
+                // Ignore cleanup failure
+            }
+
             return false;
         }
-
-        $readBack = $disk->get($path);
-        if (! is_string($readBack) || hash('sha256', $readBack) !== $expectedHash) {
-            return false;
-        }
-
-        $decoded = json_decode($readBack, true);
-
-        return is_array($decoded);
     }
 
     private function writeVerifiedCopy($sourceDisk, string $sourcePath, $targetDisk, string $targetPath, string $expectedHash): bool

@@ -103,34 +103,9 @@ class BrandOwnerAssetOverviewService
             ];
         }
 
-        $legacyCandidate = self::EXPORT_DIR."/{$file}";
-        $legacyDisk = FixedAssetMediaService::resolveExistingDisk($legacyCandidate);
-        if ($legacyDisk !== null && $this->legacyExportMatchesBranch($legacyDisk, $legacyCandidate, $branch)) {
-            return [
-                'disk' => $legacyDisk,
-                'path' => $legacyCandidate,
-                'file_name' => $file,
-            ];
-        }
-
+        // Historical flat files without trusted branch UUID ownership evidence
+        // remain retained privately in local storage and are denied until reconciled.
         throw new ModelNotFoundException("Export file not found: {$file}");
-    }
-
-    private function legacyExportMatchesBranch(string $disk, string $path, Branch $branch): bool
-    {
-        $branchName = trim((string) ($branch->name ?? ''));
-        if ($branchName === '') {
-            return false;
-        }
-
-        $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-        if (! in_array($ext, ['csv', 'html'], true)) {
-            return false;
-        }
-
-        $content = Storage::disk($disk)->get($path);
-
-        return is_string($content) && (str_contains($content, $branchName) || str_contains($content, e($branchName)));
     }
 
     private function scopedBranchesQuery(BrandOwner $actor): Builder
