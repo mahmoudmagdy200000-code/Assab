@@ -109,15 +109,15 @@ class FixedAssetSearchStage5Test extends TestCase
         $sortedNames = collect($sortRes->json('data.data.items'))->pluck('name')->all();
         $this->assertSame(['Espresso Machine Pro', 'Coffee Grinder Lite'], $sortedNames);
 
-        // 3. Image upload search returns matching photo-backed branch asset and isolates foreign branches
-        $imageRes = $this->actingAs($managerA, 'sanctum')
+        // 3. Visual image-content search is gated (501 IMAGE_SEARCH_UNSUPPORTED) instead of filename/photo fallback
+        $this->actingAs($managerA, 'sanctum')
             ->post('/api/v1/branch-manager/fixed-assets/assets/search-image', [
                 'image' => UploadedFile::fake()->image('espresso.png'),
             ], ['Accept' => 'application/json'])
-            ->assertOk();
-
-        $imageNames = collect($imageRes->json('data.data.items'))->pluck('name')->all();
-        $this->assertContains('Espresso Machine Pro', $imageNames);
-        $this->assertNotContains('Espresso Foreign Branch B', $imageNames);
+            ->assertStatus(501)
+            ->assertJson([
+                'success' => false,
+                'code' => 'IMAGE_SEARCH_UNSUPPORTED',
+            ]);
     }
 }

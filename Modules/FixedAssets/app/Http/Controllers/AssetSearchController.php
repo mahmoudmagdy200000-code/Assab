@@ -36,19 +36,12 @@ class AssetSearchController extends BaseController
 
     public function searchByImage(AssetsSearchByImageRequest $request): JsonResponse
     {
-        /** @var \Modules\BranchManagers\Models\BranchManager $manager */
-        $manager = auth()->user();
-        $result = $this->service->searchByImage($manager->branch_id, $request->file('image'));
-
-        return $this->successResponse(
-            [
-                'asset_type_name' => $result['asset_type_name'],
-                'data' => [
-                    'summary' => (new SearchSummaryResource($result['summary']))->toArray($request),
-                    'items' => AssetSearchItemResource::collection($result['items'])->resolve(),
-                ],
-            ],
-            'Search results retrieved successfully',
-        );
+        // Visual image-content matching is not enabled; fail closed instead of
+        // matching filenames or unrelated photo-backed assets.
+        return response()->json([
+            'success' => false,
+            'code' => 'IMAGE_SEARCH_UNSUPPORTED',
+            'message' => 'Visual image-content search is not enabled on this environment.',
+        ], 501);
     }
 }

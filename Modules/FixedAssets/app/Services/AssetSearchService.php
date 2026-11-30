@@ -66,45 +66,10 @@ class AssetSearchService
 
     public function searchByImage(string $branchId, ?UploadedFile $file = null): array
     {
-        $base = FixedAsset::query()
-            ->with(['zone', 'assetType', 'assignedTo'])
-            ->where('branch_id', $branchId);
-
-        $totalItems = (int) (clone $base)->count();
-        $stem = $file ? trim(pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME)) : '';
-
-        $matching = clone $base;
-        if ($stem !== '') {
-            $needle = '%'.str_replace(['-', '_'], '%', $stem).'%';
-            $stemHits = (clone $base)->where(function (Builder $q) use ($needle, $stem) {
-                $q->where('name', 'like', $needle)
-                    ->orWhere('code', 'like', '%'.$stem.'%');
-            });
-            $matching = $stemHits->exists()
-                ? $stemHits
-                : (clone $base)->whereNotNull('image')->where('image', '!=', '');
-        } else {
-            $matching = (clone $base)->whereNotNull('image')->where('image', '!=', '');
-        }
-
-        $items = (clone $matching)->orderBy('name')->get();
-        $statusCounts = (clone $matching)
-            ->select('status', DB::raw('COUNT(*) as total'))
-            ->groupBy('status')
-            ->pluck('total', 'status')
-            ->toArray();
-
-        return [
-            'asset_type_name' => '',
-            'summary' => [
-                'total_items' => $totalItems,
-                'total_items_matching_search' => $items->count(),
-                'total_items_matching_search_excellent_status' => (int) ($statusCounts[AssetStatus::EXCELLENT->value] ?? 0),
-                'total_items_matching_search_maintenance_status' => (int) ($statusCounts[AssetStatus::NEED_ATTENTION->value] ?? 0),
-                'total_items_matching_search_problem_status' => (int) ($statusCounts[AssetStatus::PROBLEM->value] ?? 0),
-            ],
-            'items' => $items,
-        ];
+        throw new \Symfony\Component\HttpKernel\Exception\HttpException(
+            501,
+            'Visual image-content search is not enabled on this environment.',
+        );
     }
 
     private function applyGeneralFilters(Builder $q, array $payload): Builder
