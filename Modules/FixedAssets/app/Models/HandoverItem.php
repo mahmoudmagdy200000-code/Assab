@@ -32,6 +32,7 @@ class HandoverItem extends Model
         'inspected_at',
         'is_deducted',
         'deduction',
+        'incident_id',
     ];
 
     protected $casts = [

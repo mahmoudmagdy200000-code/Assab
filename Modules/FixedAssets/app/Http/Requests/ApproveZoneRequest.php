@@ -20,6 +20,10 @@ class ApproveZoneRequest extends FormRequest
             'sessionId' => ['required', 'string'],
             'zoneId' => ['required', 'string'],
             'items' => ['required', 'array', 'min:1'],
+            'items.*.incidentKind' => ['nullable', 'in:loss,damage'],
+            'items.*.incidentId' => ['nullable', 'uuid'],
+            'items.*.incidentPreviousId' => ['nullable', 'uuid'],
+            'items.*.photo' => ['nullable', 'file', 'image', 'max:8192'],
         ];
     }
 
@@ -64,6 +68,12 @@ class ApproveZoneRequest extends FormRequest
                 }
 
                 $photo = $files[$key]['photo'] ?? null;
+                if (isset($item['incidentId']) && empty($item['incidentKind'])) {
+                    $v->errors()->add("{$prefix}.incidentKind", 'Specify the kind of the linked incident.');
+                }
+                if (isset($item['incidentKind']) && ($inspection !== RecipientInspectionResult::PROBLEM->value || $note === '' || ! $photo)) {
+                    $v->errors()->add("{$prefix}.incidentKind", 'Loss or damage requires a problem inspection, reason and photo.');
+                }
                 if ($inspection === RecipientInspectionResult::PROBLEM->value && ! $photo) {
                     $v->errors()->add(
                         "{$prefix}.photo",

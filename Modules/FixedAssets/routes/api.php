@@ -47,6 +47,7 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
 
         Route::get('assets/{assetId}', [AssetController::class, 'show'])
             ->name('assets.show');
+        Route::get('assets/{assetId}/incidents', [ModificationRequestController::class, 'incidents'])->whereUuid('assetId');
         Route::match(['patch', 'post'], 'assets/{assetId}/settings', [AssetController::class, 'updateSettings'])
             ->name('assets.update-settings');
 
@@ -78,6 +79,7 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('requests.modifications.store');
         Route::get('requests/modifications/{requestId}', [ModificationRequestController::class, 'show'])
             ->name('requests.modifications.show');
+        Route::get('requests/modifications/{requestId}/evidence', [ModificationRequestController::class, 'evidence'])->whereUuid('requestId');
 
         Route::get('requests/transfers', [TransferRequestController::class, 'index'])
             ->name('requests.transfers.index');
@@ -125,6 +127,8 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
                         ->name('sessions.approve-zone');
                     Route::post('approve-all', [HandoverSessionController::class, 'approveAll'])
                         ->name('sessions.approve-all');
+                    Route::get('items/{itemId}/evidence', [HandoverSessionController::class, 'evidence'])
+                        ->whereUuid(['sessionId', 'itemId']);
 
                     Route::get('signature', [HandoverSignatureController::class, 'state'])
                         ->name('sessions.signature.state');

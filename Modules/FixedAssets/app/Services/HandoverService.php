@@ -31,6 +31,7 @@ class HandoverService
         private readonly HandoverRecipientResolver $recipientResolver,
         private readonly HandoverBroadcastService $broadcaster,
         private readonly TimelineService $timeline,
+        private readonly FixedAssetIncidentService $incidents,
     ) {}
 
     public function paginateRequestsForManager(
@@ -175,6 +176,8 @@ class HandoverService
         $this->guardCanInspect($handover);
 
         DB::transaction(function () use ($handover, $zoneId, $items, $files, $actor) {
+            $handover = Handover::query()->lockForUpdate()->findOrFail($handover->id);
+            $this->guardCanInspect($handover);
             foreach ($items as $key => $payload) {
                 $assetId = (string) ($payload['assetId'] ?? '');
                 if ($assetId === '') {
@@ -200,8 +203,28 @@ class HandoverService
                 /** @var UploadedFile|null $photo */
                 $photo = $files[$key]['photo'] ?? null;
                 $photoPath = $item->recipient_photo_path;
+                $incidentId = $item->incident_id;
+                if (isset($payload['incidentKind'])) {
+                    abort_unless($actor->branch_id === $handover->branch_id
+                        && $actor->id === $handover->recipient_id
+                        && $actor->getMorphClass() === $handover->recipient_type, 403);
+                    $asset = FixedAsset::query()->where('branch_id', $handover->branch_id)
+                        ->lockForUpdate()->findOrFail($item->asset_id);
+                    $link = $payload['incidentId'] ?? $incidentId;
+                    abort_if($incidentId && $link !== $incidentId, 409, 'Handover evidence is already linked to an incident.');
+                    $incidentId = $this->incidents->report(
+                        $asset, $actor, $payload['incidentKind'], $note, $link,
+                        $payload['incidentPreviousId'] ?? null, $handover->sender_id,
+                    )->id;
+                }
+                if ($item->incident_id !== null) {
+                    abort_unless($inspection === $item->recipient_inspection?->value && $note === $item->recipient_note,
+                        409, 'Incident evidence is already recorded.');
+                    continue;
+                }
                 if ($photo instanceof UploadedFile) {
-                    $photoPath = $photo->store('fixed-assets/handover-photos', 'public');
+                    $photoPath = $photo->store('fixed-assets/handover-photos', $incidentId ? 'local' : 'public');
+                    abort_if($photoPath === false, 500, 'Attachment storage failed.');
                 }
 
                 $item->update([
@@ -210,6 +233,7 @@ class HandoverService
                     'recipient_photo_path' => $photoPath,
                     'new_qty' => $newQty,
                     'inspected_at' => now(),
+                    'incident_id' => $incidentId,
                 ]);
             }
 
@@ -358,6 +382,10 @@ class HandoverService
         }
 
         return DB::transaction(function () use ($handover, $actor) {
+            $handover = Handover::query()->lockForUpdate()->findOrFail($handover->id);
+            if ($handover->status === HandoverStatus::COMPLETED) {
+                return $handover;
+            }
             $handover->update([
                 'status' => HandoverStatus::COMPLETED->value,
                 'completed_at' => now(),
@@ -402,6 +430,7 @@ class HandoverService
                 'branch_id' => (string) $handover->branch_id,
                 'status' => RequestStatus::PENDING->value,
                 'employee_responsible' => null,
+                'incident_id' => $item->incident_id,
             ]);
         }
     }

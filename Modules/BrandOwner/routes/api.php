@@ -230,6 +230,11 @@ Route::prefix('brand-owner/fixed-assets/requests')
     ->middleware(['auth:sanctum', 'brand.owner'])
     ->name('api.brand-owner.fixed-assets.requests.')
     ->group(function () {
+        Route::post('{source}/{id}/incident-decision', [\Modules\BrandOwner\Http\Controllers\BrandOwnerFixedAssetIncidentController::class, 'decide'])
+            ->whereIn('source', ['modification', 'handover-reports'])->whereUuid('id');
+        Route::get('{source}/{id}/evidence', [\Modules\BrandOwner\Http\Controllers\BrandOwnerFixedAssetIncidentController::class, 'evidence'])
+            ->whereIn('source', ['modification', 'handover-reports'])->whereUuid('id')->name('evidence');
+
         // Modification
         Route::get('modification', [BrandOwnerFixedAssetsModificationController::class, 'index']);
         Route::get('modification/{id}', [BrandOwnerFixedAssetsModificationController::class, 'show'])

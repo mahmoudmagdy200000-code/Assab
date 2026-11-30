@@ -9,6 +9,7 @@ use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AssetDraft;
 use Modules\Admin\Services\AssetDraftService;
 use Modules\BranchManagers\Models\BranchManager;
+use Modules\BrandOwner\Models\BrandOwner;
 use Modules\FixedAssets\Services\ReceiveAssetsService;
 use Modules\FixedAssets\Services\TransferDisposalService;
 use Tests\Support\FixedAssetsMysqlTestDatabase;
@@ -39,6 +40,15 @@ try {
             throw new RuntimeException('Unexpected custody response: '.$response->getContent());
         }
         $result = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR)['id'];
+    } elseif ($operation === 'asset_incident_decide') {
+        Sanctum::actingAs(BrandOwner::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $request = Request::create("/api/brand-owner/fixed-assets/requests/modification/{$id}/incident-decision",
+            'POST', $payload, server: ['HTTP_ACCEPT' => 'application/json']);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        $body = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $result = $response->getStatusCode().':'.($body['data']['decision'] ?? $body['errors']['code'] ?? 'missing');
     } elseif ($operation === 'transfer') {
         app(TransferDisposalService::class)->create($payload, BranchManager::findOrFail($actorId));
         $result = 'created';

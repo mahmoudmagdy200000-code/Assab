@@ -16,7 +16,7 @@ class BrandOwnerFixedAssetsModificationListResource extends JsonResource
             'id' => (string) $m->id,
             'branch_name' => (string) ($m->branch?->name ?? ''),
             'asset_name' => (string) ($m->asset?->name ?? ''),
-            'status' => $m->status?->value ?? 'pending',
+            'status' => $m->incident?->decision ?? $m->status?->value ?? 'pending',
             'created_at' => $m->created_at?->toIso8601String() ?? '',
         ];
     }

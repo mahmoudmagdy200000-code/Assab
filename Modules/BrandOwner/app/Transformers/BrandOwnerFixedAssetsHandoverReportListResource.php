@@ -19,7 +19,7 @@ class BrandOwnerFixedAssetsHandoverReportListResource extends JsonResource
         $items = $group->map(fn (MajorDiscrepancyRequest $m) => [
             'id' => (string) $m->id,
             'asset_name' => (string) ($m->handoverItem?->asset_name_snapshot ?? ''),
-            'status' => $m->status?->value ?? 'pending',
+            'status' => $m->incident?->decision ?? $m->status?->value ?? 'pending',
         ])->values()->all();
 
         return [
@@ -27,7 +27,7 @@ class BrandOwnerFixedAssetsHandoverReportListResource extends JsonResource
             'handover_id' => (string) ($r->handover_id ?? ''),
             'branch_name' => (string) ($r->branch?->name ?? ''),
             'asset_name' => (string) ($r->handoverItem?->asset_name_snapshot ?? ''),
-            'status' => $r->status?->value ?? 'pending',
+            'status' => $r->incident?->decision ?? $r->status?->value ?? 'pending',
             'created_at' => $r->created_at?->toIso8601String() ?? '',
             'items_count' => count($items),
             'items' => $items,

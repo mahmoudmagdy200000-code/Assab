@@ -3,6 +3,7 @@
 namespace Modules\BrandOwner\Services;
 
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Modules\BrandOwner\Models\BrandOwner;
@@ -11,36 +12,35 @@ use Modules\FixedAssets\Enums\TimelineEventType;
 use Modules\FixedAssets\Models\ModificationRequest;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\Timeline;
+use Modules\FixedAssets\Services\FixedAssetIncidentService;
+use Modules\Admin\Exceptions\AsabException;
 use RuntimeException;
-use Modules\Admin\Services\MobileBranchScopeService;
 
 class BrandOwnerFixedAssetsModificationService
 {
+    public function __construct(private readonly FixedAssetIncidentService $incidents) {}
+
     public function list(BrandOwner $actor): Collection
     {
-        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
-
-        return ModificationRequest::query()
-            ->with(['asset:id,name,image', 'branch:id,name'])
-            ->whereIn('branch_id', $branchIds)
+        return $this->scopedRequestQuery($actor)
+            ->with(['asset:id,name,image', 'branch:id,name', 'incident'])
             ->orderByDesc('created_at')
             ->get();
     }
 
     public function find(string $id, BrandOwner $actor): ModificationRequest
     {
-        $branchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
-        $req = ModificationRequest::query()
+        $req = $this->scopedRequestQuery($actor)
             ->with([
                 'asset.zone',
                 'asset.assetType',
                 'branch:id,name',
                 'requestedBy:id,name',
                 'attachment',
+                'incident',
                 'timelines' => fn ($q) => $q->orderBy('occurred_at'),
             ])
             ->whereKey($id)
-            ->whereIn('branch_id', $branchIds)
             ->first();
 
         if (! $req) {
@@ -55,6 +55,11 @@ class BrandOwnerFixedAssetsModificationService
         return DB::transaction(function () use ($id, $actor) {
             $req = $this->scopedRequestQuery($actor)->lockForUpdate()->findOrFail($id);
 
+            if ($req->incident_id) {
+                throw new AsabException('FIXED_ASSET_APP_UPDATE_REQUIRED',
+                    'Choose a decision and provide a reason using the updated app.',
+                    'اختر قراراً وأدخل السبب في التطبيق المحدّث.', 422);
+            }
             $this->guardTerminal($req);
 
             $asset = FixedAsset::query()
@@ -96,6 +101,11 @@ class BrandOwnerFixedAssetsModificationService
         return DB::transaction(function () use ($id, $actor, $reason) {
             $req = $this->scopedRequestQuery($actor)->lockForUpdate()->findOrFail($id);
 
+            if ($req->incident_id) {
+                $this->incidents->decide($req->incident_id, $actor, 'reject', $reason);
+
+                return $this->find($id, $actor);
+            }
             $this->guardTerminal($req);
 
             $req->update([
@@ -112,12 +122,14 @@ class BrandOwnerFixedAssetsModificationService
         });
     }
 
-    private function scopedRequestQuery(BrandOwner $actor): \Illuminate\Database\Eloquent\Builder
+    private function scopedRequestQuery(BrandOwner $actor): Builder
     {
-        return ModificationRequest::query()->whereIn(
-            'branch_id',
-            app(MobileBranchScopeService::class)->visibleBranchIds($actor),
-        );
+        return ModificationRequest::query()
+            ->whereIn('branch_id', $this->incidents->ownerBranches($actor)->select('id'))
+            ->where(fn (Builder $q) => $q->whereNull('incident_id')
+                ->orWhereIn('incident_id', $this->incidents->forOwner($actor)
+                    ->whereColumn('fixed_asset_incidents.fixed_asset_id', 'fixed_asset_modification_requests.asset_id')
+                    ->whereColumn('fixed_asset_incidents.branch_id', 'fixed_asset_modification_requests.branch_id')->select('id')));
     }
 
     private function guardTerminal(ModificationRequest $req): void

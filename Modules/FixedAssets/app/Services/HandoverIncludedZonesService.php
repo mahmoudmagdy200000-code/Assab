@@ -201,7 +201,12 @@ class HandoverIncludedZonesService
                     'newQty' => $item->new_qty !== null ? (int) $item->new_qty : null,
                     'recipientInspection' => $item->recipient_inspection?->value,
                     'recipientNote' => $item->recipient_note,
-                    'recipientPhotoUrl' => $item->recipient_photo_path ? asset('storage/'.$item->recipient_photo_path) : null,
+                    'recipientPhotoUrl' => $item->recipient_photo_path
+                        ? ($item->incident_id
+                            ? url("api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$item->id}/evidence")
+                            : asset('storage/'.$item->recipient_photo_path))
+                        : null,
+                    'incidentId' => $item->incident_id,
                 ];
 
                 $totalItems++;

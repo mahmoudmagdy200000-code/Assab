@@ -36,6 +36,7 @@ class ModificationRequest extends Model
         'bo_decided_by_id',
         'bo_decided_at',
         'cancellation',
+        'incident_id',
     ];
 
     protected $casts = [
@@ -51,6 +52,11 @@ class ModificationRequest extends Model
     public function asset(): BelongsTo
     {
         return $this->belongsTo(FixedAsset::class, 'asset_id');
+    }
+
+    public function incident(): BelongsTo
+    {
+        return $this->belongsTo(FixedAssetIncident::class, 'incident_id');
     }
 
     public function branch(): BelongsTo

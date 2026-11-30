@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\BrandOwner\Models\BrandOwner;
 use Modules\BrandOwner\Services\BrandOwnerFixedAssetsModificationService;
 use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsModificationDetailsResource;
@@ -60,6 +61,8 @@ class BrandOwnerFixedAssetsModificationController extends BaseController
             $req = $this->service->approve($id, auth()->user());
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Modification request not found');
+        } catch (AsabException $e) {
+            return $this->errorResponse($e->getMessage(), $e->status);
         } catch (\Throwable $e) {
             return $this->errorResponse($e->getMessage(), 400);
         }
@@ -90,6 +93,8 @@ class BrandOwnerFixedAssetsModificationController extends BaseController
             $req = $this->service->reject($id, auth()->user(), (string) $request->input('reason'));
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Modification request not found');
+        } catch (AsabException $e) {
+            return $this->errorResponse($e->getMessage(), $e->status);
         } catch (\Throwable $e) {
             return $this->errorResponse($e->getMessage(), 400);
         }

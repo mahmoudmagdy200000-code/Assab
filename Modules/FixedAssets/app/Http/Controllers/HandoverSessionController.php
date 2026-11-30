@@ -4,8 +4,10 @@ namespace Modules\FixedAssets\Http\Controllers;
 
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Storage;
 use Modules\FixedAssets\Http\Requests\ApproveZoneRequest;
 use Modules\FixedAssets\Models\Handover;
+use Modules\FixedAssets\Models\HandoverItem;
 use Modules\FixedAssets\Services\HandoverDetailsService;
 use Modules\FixedAssets\Services\HandoverIncludedZonesService;
 use Modules\FixedAssets\Services\HandoverPreviewService;
@@ -13,6 +15,7 @@ use Modules\FixedAssets\Services\HandoverService;
 use Modules\FixedAssets\Services\HandoverSummaryService;
 use RuntimeException;
 use Throwable;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class HandoverSessionController extends BaseController
 {
@@ -86,6 +89,19 @@ class HandoverSessionController extends BaseController
             $this->zonesService->activeSessionZones($handover->fresh(['items'])),
             'Zone approved successfully',
         );
+    }
+
+    public function evidence(string $sessionId, string $itemId): StreamedResponse
+    {
+        $actor = auth()->user();
+        $handover = Handover::query()->where('branch_id', $actor->branch_id)->findOrFail($sessionId);
+        abort_unless($handover->sender_id === $actor->id
+            || ($handover->recipient_id === $actor->id && $handover->recipient_type === $actor->getMorphClass()), 404);
+        $item = HandoverItem::query()->where('handover_id', $sessionId)->findOrFail($itemId);
+        $disk = Storage::disk($item->incident_id ? 'local' : 'public');
+        abort_unless($item->recipient_photo_path && $disk->exists($item->recipient_photo_path), 404);
+
+        return $disk->response($item->recipient_photo_path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
 
     public function approveAll(string $sessionId): JsonResponse

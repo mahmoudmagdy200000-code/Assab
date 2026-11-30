@@ -15,7 +15,9 @@ class ModificationDetailsResource extends JsonResource
         $attachment = $r->attachment;
 
         return [
-            'status' => $r->status?->value ?? '',
+            'status' => $r->incident?->decision ?? $r->status?->value ?? '',
+            'incident_id' => $r->incident_id,
+            'incident' => $r->incident ? (new FixedAssetIncidentResource($r->incident))->resolve() : null,
             'asset_details' => $r->asset
                 ? (new AssetSearchItemResource($r->asset))->toArray($request)
                 : null,
@@ -23,7 +25,9 @@ class ModificationDetailsResource extends JsonResource
                 'new_status' => $r->new_status?->value ?? '',
                 'reason' => (string) $r->reason,
                 'attachment' => $attachment
-                    ? (new AttachmentResource($attachment))->toArray($request)
+                    ? array_replace((new AttachmentResource($attachment))->toArray($request), $r->incident_id ? [
+                        'url' => url("api/v1/branch-manager/fixed-assets/requests/modifications/{$r->id}/evidence"),
+                    ] : [])
                     : null,
             ],
             'required_actions' => [

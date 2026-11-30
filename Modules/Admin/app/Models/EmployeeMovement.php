@@ -16,7 +16,7 @@ class EmployeeMovement extends Model
     public $incrementing = false;
 
     protected $fillable = [
-        'employee_id', 'movement_date', 'description', 'movement_type', 'category', 'ref', 'amount', 'ref_operation_id', 'created_by_id', 'lineage_key', 'posting_id', 'reversal_of_movement_id',
+        'employee_id', 'movement_date', 'description', 'movement_type', 'category', 'ref', 'amount', 'ref_operation_id', 'created_by_id', 'lineage_key', 'posting_id', 'reversal_of_movement_id', 'fixed_asset_incident_id',
     ];
 
     protected $casts = [

@@ -4,6 +4,7 @@ namespace Modules\BrandOwner\Transformers;
 
 use Illuminate\Http\Resources\Json\JsonResource;
 use Modules\FixedAssets\Models\ModificationRequest;
+use Modules\FixedAssets\Transformers\FixedAssetIncidentResource;
 use Modules\FixedAssets\Transformers\TimelineItemResource;
 
 class BrandOwnerFixedAssetsModificationDetailsResource extends JsonResource
@@ -18,9 +19,10 @@ class BrandOwnerFixedAssetsModificationDetailsResource extends JsonResource
 
         return [
             'id' => (string) $m->id,
-            'status' => $m->status?->value ?? 'pending',
+            'incident' => $m->incident ? (new FixedAssetIncidentResource($m->incident))->resolve() : null,
+            'status' => $m->incident?->decision ?? $m->status?->value ?? 'pending',
             'branch_name' => (string) ($m->branch?->name ?? ''),
-            'approved_on' => $m->approved_at?->toIso8601String(),
+            'approved_on' => ($m->incident?->decided_at ?? $m->approved_at)?->toIso8601String(),
             'cancellation' => $m->cancellation,
             'financial_impact_analysis' => [
                 'financial_impact' => '-',
@@ -41,11 +43,12 @@ class BrandOwnerFixedAssetsModificationDetailsResource extends JsonResource
                 'critical_asset' => false,
                 'brand_impact' => '-',
                 'documentation_photo_url' => $m->attachment?->path
-                    ? asset('storage/'.$m->attachment->path)
+                    ? url("api/brand-owner/fixed-assets/requests/modification/{$m->id}/evidence")
                     : '',
                 'additional_notes' => (string) ($m->approval_request_owner_note ?? '-'),
             ],
-            'timelines' => TimelineItemResource::collection($m->timelines ?? collect())->resolve(),
+            'timelines' => TimelineItemResource::collection($m->timelines
+                ->concat($m->incident?->timelines ?? [])->unique('id')->sortBy('occurred_at')->values())->resolve(),
         ];
     }
 }

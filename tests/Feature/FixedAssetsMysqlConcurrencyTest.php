@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabUser;
@@ -14,9 +16,11 @@ use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetCustodyTransfer;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Employee;
+use Modules\Admin\Models\EmployeeMovement;
 use Modules\Admin\Services\AssetDraftService;
 use Modules\Branch\Models\Branch;
 use Modules\FixedAssets\Models\ReceiveSession;
+use Modules\FixedAssets\Models\FixedAssetIncident;
 use Modules\FixedAssets\Models\PendingReceipt;
 use Modules\FixedAssets\Models\TransferDisposalItem;
 use Modules\FixedAssets\Models\TransferDisposalRequest;
@@ -51,6 +55,118 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
             'split connection' => [['write' => ['host' => 'db.internal']], 'testing'],
             'sqlite file' => [['driver' => 'sqlite'], 'testing'],
         ];
+    }
+
+    public function test_mysql_stage4_populated_migration_preserves_legacy_rows(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        [$asset, $manager, , , , $brand] = $this->transferFixture();
+        $legacy = \Modules\FixedAssets\Models\ModificationRequest::create([
+            'asset_id' => $asset->id, 'branch_id' => $manager->branch_id, 'requested_by_id' => $manager->id,
+            'reason' => 'Legacy record', 'next_action' => 'halt', 'new_status' => 'problem',
+            'approval_request_owner_note' => 'Legacy evidence', 'status' => 'approved',
+        ]);
+        $employee = Employee::create([
+            'company_id' => $brand->company_id, 'branch_id' => $manager->branch_id,
+            'emp_number' => 'FA4-MIGRATION', 'name' => 'Legacy employee', 'role' => 'staff', 'status' => 'active',
+        ]);
+        $movement = EmployeeMovement::create([
+            'employee_id' => $employee->id, 'movement_date' => now(), 'description' => 'Legacy entry',
+            'amount' => 123, 'category' => 'advance', 'movement_type' => 'debit',
+        ]);
+        $migration = require base_path('Modules/FixedAssets/database/migrations/2026_11_30_000003_create_fixed_asset_incidents.php');
+        $movementSnapshot = $movement->fresh()->getAttributes();
+        $legacySnapshot = $legacy->fresh()->getAttributes();
+        $assetSnapshot = $asset->fresh()->getAttributes();
+        $migration->down();
+        $this->assertFalse(Schema::hasTable('fixed_asset_incidents'));
+        $this->assertFalse(Schema::hasColumn('asab_employee_movements', 'fixed_asset_incident_id'));
+        $this->assertFalse(Schema::hasColumn('fixed_asset_modification_requests', 'incident_id'));
+        $this->assertSame(123, $movement->fresh()->amount);
+        $migration->up();
+        $this->assertTrue(Schema::hasTable('fixed_asset_incidents'));
+        $this->assertEquals($movementSnapshot, $movement->fresh()->getAttributes());
+        $this->assertEquals($legacySnapshot, $legacy->fresh()->getAttributes());
+        $this->assertEquals($assetSnapshot, $asset->fresh()->getAttributes());
+        $this->assertTrue(Schema::hasIndex('asab_employee_movements', ['fixed_asset_incident_id'], 'unique'));
+    }
+
+    public function test_mysql_stage4_owner_sessions_serialize_and_roll_back(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+        Storage::fake('local');
+        [$asset, $manager, , , $owner, $brand] = $this->transferFixture();
+        $employee = Employee::create([
+            'company_id' => $brand->company_id, 'branch_id' => $manager->branch_id,
+            'emp_number' => 'FA4-MYSQL', 'name' => 'Responsible employee', 'role' => 'staff', 'status' => 'active',
+        ]);
+        $record = Asset::create([
+            'company_id' => $brand->company_id, 'branch_id' => $manager->branch_id, 'public_id' => 'FA4-'.Str::random(10),
+            'name' => $asset->name, 'category' => 'equipment', 'status' => 'confirmed', 'cost' => 12345,
+            'book_value' => 7000, 'original_value_documented' => true, 'custodian_employee_id' => $employee->id,
+        ]);
+        $asset->update(['asab_asset_id' => $record->id]);
+        $this->actingAs($manager, 'sanctum');
+        $report = $this->post('/api/v1/branch-manager/fixed-assets/requests/modifications', [
+            'asset_id' => $asset->id, 'new_status' => 'problem', 'reason' => 'Damage',
+            'done_actions' => ['initial_check'], 'next_action' => 'halt', 'approval_request_owner_note' => 'Evidence attached',
+            'incident_kind' => 'damage', 'attachment' => UploadedFile::fake()->image('evidence.png'),
+        ], ['Accept' => 'application/json'])->assertCreated();
+        $id = $report->json('data.id');
+        $incidentId = $report->json('data.incident_id');
+        $path = "/api/brand-owner/fixed-assets/requests/modification/{$id}/incident-decision";
+        $this->actingAs($owner, 'sanctum');
+        $decision = ['decision' => 'charge', 'reason' => 'Documented damage'];
+
+        [$first, $second] = $this->race(
+            fn () => $this->postJson($path, $decision)->assertOk()->json('data.decision'),
+            ['asset_incident_decide', $owner->id, $id, $decision],
+            rollback: true,
+        );
+        $this->assertSame('charge', $first);
+        $this->assertSame('200:charge', $second);
+        $this->assertSame(1, EmployeeMovement::where('fixed_asset_incident_id', $incidentId)->count());
+        $this->assertSame(12345, EmployeeMovement::where('fixed_asset_incident_id', $incidentId)->sole()->amount);
+        $this->assertSame(2, FixedAssetIncident::findOrFail($incidentId)->timelines()->count());
+        [$retried, $conflict] = $this->race(
+            fn () => $this->postJson($path, $decision)->assertOk()->json('data.decision'),
+            ['asset_incident_decide', $owner->id, $id, [...$decision, 'reason' => 'Different reason']],
+        );
+        $this->assertSame('charge', $retried);
+        $this->assertSame('409:FIXED_ASSET_INCIDENT_ALREADY_DECIDED', $conflict);
+
+        $secondReport = $this->actingAs($manager, 'sanctum')->post('/api/v1/branch-manager/fixed-assets/requests/modifications', [
+            'asset_id' => $asset->id, 'new_status' => 'problem', 'reason' => 'Separate documented occurrence',
+            'done_actions' => ['initial_check'], 'next_action' => 'halt', 'approval_request_owner_note' => 'Evidence attached',
+            'incident_kind' => 'damage', 'incident_previous_id' => $incidentId,
+            'attachment' => UploadedFile::fake()->image('second-evidence.png'),
+        ], ['Accept' => 'application/json'])->assertCreated();
+        $secondIncident = FixedAssetIncident::findOrFail($secondReport->json('data.incident_id'));
+        $secondPath = '/api/brand-owner/fixed-assets/requests/modification/'.$secondReport->json('data.id').'/incident-decision';
+        $failLedger = true;
+        EmployeeMovement::creating(function (EmployeeMovement $movement) use ($secondIncident, &$failLedger) {
+            if ($failLedger && $movement->fixed_asset_incident_id === $secondIncident->id) {
+                throw new \RuntimeException('Forced MySQL ledger write failure');
+            }
+        });
+        $this->actingAs($owner, 'sanctum')->postJson($secondPath, $decision)->assertInternalServerError();
+        $this->assertNull($secondIncident->fresh()->decision);
+        $this->assertSame(1, $secondIncident->timelines()->count());
+        $this->assertSame(0, EmployeeMovement::where('fixed_asset_incident_id', $secondIncident->id)->count());
+        $failLedger = false;
+        $this->postJson($secondPath, $decision)->assertOk();
+        $this->assertSame(1, EmployeeMovement::where('fixed_asset_incident_id', $secondIncident->id)->count());
+        $migration = require base_path('Modules/FixedAssets/database/migrations/2026_11_30_000003_create_fixed_asset_incidents.php');
+        $this->expectExceptionMessage('Rolling back would remove fixed asset incident and ledger evidence.');
+        $migration->down();
     }
 
     public function test_mysql_production_paths_serialize_retries_and_rollback(): void

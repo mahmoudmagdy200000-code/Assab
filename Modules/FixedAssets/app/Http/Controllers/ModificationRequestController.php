@@ -5,10 +5,15 @@ namespace Modules\FixedAssets\Http\Controllers;
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+use Modules\Branch\Models\Branch;
+use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Http\Requests\ModifyAssetStatusRequest;
 use Modules\FixedAssets\Services\ModificationRequestService;
+use Modules\FixedAssets\Services\FixedAssetIncidentService;
 use Modules\FixedAssets\Transformers\ModificationDetailsResource;
 use Modules\FixedAssets\Transformers\ModificationRequestListItemResource;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class ModificationRequestController extends BaseController
 {
@@ -50,6 +55,7 @@ class ModificationRequestController extends BaseController
         return $this->createdResponse(
             [
                 'id' => (string) $modification->id,
+                'incident_id' => $modification->incident_id,
                 'status' => $modification->status?->value ?? '',
             ],
             'Modification request submitted',
@@ -70,5 +76,31 @@ class ModificationRequestController extends BaseController
             (new ModificationDetailsResource($modification))->toArray(request()),
             'Modification details retrieved successfully',
         );
+    }
+
+    public function incidents(string $assetId, FixedAssetIncidentService $incidents): JsonResponse
+    {
+        $branch = Branch::query()->findOrFail(auth()->user()->branch_id);
+        $asset = FixedAsset::query()->where('branch_id', $branch->id)->findOrFail($assetId);
+        $records = $incidents->branchAssetIncidents($asset->id, $branch)->limit(50)
+            ->get(['id', 'kind', 'reason', 'reported_at', 'decision']);
+
+        return $this->successResponse($records->map(fn ($record) => [
+            'id' => $record->id,
+            'kind' => $record->kind,
+            'reason' => $record->reason,
+            'reported_at' => $record->reported_at->toIso8601String(),
+            'decision' => $record->decision,
+        ])->all());
+    }
+
+    public function evidence(string $requestId): StreamedResponse
+    {
+        $record = $this->service->findForBranch($requestId, auth()->user()->branch_id);
+        $path = $record?->attachment?->path;
+        $disk = Storage::disk($record?->incident_id ? 'local' : 'public');
+        abort_unless($path && $disk->exists($path), 404);
+
+        return $disk->response($path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
 }
