@@ -95,10 +95,10 @@ class HandoverSessionController extends BaseController
     {
         $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
         $item = $handover->items()->findOrFail($itemId);
-        $disk = Storage::disk($item->evidenceDisk());
-        abort_unless($item->recipient_photo_path && $disk->exists($item->recipient_photo_path), 404);
+        $diskName = \Modules\FixedAssets\Services\FixedAssetMediaService::resolveDisk($item->recipient_photo_path);
+        abort_unless($item->recipient_photo_path && $diskName !== null, 404);
 
-        return $disk->response($item->recipient_photo_path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
+        return Storage::disk($diskName)->response($item->recipient_photo_path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
 
     public function approveAll(string $sessionId): JsonResponse

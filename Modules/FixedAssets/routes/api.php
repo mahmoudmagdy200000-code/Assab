@@ -5,6 +5,7 @@ use Modules\FixedAssets\Http\Controllers\AssetController;
 use Modules\FixedAssets\Http\Controllers\AssetHistoryController;
 use Modules\FixedAssets\Http\Controllers\AssetSearchController;
 use Modules\FixedAssets\Http\Controllers\DisposalRequestController;
+use Modules\FixedAssets\Http\Controllers\FixedAssetMediaController;
 use Modules\FixedAssets\Http\Controllers\HandoverController;
 use Modules\FixedAssets\Http\Controllers\HandoverIncludedZonesController;
 use Modules\FixedAssets\Http\Controllers\HandoverSessionController;
@@ -23,6 +24,11 @@ use Modules\FixedAssets\Http\Controllers\TransferRequestController;
 | Base: /api/v1/branch-manager/fixed-assets
 | Auth: Bearer token (Sanctum) + branch.manager middleware
 */
+
+Route::middleware('signed')
+    ->get('v1/fixed-assets/media/{token}', [FixedAssetMediaController::class, 'show'])
+    ->where('token', '[A-Za-z0-9\-_]+')
+    ->name('fixed-assets.media');
 
 Route::middleware(['auth:sanctum', 'branch.manager'])
     ->prefix('v1/branch-manager/fixed-assets')

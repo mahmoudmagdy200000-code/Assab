@@ -28,7 +28,7 @@ class DisposalDetailsResource extends JsonResource
                 'asset' => [
                     'name' => (string) ($asset?->name ?? ''),
                     'code' => (string) ($asset?->code ?? ''),
-                    'image_url' => $asset?->image ? asset('storage/'.$asset->image) : '',
+                    'image_url' => $asset?->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($asset->image) : '',
                     'zone' => [
                         'id' => (string) ($asset?->zone?->id ?? ''),
                         'name' => (string) ($asset?->zone?->name ?? ''),
@@ -48,7 +48,7 @@ class DisposalDetailsResource extends JsonResource
                     'disposal_reason' => (string) ($i->disposal_reason ?? ''),
                     'condition_description' => (string) ($i->condition_description ?? ''),
                     'evidence_image_url' => $i->visualEvidence?->path
-                        ? asset('storage/'.$i->visualEvidence->path)
+                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($i->visualEvidence->path)
                         : '',
                 ],
                 'timelines' => TimelineItemResource::collection($i->timelines ?? collect())->resolve($request),

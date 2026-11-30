@@ -66,7 +66,7 @@ class InitialAuditZonesTest extends TestCase
 
     public function test_registration_refreshes_counts_and_current_and_historical_references_block_deletion(): void
     {
-        Storage::fake('public');
+        Storage::fake('local');
         $owner = $this->manager($this->brand());
         $this->actingAs($owner, 'sanctum');
         $zones = self::API.'/zones';
@@ -136,5 +136,37 @@ class InitialAuditZonesTest extends TestCase
             'name' => 'Synthetic Brand Owner', 'email' => 'audit-owner@example.test', 'password' => 'synthetic-secret',
         ]);
         $this->actingAs($brandOwner, 'sanctum')->postJson(self::API.'/zones', ['name' => 'Wrong Role'])->assertForbidden();
+    }
+
+    public function test_registration_with_quantity_greater_than_one_counts_one_asset_record_and_preserves_physical_quantities(): void
+    {
+        Storage::fake('local');
+        $owner = $this->manager($this->brand());
+        $this->actingAs($owner, 'sanctum');
+        $zoneId = $this->postJson(self::API.'/zones', ['name' => 'Bulk Kitchen Zone'])->assertCreated()->json('data.id');
+
+        $reg = $this->post(self::API.'/register', [
+            'name' => 'Commercial Blender',
+            'assignedZoneId' => $zoneId,
+            'quantity' => 5,
+            'condition' => 'excellent',
+            'costHalalas' => 150000,
+            'assetImage' => UploadedFile::fake()->image('blender.png'),
+            'invoiceImage' => UploadedFile::fake()->create('invoice.pdf', 20, 'application/pdf'),
+        ], ['Accept' => 'application/json'])->assertCreated();
+
+        $asabAssetId = $reg->json('data.id');
+        $this->assertDatabaseHas('asab_assets', [
+            'id' => $asabAssetId,
+            'quantity' => 5,
+            'qty_excellent' => 5,
+            'qty_maintenance' => 0,
+            'qty_problem' => 0,
+        ]);
+        $this->assertDatabaseCount('fixed_assets', 1);
+
+        $this->getJson(self::API.'/zones')->assertOk()
+            ->assertJsonPath('data.data.0.assetCount', 1)
+            ->assertJsonPath('data.assetCounts', ['recorded' => 1, 'excellent' => 1, 'maintenance' => 0, 'problem' => 0]);
     }
 }

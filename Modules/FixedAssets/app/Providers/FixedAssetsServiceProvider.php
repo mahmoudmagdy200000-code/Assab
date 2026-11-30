@@ -43,7 +43,9 @@ class FixedAssetsServiceProvider extends ServiceProvider
      */
     protected function registerCommands(): void
     {
-        // $this->commands([]);
+        $this->commands([
+            \Modules\FixedAssets\Console\Commands\MigrateFixedAssetsPrivateStorageCommand::class,
+        ]);
     }
 
     /**

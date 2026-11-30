@@ -37,7 +37,7 @@ class AssetSearchItemResource extends JsonResource
             'id' => (string) $asset->id,
             'name' => (string) $asset->name,
             'code' => (string) $asset->code,
-            'image' => $asset->image ? asset('storage/'.$asset->image) : '',
+            'image' => $asset->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($asset->image) : '',
             'location' => [
                 'id' => (string) ($asset->zone?->id ?? ''),
                 'name' => (string) ($asset->zone?->name ?? ''),

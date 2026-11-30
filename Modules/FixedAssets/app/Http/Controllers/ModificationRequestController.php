@@ -98,9 +98,9 @@ class ModificationRequestController extends BaseController
     {
         $record = $this->service->findForBranch($requestId, auth()->user()->branch_id);
         $path = $record?->attachment?->path;
-        $disk = Storage::disk($record?->incident_id ? 'local' : 'public');
-        abort_unless($path && $disk->exists($path), 404);
+        $diskName = \Modules\FixedAssets\Services\FixedAssetMediaService::resolveDisk($path);
+        abort_unless($path && $diskName !== null, 404);
 
-        return $disk->response($path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
+        return Storage::disk($diskName)->response($path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
     }
 }

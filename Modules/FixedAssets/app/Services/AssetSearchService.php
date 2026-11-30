@@ -165,7 +165,7 @@ class AssetSearchService
 
     private function readAssetImageBytes(string $path): ?string
     {
-        foreach (['public', 'local'] as $diskName) {
+        foreach (['local', 'public'] as $diskName) {
             $disk = Storage::disk($diskName);
             if ($disk->exists($path)) {
                 return $this->readBoundedImage($disk->readStream($path));

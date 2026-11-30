@@ -86,7 +86,7 @@ class HandoverIncludedZonesService
                 $assetsPayload[] = [
                     'assetId' => (string) $asset->id,
                     'assetName' => (string) $asset->name,
-                    'assetImageURL' => $asset->image ? asset('storage/'.$asset->image) : '',
+                    'assetImageURL' => $asset->image ? FixedAssetMediaService::signedUrl($asset->image) : '',
                     'totalQuantityInZone' => 1,
                     'totalExcellentConditionQuantityInZone' => $asset->status === AssetStatus::EXCELLENT ? 1 : 0,
                     'totalNeedAttentionConditionQuantityInZone' => $asset->status === AssetStatus::NEED_ATTENTION ? 1 : 0,
@@ -134,7 +134,7 @@ class HandoverIncludedZonesService
                     'assetId' => (string) $item->asset_id,
                     'assetName' => (string) $item->asset_name_snapshot,
                     'assetCode' => (string) $item->asset_code_snapshot,
-                    'assetImageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'assetImageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'currentQty' => (int) $item->current_qty,
                 ];
             }
@@ -180,7 +180,7 @@ class HandoverIncludedZonesService
                 $assetsPayload[] = [
                     'assetId' => (string) $item->asset_id,
                     'assetName' => (string) $item->asset_name_snapshot,
-                    'assetImageURL' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'assetImageURL' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'totalQuantityInZone' => (int) $item->current_qty,
                     'totalExcellentConditionQuantityInZone' => $excellent,
                     'totalNeedAttentionConditionQuantityInZone' => $needAttention,

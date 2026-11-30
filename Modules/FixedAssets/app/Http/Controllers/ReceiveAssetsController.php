@@ -126,7 +126,7 @@ class ReceiveAssetsController extends BaseController
             'toBranchId' => $row['to_branch_id'],
             'assetName' => $row['asset_name'],
             'assetCode' => $row['asset_code'],
-            'assetImage' => $row['asset_image'] ? asset('storage/'.$row['asset_image']) : '',
+            'assetImage' => $row['asset_image'] ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($row['asset_image']) : '',
         ];
     }
 
@@ -151,7 +151,7 @@ class ReceiveAssetsController extends BaseController
                 'toBranchName' => '',
                 'assetName' => (string) $p->asset_name,
                 'assetCode' => (string) $p->asset_code,
-                'assetImage' => $p->asset_image ? asset('storage/'.$p->asset_image) : '',
+                'assetImage' => $p->asset_image ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($p->asset_image) : '',
             ];
         }
 
@@ -194,7 +194,7 @@ class ReceiveAssetsController extends BaseController
             'toBranchName' => (string) ($req?->recipientBranch?->name ?? ''),
             'assetName' => (string) ($asset?->name ?? ''),
             'assetCode' => (string) ($asset?->code ?? ''),
-            'assetImage' => $asset?->image ? asset('storage/'.$asset->image) : '',
+            'assetImage' => $asset?->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($asset->image) : '',
         ];
     }
 }

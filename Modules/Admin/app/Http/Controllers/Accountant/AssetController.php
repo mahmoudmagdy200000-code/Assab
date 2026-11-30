@@ -391,14 +391,16 @@ class AssetController extends AsabController
         $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
         $items = $this->resolveAssetAttachments($asset);
         $found = collect($items)->firstWhere('id', $attachmentId);
+        $diskName = $found ? \Modules\FixedAssets\Services\FixedAssetMediaService::resolveDisk($found['path']) : null;
 
-        if (! $found || ! \Illuminate\Support\Facades\Storage::disk('public')->exists($found['path'])) {
+        if (! $found || $diskName === null) {
             abort(404, 'Attachment not found');
         }
 
-        return \Illuminate\Support\Facades\Storage::disk('public')->response(
+        return \Illuminate\Support\Facades\Storage::disk($diskName)->response(
             $found['path'],
             $found['fileName'],
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
         );
     }
 

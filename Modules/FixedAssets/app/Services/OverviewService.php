@@ -56,7 +56,7 @@ class OverviewService
                     'name' => (string) $item->asset_name_snapshot,
                     'code' => (string) $item->asset_code_snapshot,
                     'zoneName' => (string) ($item->zone_name_snapshot ?? ''),
-                    'imageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'imageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'assetType' => (string) ($item->asset_type_name_snapshot ?? ''),
                     'age' => $this->handoverService->ageLabel($item->acquired_at_snapshot),
                     'handoverDescription' => (string) ($item->recipient_note ?? ''),

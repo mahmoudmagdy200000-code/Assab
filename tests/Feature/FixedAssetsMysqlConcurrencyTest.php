@@ -452,6 +452,50 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         }
     }
 
+    public function test_mysql_stage6a_zone_deletion_protection_and_concurrent_assignment(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires a provisioned disposable MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+
+        [$asset, $manager] = $this->transferFixture();
+        $initialZone = $asset->zone_id;
+        $targetZone = AssetZone::create([
+            'name' => 'MySQL Concurrent Target Zone',
+            'branch_id' => $manager->branch_id,
+            'is_active' => true,
+        ]);
+        $ephemeralZone = AssetZone::create([
+            'name' => 'MySQL Concurrent Delete Zone',
+            'branch_id' => $manager->branch_id,
+            'is_active' => true,
+        ]);
+
+        // Race 1: Assigning asset to $targetZone blocks concurrent delete and forces 409 Conflict
+        $this->actingAs($manager, 'sanctum');
+        [, $deleteResult] = $this->race(
+            fn () => $this->patchJson("/api/v1/branch-manager/fixed-assets/assets/{$asset->id}/settings", [
+                'new_zone_id' => $targetZone->id,
+            ])->assertOk(),
+            ['zone_delete', $manager->id, $targetZone->id, []],
+        );
+        $this->assertSame('409', $deleteResult);
+        $this->assertSame($targetZone->id, $asset->fresh()->zone_id);
+        $this->assertNull($targetZone->fresh()->deleted_at);
+
+        // Race 2: Deleting $ephemeralZone blocks concurrent assignment and forces 422
+        [, $assignResult] = $this->race(
+            fn () => $this->deleteJson("/api/v1/branch-manager/fixed-assets/zones/{$ephemeralZone->id}")->assertOk(),
+            ['zone_assign', $manager->id, $asset->id, ['new_zone_id' => $ephemeralZone->id]],
+        );
+        $this->assertSame('422', $assignResult);
+        $this->assertSame($targetZone->id, $asset->fresh()->zone_id);
+        $this->assertNotNull(AssetZone::withTrashed()->findOrFail($ephemeralZone->id)->deleted_at);
+        $this->assertNotSame($initialZone, $asset->fresh()->zone_id);
+    }
+
     private function stage3Draft(): AssetDraft
     {
         $company = AsabCompany::create(['name' => 'R3 Stage3 Draft Co', 'plan' => 'Professional', 'status' => 'active']);

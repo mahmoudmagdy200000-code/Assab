@@ -16,7 +16,7 @@ class ReceiveAssetsItemResource extends JsonResource
             'id' => (string) $row->id,
             'assetName' => (string) $row->asset_name,
             'assetCode' => (string) $row->asset_code,
-            'assetImage' => $row->asset_image ? asset('storage/'.$row->asset_image) : '',
+            'assetImage' => $row->asset_image ? \Modules\FixedAssets\Services\FixedAssetMediaService::signedUrl($row->asset_image) : '',
         ];
     }
 }

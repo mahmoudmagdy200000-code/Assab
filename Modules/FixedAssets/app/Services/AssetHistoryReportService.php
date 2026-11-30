@@ -30,7 +30,7 @@ class AssetHistoryReportService
         $fileName = "asset-history-{$slug}-".$generatedAt->format('YmdHis').'.pdf';
         $path = 'fixed-assets/reports/'.$fileName;
 
-        Storage::disk('public')->put($path, $pdf->output());
+        Storage::disk('local')->put($path, $pdf->output());
 
         return AssetHistoryReport::create([
             'asset_id' => $asset->id,
@@ -47,7 +47,7 @@ class AssetHistoryReportService
         return [
             'reportId' => (string) $report->id,
             'fileName' => (string) $report->file_name,
-            'downloadUrl' => asset('storage/'.$report->path),
+            'downloadUrl' => FixedAssetMediaService::signedUrl($report->path),
             'generatedAt' => optional($report->generated_at)->toIso8601String() ?? '',
         ];
     }

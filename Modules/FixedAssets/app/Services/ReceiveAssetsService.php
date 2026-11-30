@@ -226,7 +226,7 @@ class ReceiveAssetsService
             // Disk writes don't roll back with the transaction — without this every
             // failed confirm leaked an orphaned file under fixed-assets/receipts.
             if ($this->pendingImagePath !== null) {
-                \Illuminate\Support\Facades\Storage::disk('public')->delete($this->pendingImagePath);
+                \Illuminate\Support\Facades\Storage::disk('local')->delete($this->pendingImagePath);
                 $this->pendingImagePath = null;
             }
             throw $e;
@@ -572,7 +572,7 @@ class ReceiveAssetsService
     private function storeImage(?UploadedFile $image): ?string
     {
         $path = $image instanceof UploadedFile
-            ? $image->store('fixed-assets/receipts', 'public')
+            ? $image->store('fixed-assets/receipts', 'local')
             : null;
 
         return $this->pendingImagePath = ($path === false ? null : $path);

@@ -128,7 +128,7 @@ class HandoverDetailsService
                 $assetsPayload[] = [
                     'assetId' => (string) $item->asset_id,
                     'assetName' => (string) $item->asset_name_snapshot,
-                    'assetImageURL' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'assetImageURL' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'totalQuantityInZone' => (int) $item->current_qty,
                     'totalExcellentConditionQuantityInZone' => 0,
                     'totalNeedAttentionConditionQuantityInZone' => 0,

@@ -37,7 +37,7 @@ class AssetHistoryService
             'assetName' => (string) $asset->name,
             'assetCode' => (string) $asset->code,
             'location' => (string) ($asset->zone?->name ?? ''),
-            'assetImage' => $asset->image ? asset('storage/'.$asset->image) : '',
+            'assetImage' => $asset->image ? FixedAssetMediaService::signedUrl($asset->image) : '',
         ];
 
         $photos = $this->buildPhotos($asset);
@@ -77,7 +77,7 @@ class AssetHistoryService
         if ($asset->image) {
             $photos[] = [
                 'id' => 'current',
-                'imageUrl' => asset('storage/'.$asset->image),
+                'imageUrl' => FixedAssetMediaService::signedUrl($asset->image),
                 'updatedBy' => '',
                 'date' => optional($asset->last_updated_at ?? $asset->updated_at)->toIso8601String() ?? '',
                 'isCurrent' => true,
@@ -87,7 +87,7 @@ class AssetHistoryService
         foreach ($history as $row) {
             $photos[] = [
                 'id' => (string) $row->id,
-                'imageUrl' => $row->path ? asset('storage/'.$row->path) : '',
+                'imageUrl' => $row->path ? FixedAssetMediaService::signedUrl($row->path) : '',
                 'updatedBy' => '',
                 'date' => optional($row->uploaded_at ?? $row->created_at)->toIso8601String() ?? '',
                 'isCurrent' => false,

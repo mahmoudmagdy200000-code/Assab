@@ -64,7 +64,7 @@ class ModificationRequestService
                 ]);
             }
 
-            $this->attachmentService->store($attachment, 'modification_doc', $request, $manager, $incident ? 'local' : 'public');
+            $this->attachmentService->store($attachment, 'modification_doc', $request, $manager, 'local');
 
             $this->timelineService->log(
                 $request,

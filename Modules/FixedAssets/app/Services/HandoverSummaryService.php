@@ -33,7 +33,7 @@ class HandoverSummaryService
                 'assetId' => (string) $item->asset_id,
                 'assetName' => (string) $item->asset_name_snapshot,
                 'assetCode' => (string) $item->asset_code_snapshot,
-                'assetImageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                'assetImageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                 'evidenceUrl' => $item->recipient_photo_path
                     ? url("api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$item->id}/evidence")
                     : '',

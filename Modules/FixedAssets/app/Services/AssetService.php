@@ -43,7 +43,7 @@ class AssetService
 
             if ($newImage) {
                 $previousImage = $asset->image;
-                $payload['image'] = $newImage->store('fixed-assets/assets', 'public');
+                $payload['image'] = $newImage->store('fixed-assets/assets', 'local');
 
                 if ($previousImage) {
                     Attachment::create([

@@ -9,7 +9,7 @@ use Modules\FixedAssets\Models\Attachment;
 
 class AttachmentService
 {
-    public function store(UploadedFile $file, string $kind, Model $attachable, ?BranchManager $uploader = null, string $disk = 'public'): Attachment
+    public function store(UploadedFile $file, string $kind, Model $attachable, ?BranchManager $uploader = null, string $disk = 'local'): Attachment
     {
         $directory = "fixed-assets/{$kind}";
         $path = $file->store($directory, $disk);
@@ -34,7 +34,7 @@ class AttachmentService
             return '';
         }
 
-        return asset('storage/'.$attachment->path);
+        return FixedAssetMediaService::signedUrl($attachment->path);
     }
 
     public function urlFromPath(?string $path): string
@@ -43,6 +43,6 @@ class AttachmentService
             return '';
         }
 
-        return asset('storage/'.$path);
+        return FixedAssetMediaService::signedUrl($path);
     }
 }

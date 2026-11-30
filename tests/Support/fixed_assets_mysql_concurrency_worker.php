@@ -84,6 +84,24 @@ try {
         $kernel->terminate($request, $response);
         $body = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
         $result = $response->getStatusCode().':'.($body['error']['code'] ?? $body['createdAssets'][0]['id'] ?? 'missing');
+    } elseif ($operation === 'zone_delete') {
+        Sanctum::actingAs(BranchManager::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $request = Request::create("/api/v1/branch-manager/fixed-assets/zones/{$id}", 'DELETE', server: [
+            'HTTP_ACCEPT' => 'application/json',
+        ]);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        $result = (string) $response->getStatusCode();
+    } elseif ($operation === 'zone_assign') {
+        Sanctum::actingAs(BranchManager::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $request = Request::create("/api/v1/branch-manager/fixed-assets/assets/{$id}/settings", 'PATCH', $payload, server: [
+            'HTTP_ACCEPT' => 'application/json',
+        ]);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        $result = (string) $response->getStatusCode();
     } else {
         throw new RuntimeException('Unsupported worker operation.');
     }
