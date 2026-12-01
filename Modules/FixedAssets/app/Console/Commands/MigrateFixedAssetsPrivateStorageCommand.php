@@ -313,9 +313,9 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
     /**
      * Safe private rollback: NEVER copies files to public storage and NEVER touches
-     * previously private or newly created files. Accounts for every migration batch
-     * (or the explicitly requested --manifest batch) and recovers from manifests or
-     * immutable verified journals even if latest.json or manifest JSON is corrupted.
+     * previously private, newer, or unrelated files. Validates the full recovery plan
+     * (all accounted batches, journal integrity, manifest/journal parity, destination
+     * safety, backup SHA-256, and residual public scan) BEFORE performing any mutation.
      */
     private function handleSafeRollback(bool $dryRun): int
     {
@@ -331,7 +331,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         }
 
         $verified = 0;
-        $restored = 0;
+        $toRestore = [];
         $errors = $plan['corrupted_batches'] + $plan['corrupted_journal_entries'];
         $accountedBatches = count($plan['batches']);
 
@@ -385,9 +385,62 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 continue;
             }
 
+            $toRestore[] = [
+                'path' => $path,
+                'backup_path' => $backupPath,
+                'sha256' => $expectedHash,
+            ];
+        }
+
+        $residualPublic = $this->scanAllManagedPublicFiles($publicDisk);
+        if ($residualPublic !== []) {
+            $this->error('ROLLBACK_WARNING: Residual public managed files detected; public exposure remains unsafe.');
+            $errors++;
+        }
+
+        if ($errors > 0) {
             if ($dryRun) {
-                $this->line("[DRY-RUN] RESTORE local:{$backupPath} -> local:{$path}");
-                $restored++;
+                $this->info(sprintf(
+                    'Dry-run safe rollback: batches=%d verified=%d would_restore=%d errors=%d residual_public=%d',
+                    $accountedBatches,
+                    $verified,
+                    count($toRestore),
+                    $errors,
+                    count($residualPublic),
+                ));
+            } else {
+                $this->error(sprintf(
+                    'ROLLBACK_ABORTED: Recovery validation failed (errors=%d); no destination files or recovery records were modified.',
+                    $errors,
+                ));
+            }
+
+            return self::FAILURE;
+        }
+
+        if ($dryRun) {
+            foreach ($toRestore as $item) {
+                $this->line("[DRY-RUN] RESTORE local:{$item['backup_path']} -> local:{$item['path']}");
+            }
+            $this->info(sprintf(
+                'Dry-run safe rollback: batches=%d verified=%d would_restore=%d errors=0 residual_public=0',
+                $accountedBatches,
+                $verified,
+                count($toRestore),
+            ));
+
+            return self::SUCCESS;
+        }
+
+        $restored = 0;
+        foreach ($toRestore as $item) {
+            $path = $item['path'];
+            $backupPath = $item['backup_path'];
+            $expectedHash = $item['sha256'];
+
+            if ($localDisk->exists($path)) {
+                $this->error("ROLLBACK_CONFLICT: Destination private file appeared at {$path}; preserving existing private file.");
+                $errors++;
 
                 continue;
             }
@@ -402,23 +455,14 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $restored++;
         }
 
-        $residualPublic = $this->scanAllManagedPublicFiles($publicDisk);
-        if ($residualPublic !== []) {
-            $this->error('ROLLBACK_WARNING: Residual public managed files detected; public exposure remains unsafe.');
-            $errors++;
-        }
-
-        if ($dryRun) {
-            $this->info(sprintf(
-                'Dry-run safe rollback: batches=%d verified=%d would_restore=%d errors=%d residual_public=%d',
-                $accountedBatches,
-                $verified,
-                $restored,
+        if ($errors > 0) {
+            $this->error(sprintf(
+                'ROLLBACK_ABORTED: Recovery copy failed (errors=%d, restored=%d); skipping rollback audit record.',
                 $errors,
-                count($residualPublic),
+                $restored,
             ));
 
-            return $errors > 0 ? self::FAILURE : self::SUCCESS;
+            return self::FAILURE;
         }
 
         foreach ($plan['batches'] as $batchRecord) {
@@ -429,27 +473,23 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $manifest['rolled_back_at'] = now()->toIso8601String();
             $manifest['rollback_verified'] = $verified;
             $manifest['rollback_restored'] = $restored;
-            $manifest['rollback_errors'] = $errors;
+            $manifest['rollback_errors'] = 0;
 
             if ($batchId !== '' && ! $this->appendVerifiedJournal($localDisk, $batchId, 'rolled_back', [
                 'verified' => $verified,
                 'restored' => $restored,
-                'errors' => $errors,
+                'errors' => 0,
             ])) {
                 $this->error("JOURNAL_FAILED: Could not persist rollback journal entry for batch {$batchId}.");
 
                 return self::FAILURE;
             }
 
-            if ($manifestPath !== null && $errors === 0 && ($manifest['status'] ?? '') !== 'reconstructed_from_journal' && ! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
+            if ($manifestPath !== null && ($manifest['status'] ?? '') !== 'reconstructed_from_journal' && ! $this->writeAtomicVerifiedJson($localDisk, $manifestPath, $manifest)) {
                 $this->error("MANIFEST_FAILED: Could not persist rollback audit state for batch {$batchId}.");
 
                 return self::FAILURE;
             }
-        }
-
-        if ($errors > 0) {
-            return self::FAILURE;
         }
 
         $this->info(sprintf(
@@ -661,8 +701,8 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
         $corruptedMessages = $journal['corrupted_messages'];
 
         if ($manifest !== null) {
-            if ($journal['manifest'] !== null && $corruptedEntries === 0) {
-                $mismatchMessages = $this->verifyManifestMatchesJournal($batchId, $manifest, $journal['manifest']);
+            if ($corruptedEntries === 0 && $journal['has_forward_events']) {
+                $mismatchMessages = $this->verifyManifestMatchesJournal($batchId, $manifest, $journal['manifest'] ?? ['entries' => []]);
                 if ($mismatchMessages !== []) {
                     $corruptedEntries += count($mismatchMessages);
                     array_push($corruptedMessages, ...$mismatchMessages);
@@ -726,6 +766,18 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             $jHash = (string) ($jEntry['sha256'] ?? $jEntry['public_sha256'] ?? '');
             if ($mHash !== $jHash) {
                 $messages[] = "ROLLBACK_ERROR: Manifest/journal sha256 mismatch in batch {$batchId} for {$path}.";
+            }
+
+            $mStatus = (string) ($manifestByPath[$path]['status'] ?? '');
+            $jStatus = (string) ($jEntry['status'] ?? '');
+            if ($mStatus !== $jStatus) {
+                $messages[] = "ROLLBACK_ERROR: Manifest/journal status mismatch in batch {$batchId} for {$path}.";
+            }
+
+            $mBackup = (string) ($manifestByPath[$path]['backup_path'] ?? '');
+            $jBackup = (string) ($jEntry['backup_path'] ?? '');
+            if ($mBackup !== $jBackup) {
+                $messages[] = "ROLLBACK_ERROR: Manifest/journal backup_path mismatch in batch {$batchId} for {$path}.";
             }
         }
 
@@ -793,6 +845,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
      * @return array{
      *     manifest: ?array<string, mixed>,
      *     valid_events: int,
+     *     has_forward_events: bool,
      *     corrupted_entries: int,
      *     corrupted_messages: array<int, string>
      * }
@@ -804,6 +857,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             return [
                 'manifest' => null,
                 'valid_events' => 0,
+                'has_forward_events' => false,
                 'corrupted_entries' => 0,
                 'corrupted_messages' => [],
             ];
@@ -817,6 +871,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
 
         $entriesByPath = [];
         $validEvents = 0;
+        $hasForwardEvents = false;
         $corruptedEntries = 0;
         $corruptedMessages = [];
 
@@ -847,6 +902,9 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             }
 
             $validEvents++;
+            if ($event !== 'rolled_back') {
+                $hasForwardEvents = true;
+            }
             if (in_array($event, ['copied_pending_delete', 'moved', 'deduped', 'delete_failed', 'conflict'], true) && is_string($payload['path'] ?? null)) {
                 $entriesByPath[$payload['path']] = $payload;
             }
@@ -856,6 +914,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
             return [
                 'manifest' => null,
                 'valid_events' => $validEvents,
+                'has_forward_events' => $hasForwardEvents,
                 'corrupted_entries' => $corruptedEntries,
                 'corrupted_messages' => $corruptedMessages,
             ];
@@ -868,6 +927,7 @@ class MigrateFixedAssetsPrivateStorageCommand extends Command
                 'entries' => array_values($entriesByPath),
             ],
             'valid_events' => $validEvents,
+            'has_forward_events' => $hasForwardEvents,
             'corrupted_entries' => $corruptedEntries,
             'corrupted_messages' => $corruptedMessages,
         ];

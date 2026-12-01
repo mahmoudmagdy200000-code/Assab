@@ -1202,4 +1202,105 @@ class FixedAssetsAttachmentSecurityTest extends TestCase
         $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
         $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
     }
+
+    public function test_stage6c1_r2_aborts_before_any_mutation_when_destination_missing_and_recovery_metadata_untrusted(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        $assetPath = 'fixed-assets/assets/r2-intact.png';
+        $missingPath = 'fixed-assets/invoices/r2-missing.pdf';
+        $unrelatedPrivate = 'expenses/private/r2-untouched.pdf';
+
+        Storage::disk('public')->put($assetPath, 'r2-intact-bytes');
+        Storage::disk('public')->put($missingPath, 'r2-missing-bytes');
+        Storage::disk('local')->put($unrelatedPrivate, 'r2-unrelated-bytes');
+
+        $this->artisan('fixed-assets:migrate-private-storage')->assertSuccessful();
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        $latest = json_decode((string) Storage::disk('local')->get('fixed-assets-migration/manifests/latest.json'), true);
+        $batchId = $latest['batch_id'];
+        $manifestPath = $latest['manifest_path'];
+        $validManifestRaw = (string) Storage::disk('local')->get($manifestPath);
+        $journalDir = "fixed-assets-migration/journals/{$batchId}";
+
+        // Delete one migrated destination file so rollback would want to restore it if allowed
+        Storage::disk('local')->delete($missingPath);
+        Storage::disk('local')->assertMissing($missingPath);
+
+        $journalFiles = Storage::disk('local')->files($journalDir);
+        sort($journalFiles);
+        $movedJournal = collect($journalFiles)->first(fn (string $f) => str_contains($f, '-moved.json'));
+        $this->assertNotNull($movedJournal);
+        $originalJournal = (string) Storage::disk('local')->get((string) $movedJournal);
+
+        // Case A: Valid manifest + corrupted journal + missing destination -> MUST abort BEFORE restoring or writing rollback record
+        $corruptedJournal = json_decode($originalJournal, true);
+        $corruptedJournal['payload']['sha256'] = str_repeat('e', 64);
+        Storage::disk('local')->put((string) $movedJournal, json_encode($corruptedJournal));
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('ROLLBACK_ABORTED')
+            ->assertExitCode(1);
+
+        Storage::disk('local')->assertMissing($missingPath);
+        $this->assertSame('r2-intact-bytes', Storage::disk('local')->get($assetPath));
+        $this->assertSame('r2-unrelated-bytes', Storage::disk('local')->get($unrelatedPrivate));
+        $this->assertSame($validManifestRaw, (string) Storage::disk('local')->get($manifestPath));
+        $this->assertCount(0, collect(Storage::disk('local')->files($journalDir))->filter(fn (string $f) => str_contains($f, 'rolled_back')));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // Case B: Intact journal + inconsistent valid manifest (forged backup_path & sha256) + missing destination -> MUST abort BEFORE any mutation
+        Storage::disk('local')->put((string) $movedJournal, $originalJournal);
+        $inconsistentManifest = json_decode($validManifestRaw, true);
+        foreach ($inconsistentManifest['entries'] as &$entry) {
+            if (($entry['path'] ?? '') === $missingPath) {
+                $entry['backup_path'] = "fixed-assets-migration/backups/{$batchId}/{$assetPath}";
+                $entry['sha256'] = hash('sha256', 'r2-intact-bytes');
+            }
+        }
+        unset($entry);
+        $inconsistentManifestRaw = (string) json_encode($inconsistentManifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        Storage::disk('local')->put($manifestPath, $inconsistentManifestRaw);
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('ROLLBACK_ABORTED')
+            ->assertExitCode(1);
+
+        Storage::disk('local')->assertMissing($missingPath);
+        $this->assertSame('r2-intact-bytes', Storage::disk('local')->get($assetPath));
+        $this->assertSame('r2-unrelated-bytes', Storage::disk('local')->get($unrelatedPrivate));
+        $this->assertSame($inconsistentManifestRaw, (string) Storage::disk('local')->get($manifestPath));
+        $this->assertCount(0, collect(Storage::disk('local')->files($journalDir))->filter(fn (string $f) => str_contains($f, 'rolled_back')));
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+
+        // Case C: Cross-entry conflict on assetPath while missingPath is missing -> aborts BEFORE restoring missingPath or overwriting newer assetPath
+        Storage::disk('local')->put($manifestPath, $validManifestRaw);
+        Storage::disk('local')->put($assetPath, 'newer-r2-content');
+
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('ROLLBACK_CONFLICT')
+            ->assertExitCode(1);
+
+        Storage::disk('local')->assertMissing($missingPath);
+        $this->assertSame('newer-r2-content', Storage::disk('local')->get($assetPath));
+        $this->assertSame('r2-unrelated-bytes', Storage::disk('local')->get($unrelatedPrivate));
+        $this->assertCount(0, collect(Storage::disk('local')->files($journalDir))->filter(fn (string $f) => str_contains($f, 'rolled_back')));
+
+        // Case D: Valid recovery still succeeds cleanly once destination conflict is resolved
+        Storage::disk('local')->put($assetPath, 'r2-intact-bytes');
+        $this->artisan('fixed-assets:migrate-private-storage --rollback')
+            ->expectsOutputToContain('Safe private rollback complete')
+            ->assertSuccessful();
+
+        $this->assertSame('r2-missing-bytes', Storage::disk('local')->get($missingPath));
+        $this->assertSame('r2-intact-bytes', Storage::disk('local')->get($assetPath));
+        $this->assertSame('r2-unrelated-bytes', Storage::disk('local')->get($unrelatedPrivate));
+        $this->assertCount(1, collect(Storage::disk('local')->files($journalDir))->filter(fn (string $f) => str_contains($f, 'rolled_back')));
+        $finalManifest = json_decode((string) Storage::disk('local')->get($manifestPath), true);
+        $this->assertSame(0, $finalManifest['rollback_errors'] ?? null);
+        $this->assertSame([], Storage::disk('public')->allFiles('fixed-assets'));
+        $this->assertSame([], Storage::disk('public')->allFiles('brand-owner/asset-overview'));
+    }
 }
