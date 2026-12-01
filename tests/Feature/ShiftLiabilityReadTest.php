@@ -357,9 +357,9 @@ class ShiftLiabilityReadTest extends TestCase
         // Check mirror in payload
         $this->assertSame($liability, $response->json('payload.liability'));
 
-        // Ensure operation status and phase remain separate
+        // Ensure operation status remains pending while unready reportReview fails closed to null
         $this->assertSame('pending', $response->json('status'));
-        $this->assertSame('accountant_review', $response->json('reportReview.phase'));
+        $this->assertNull($response->json('reportReview.phase'));
     }
 
     public function test_shift_operation_with_approved_manager_liability(): void
