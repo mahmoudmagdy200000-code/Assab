@@ -31,6 +31,7 @@ class MajorDiscrepancyRequest extends Model
         'cancellation',
         'bo_decided_by_id',
         'bo_decided_at',
+        'incident_id',
     ];
 
     protected $casts = [
@@ -39,6 +40,29 @@ class MajorDiscrepancyRequest extends Model
         'cancellation' => 'array',
         'bo_decided_at' => 'datetime',
     ];
+
+    public function reviewStatus(): string
+    {
+        return $this->incident?->decision ?? $this->status?->value ?? 'pending';
+    }
+
+    public function reviewReason(): ?string
+    {
+        return $this->incident?->decision_reason
+            ?? $this->rejection_reason
+            ?? $this->salary_deduction_reason
+            ?? $this->warning_note;
+    }
+
+    public static function groupReviewStatus(\Illuminate\Support\Collection $items): string
+    {
+        $statuses = $items->map(fn (self $item) => $item->reviewStatus())->unique();
+        if ($statuses->isEmpty() || $statuses->contains('pending') || $statuses->contains('pending_final_approval')) {
+            return 'pending';
+        }
+
+        return $statuses->count() === 1 ? $statuses->first() : 'mixed';
+    }
 
     public function handover(): BelongsTo
     {
@@ -53,6 +77,11 @@ class MajorDiscrepancyRequest extends Model
     public function asset(): BelongsTo
     {
         return $this->belongsTo(FixedAsset::class, 'asset_id');
+    }
+
+    public function incident(): BelongsTo
+    {
+        return $this->belongsTo(FixedAssetIncident::class, 'incident_id');
     }
 
     public function branch(): BelongsTo

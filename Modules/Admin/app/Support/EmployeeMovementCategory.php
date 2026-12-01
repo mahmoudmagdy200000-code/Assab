@@ -26,6 +26,7 @@ final class EmployeeMovementCategory
         'cash_variance' => 'خصم فرق كاش',
         'waste_charge' => 'خصم هدر',
         'inventory_variance' => 'فرق جرد يومي',
+        'fixed_asset_debt' => 'تحميل مديونية أصل ثابت',
         'advance' => 'سلفة',
         'bonus' => 'مكافأة',
         'absence' => 'غياب',
@@ -35,7 +36,7 @@ final class EmployeeMovementCategory
     ];
 
     /** Posted only by operation flows — never accepted from a manual endpoint. */
-    public const SYSTEM = ['sales_variance', 'cash_variance', 'waste_charge', 'inventory_variance'];
+    public const SYSTEM = ['sales_variance', 'cash_variance', 'waste_charge', 'inventory_variance', 'fixed_asset_debt'];
 
     /** Human ref prefix per category (statement `ref` column, e.g. ADV-9F3A21). */
     public const REF_PREFIXES = [
@@ -43,6 +44,7 @@ final class EmployeeMovementCategory
         'cash_variance' => 'CSH',
         'waste_charge' => 'WST',
         'inventory_variance' => 'INV',
+        'fixed_asset_debt' => 'FAD',
         'advance' => 'ADV',
         'bonus' => 'BON',
         'absence' => 'ABS',

@@ -4,8 +4,8 @@ namespace Modules\FixedAssets\Http\Controllers;
 
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Storage;
 use Modules\FixedAssets\Http\Requests\ApproveZoneRequest;
-use Modules\FixedAssets\Models\Handover;
 use Modules\FixedAssets\Services\HandoverDetailsService;
 use Modules\FixedAssets\Services\HandoverIncludedZonesService;
 use Modules\FixedAssets\Services\HandoverPreviewService;
@@ -13,6 +13,7 @@ use Modules\FixedAssets\Services\HandoverService;
 use Modules\FixedAssets\Services\HandoverSummaryService;
 use RuntimeException;
 use Throwable;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class HandoverSessionController extends BaseController
 {
@@ -26,7 +27,7 @@ class HandoverSessionController extends BaseController
 
     public function joinDetails(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         return $this->successResponse(
             $this->detailsService->joinPayload($handover),
@@ -36,7 +37,7 @@ class HandoverSessionController extends BaseController
 
     public function join(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
@@ -50,7 +51,7 @@ class HandoverSessionController extends BaseController
 
     public function details(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         return $this->successResponse(
             $this->zonesService->sessionDetails($handover),
@@ -60,7 +61,7 @@ class HandoverSessionController extends BaseController
 
     public function approveZone(ApproveZoneRequest $request, string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
@@ -76,6 +77,8 @@ class HandoverSessionController extends BaseController
                 $files,
                 $manager,
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            throw $e;
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), 422);
         } catch (Throwable $e) {
@@ -88,15 +91,27 @@ class HandoverSessionController extends BaseController
         );
     }
 
+    public function evidence(string $sessionId, string $itemId): StreamedResponse
+    {
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
+        $item = $handover->items()->findOrFail($itemId);
+        $diskName = \Modules\FixedAssets\Services\FixedAssetMediaService::resolveDisk($item->recipient_photo_path);
+        abort_unless($item->recipient_photo_path && $diskName !== null, 404);
+
+        return Storage::disk($diskName)->response($item->recipient_photo_path, null, ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff']);
+    }
+
     public function approveAll(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
 
         try {
             $this->handoverService->approveAll($handover, $manager);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            throw $e;
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), 422);
         } catch (Throwable $e) {
@@ -111,7 +126,7 @@ class HandoverSessionController extends BaseController
 
     public function preview(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         $viewer = auth()->user();
         $viewerId = $viewer ? (string) $viewer->getKey() : null;
@@ -124,7 +139,7 @@ class HandoverSessionController extends BaseController
 
     public function summary(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         return $this->successResponse(
             $this->summaryService->payload($handover),
@@ -134,13 +149,15 @@ class HandoverSessionController extends BaseController
 
     public function complete(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         /** @var \Modules\BranchManagers\Models\BranchManager $actor */
         $actor = auth()->user();
 
         try {
             $this->handoverService->complete($handover, $actor);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            throw $e;
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), 422);
         } catch (Throwable $e) {

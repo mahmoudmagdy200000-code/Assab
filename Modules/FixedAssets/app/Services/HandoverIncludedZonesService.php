@@ -8,7 +8,6 @@ use Modules\FixedAssets\Enums\HandoverStatus;
 use Modules\FixedAssets\Enums\RecipientInspectionResult;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Models\Handover;
-use Modules\FixedAssets\Models\HandoverItem;
 
 class HandoverIncludedZonesService
 {
@@ -54,28 +53,18 @@ class HandoverIncludedZonesService
             ];
         }
 
-        $items = $handover->items()
+        $rejectedAssetIds = $handover->items()
             ->where('recipient_inspection', RecipientInspectionResult::PROBLEM->value)
             ->whereNotNull('zone_id')
+            ->select('asset_id');
+
+        $assets = FixedAsset::query()
+            ->where('branch_id', $branchId)
+            ->whereIn('id', $rejectedAssetIds)
+            ->withWhereHas('zone', fn ($zone) => $zone->where('branch_id', $branchId))
             ->get();
 
-        $assetIds = $items->pluck('asset_id')->unique()->all();
-        $assets = FixedAsset::query()
-            ->with('zone')
-            ->whereIn('id', $assetIds)
-            ->get()
-            ->keyBy('id');
-
-        $groups = $items->groupBy('zone_id')->map(function ($zoneItems) use ($assets) {
-            return $zoneItems
-                ->map(fn (HandoverItem $i) => $assets->get($i->asset_id))
-                ->filter()
-                ->values();
-        });
-
-        $totalValue = $items->sum(fn (HandoverItem $i) => (float) ($assets[$i->asset_id]?->value ?? 0));
-
-        return $this->buildResponse($groups, $totalValue);
+        return $this->buildResponse($assets->groupBy('zone_id'), $assets->sum(fn (FixedAsset $asset) => (float) $asset->value));
     }
 
     private function buildResponse(Collection $groupedByZoneId, float $totalValue): array
@@ -97,7 +86,7 @@ class HandoverIncludedZonesService
                 $assetsPayload[] = [
                     'assetId' => (string) $asset->id,
                     'assetName' => (string) $asset->name,
-                    'assetImageURL' => $asset->image ? asset('storage/'.$asset->image) : '',
+                    'assetImageURL' => $asset->image ? FixedAssetMediaService::signedUrl($asset->image) : '',
                     'totalQuantityInZone' => 1,
                     'totalExcellentConditionQuantityInZone' => $asset->status === AssetStatus::EXCELLENT ? 1 : 0,
                     'totalNeedAttentionConditionQuantityInZone' => $asset->status === AssetStatus::NEED_ATTENTION ? 1 : 0,
@@ -145,7 +134,7 @@ class HandoverIncludedZonesService
                     'assetId' => (string) $item->asset_id,
                     'assetName' => (string) $item->asset_name_snapshot,
                     'assetCode' => (string) $item->asset_code_snapshot,
-                    'assetImageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'assetImageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'currentQty' => (int) $item->current_qty,
                 ];
             }
@@ -191,7 +180,7 @@ class HandoverIncludedZonesService
                 $assetsPayload[] = [
                     'assetId' => (string) $item->asset_id,
                     'assetName' => (string) $item->asset_name_snapshot,
-                    'assetImageURL' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'assetImageURL' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'totalQuantityInZone' => (int) $item->current_qty,
                     'totalExcellentConditionQuantityInZone' => $excellent,
                     'totalNeedAttentionConditionQuantityInZone' => $needAttention,
@@ -201,7 +190,10 @@ class HandoverIncludedZonesService
                     'newQty' => $item->new_qty !== null ? (int) $item->new_qty : null,
                     'recipientInspection' => $item->recipient_inspection?->value,
                     'recipientNote' => $item->recipient_note,
-                    'recipientPhotoUrl' => $item->recipient_photo_path ? asset('storage/'.$item->recipient_photo_path) : null,
+                    'recipientPhotoUrl' => $item->recipient_photo_path
+                        ? url("api/v1/branch-manager/fixed-assets/handover/sessions/{$handover->id}/items/{$item->id}/evidence")
+                        : null,
+                    'incidentId' => $item->incident_id,
                 ];
 
                 $totalItems++;

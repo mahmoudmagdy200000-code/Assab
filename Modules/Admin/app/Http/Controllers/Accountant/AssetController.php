@@ -5,10 +5,14 @@ namespace Modules\Admin\Http\Controllers\Accountant;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetDraft;
+use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\AssetDraftService;
+use Modules\Admin\Services\FixedAssetRegisterFilters;
 use Modules\Admin\Services\AssetSequence;
 use Modules\Admin\Services\RealtimeBroadcaster;
 use Modules\Admin\Support\AssetEnums;
@@ -32,45 +36,45 @@ class AssetController extends AsabController
         return $this->run(function () use ($request) {
             $request->validate([
                 'search' => 'sometimes|string|max:120',
-                'category' => 'sometimes|string|max:32',
+                'category' => 'sometimes|string|max:64',
                 'status' => 'sometimes|string|max:24',
                 'branchId' => 'sometimes|string',
+                'brandId' => 'sometimes|string',
+                'year' => 'sometimes|integer|min:1900|max:2100',
                 'page' => 'sometimes|integer|min:1',
                 'pageSize' => 'sometimes|integer|min:1|max:100',
             ]);
 
-            $q = $this->scopeToAssignedBranches(Asset::query());
-            if (($status = $request->query('status')) && $status !== 'all') {
-                $q->where('status', $status);
-            }
-            if (($category = $request->query('category')) && $category !== 'all') {
-                $q->where('category', $category);
-            }
-            if ($branch = $request->query('branchId')) {
-                $q->where('branch_id', $branch);
-            }
-            if ($search = $request->query('search')) {
-                $q->where(fn ($w) => $w->where('name', 'like', "%{$search}%")
-                    ->orWhere('public_id', 'like', "%{$search}%")
-                    ->orWhere('custodian', 'like', "%{$search}%"));
-            }
+            $q = app(FixedAssetRegisterFilters::class)->apply(
+                $this->scopeToAssignedBranches(Asset::query()->with('custodyTransfers')),
+                $request->only(['status', 'category', 'brandId', 'branchId', 'year', 'search']),
+            );
 
-            $p = $q->orderByDesc('created_at')->paginate(
+            $branchReport = $this->branchReport(clone $q);
+
+            $p = $q->orderByDesc('created_at')->orderByDesc('id')->paginate(
                 min((int) $request->query('pageSize', 20), 100), ['*'], 'page', (int) $request->query('page', 1),
             );
 
             $this->primeBranchNames($p->items());
 
             return $this->paginated($p, array_map([$this, 'present'], $p->items()), [
-                'summary' => $this->summary(),
+                'summary' => $this->summary() + $this->documentedValueSummary($branchReport),
                 'drafts' => $this->visibleDrafts($request)->map([$this->drafts, 'present'])->all(),
+                'branches' => $this->assignedBranchesList($request),
+                'brands' => $this->assignedBrandsList($request),
+                'branchReport' => $branchReport,
             ]);
         });
     }
 
-    public function store(Request $request, RealtimeBroadcaster $rt): JsonResponse
-    {
-        return $this->run(function () use ($request, $rt) {
+    public function store(
+        Request $request,
+        RealtimeBroadcaster $rt,
+        \Modules\Admin\Listeners\BridgeAssetToBranchReceipt $bridge,
+    ): JsonResponse {
+        return $this->run(function () use ($request, $rt, $bridge) {
+            $this->assertCanWriteAssets();
             $data = $request->validate([
                 'name' => 'required|string|max:200',
                 'category' => 'required|string|max:32',
@@ -89,29 +93,38 @@ class AssetController extends AsabController
             $cost = $data['cost'] ?? $data['priceHalalas'];
             $companyId = $request->user()->company_id;
 
-            $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
-                'company_id' => $companyId,
-                'public_id' => $publicId,
-                'name' => $data['name'],
-                'category' => $data['category'],
-                'branch_id' => $data['branchId'],
-                'inv_num' => $data['invNum'] ?? null,
-                'serial' => $data['serial'] ?? null,
-                'cost' => $cost,
-                'book_value' => $cost,
-                'useful_life_months' => $data['usefulLifeMonths'] ?? 60,
-                'case_type' => 'acc_register',
-                'status' => 'pending_branch',
-                'custodian' => $data['custodian'] ?? null,
-                'notes' => $data['notes'] ?? null,
-                'submitted_by_id' => $request->user()->id,
-                'purchased_at' => $data['purchaseDate'] ?? now(),
-            ]));
+            [$asset, $receipt] = DB::transaction(function () use ($data, $cost, $companyId, $request, $bridge) {
+                $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
+                    'company_id' => $companyId,
+                    'public_id' => $publicId,
+                    'name' => $data['name'],
+                    'category' => $data['category'],
+                    'branch_id' => $data['branchId'],
+                    'inv_num' => $data['invNum'] ?? null,
+                    'serial' => $data['serial'] ?? null,
+                    'cost' => $cost,
+                    'original_value_documented' => true,
+                    'book_value' => $cost,
+                    'useful_life_months' => $data['usefulLifeMonths'] ?? 60,
+                    'case_type' => 'acc_register',
+                    'status' => 'pending_branch',
+                    'custodian' => $data['custodian'] ?? null,
+                    'notes' => $data['notes'] ?? null,
+                    'submitted_by_id' => $request->user()->id,
+                    'purchased_at' => $data['purchaseDate'] ?? now(),
+                ]));
+
+                $receipt = $bridge->createPendingReceiptForAsset($asset);
+                if ($asset->branch_id !== null && $receipt === null) {
+                    throw new \RuntimeException('Failed to create branch pending receipt.');
+                }
+
+                return [$asset, $receipt];
+            });
+
             $rt->assetConfirmationNeeded($asset);
-            // Meeting 2026-07-30: the branch manager gets a real mobile receive
-            // request + push, not just a dashboard socket event.
-            if ($asset->branch_id !== null) {
-                \Modules\Admin\Events\AssetAssignedToBranch::dispatch($asset);
+            if ($receipt !== null) {
+                $bridge->notifyBranchManager($asset, $receipt);
             }
 
             return $this->created($this->present($asset));
@@ -121,8 +134,31 @@ class AssetController extends AsabController
     public function confirm(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
-            $asset->update(['status' => 'confirmed']);
+            $this->assertCanWriteAssets();
+
+            $asset = DB::transaction(function () use ($id) {
+                $asset = $this->scopeToAssignedBranches(Asset::query())->lockForUpdate()->findOrFail($id);
+
+                if ($asset->status === 'confirmed') {
+                    return $asset;
+                }
+
+                if ($asset->status !== 'pending_accountant') {
+                    throw new AsabException(
+                        'INVALID_STATUS_TRANSITION',
+                        'Asset must be received by the branch before accountant confirmation.',
+                        'يجب استلام الأصل من الفرع أولاً قبل التأكيد الإداري.',
+                        422,
+                        ['status' => $asset->status],
+                    );
+                }
+
+                $asset->assertHasVerifiedBranchReceiptForConfirmation();
+
+                $asset->update(['status' => 'confirmed']);
+
+                return $asset->fresh();
+            });
 
             return $this->ok($this->present($asset));
         });
@@ -138,6 +174,7 @@ class AssetController extends AsabController
     public function confirmDraft(Request $request, string $draftId): JsonResponse
     {
         return $this->run(function () use ($request, $draftId) {
+            $this->assertCanWriteAssets();
             $created = $this->drafts->confirm($this->findDraft($request, $draftId));
 
             return $this->created(['createdAssets' => array_map([$this, 'present'], $created)]);
@@ -147,10 +184,105 @@ class AssetController extends AsabController
     public function discardDraft(Request $request, string $draftId): JsonResponse
     {
         return $this->run(function () use ($request, $draftId) {
+            $this->assertCanWriteAssets();
             $this->drafts->discard($this->findDraft($request, $draftId));
 
             return $this->noContent();
         });
+    }
+
+    private function assertCanWriteAssets(): void
+    {
+        $ctx = app(\Modules\Admin\Support\TenantContext::class);
+        if ($ctx->roleKey === 'head' && ! $ctx->isAdmin) {
+            throw new AsabException(
+                'ROLE_FORBIDDEN',
+                'Head accountant has read-only access to fixed assets.',
+                'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                403,
+            );
+        }
+    }
+
+    /** @return array<int, array{id: string, name: string, brandId: ?string}> */
+    private function assignedBranchesList(Request $request): array
+    {
+        $branchIds = app(\Modules\Admin\Services\TenantBranchResolver::class)
+            ->legacyBranchIds(app(\Modules\Admin\Support\TenantContext::class));
+
+        $query = \Modules\Branch\Models\Branch::query()->orderBy('name');
+        if ($branchIds !== null) {
+            $query->whereIn('id', $branchIds);
+        } elseif ($companyId = $request->user()?->company_id) {
+            $query->where('asab_company_id', $companyId);
+        }
+
+        return $query->get(['id', 'name', 'asab_brand_id'])
+            ->map(fn ($b) => [
+                'id' => (string) $b->id,
+                'name' => (string) $b->name,
+                'brandId' => $b->asab_brand_id ? (string) $b->asab_brand_id : null,
+            ])
+            ->all();
+    }
+
+    /** @return array<int, array{id: string, name: string}> */
+    private function assignedBrandsList(Request $request): array
+    {
+        $brandIds = collect($this->assignedBranchesList($request))
+            ->pluck('brandId')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($brandIds === []) {
+            return [];
+        }
+
+        return \Modules\Admin\Models\AsabBrand::query()
+            ->whereIn('id', $brandIds)
+            ->orderBy('name')
+            ->get(['id', 'name'])
+            ->map(fn ($b) => ['id' => (string) $b->id, 'name' => (string) $b->name])
+            ->all();
+    }
+
+    /**
+     * Authoritative scoped counts and totals per branch across all matching records.
+     *
+     * @return array<int, array{branchId: ?string, branchName: string, count: int, totalCostHalalas: ?int, totalBookHalalas: int, undocumentedCount: int}>
+     */
+    private function branchReport(\Illuminate\Database\Eloquent\Builder $query): array
+    {
+        $documented = Asset::DOCUMENTED_ORIGINAL_VALUE_SQL;
+        $rows = $query->selectRaw("branch_id, COUNT(*) as cnt, SUM($documented) as total_cost, COALESCE(SUM(book_value), 0) as total_book, COUNT(*) - COUNT($documented) as undocumented_count")
+            ->groupBy('branch_id')
+            ->get();
+
+        $branchIds = $rows->pluck('branch_id')->filter()->unique()->all();
+        $names = $branchIds !== []
+            ? \Modules\Branch\Models\Branch::whereIn('id', $branchIds)->pluck('name', 'id')->all()
+            : [];
+
+        return $rows->map(fn ($row) => [
+            'branchId' => $row->branch_id ? (string) $row->branch_id : null,
+            'branchName' => $row->branch_id ? (string) ($names[$row->branch_id] ?? $row->branch_id) : 'غير معين لفرع',
+            'count' => (int) $row->cnt,
+            'totalCostHalalas' => $row->total_cost === null ? null : (int) $row->total_cost,
+            'totalBookHalalas' => (int) $row->total_book,
+            'undocumentedCount' => (int) $row->undocumented_count,
+        ])->values()->all();
+    }
+
+    private function documentedValueSummary(array $branchReport): array
+    {
+        $totals = array_filter(array_column($branchReport, 'totalCostHalalas'), fn ($total) => $total !== null);
+
+        return [
+            'documentedOriginalValueTotalHalalas' => $totals === [] ? null : array_sum($totals),
+            'undocumentedCount' => array_sum(array_column($branchReport, 'undocumentedCount')),
+        ];
     }
 
     /** @return array<string, int> the register's KPI tiles */
@@ -177,7 +309,7 @@ class AssetController extends AsabController
 
         return AssetDraft::where('company_id', $request->user()->company_id)
             ->where('status', 'draft')->orderByDesc('created_at')->limit(100)->get()
-            ->filter(fn (AssetDraft $d) => $this->draftInScope($d, $branchIds))
+            ->filter(fn (AssetDraft $d) => $this->draftInScope($d, $branchIds) && $this->sourceInvoiceInScope($d))
             ->values();
     }
 
@@ -192,17 +324,24 @@ class AssetController extends AsabController
             ->where(fn ($q) => $q->where('draft_id', $draftId)->orWhere('id', $draftId))
             ->firstOrFail();
 
-        if (! $this->draftInScope($draft, $this->assignedBranchIds())) {
+        if (! $this->draftInScope($draft, $this->assignedBranchIds()) || ! $this->sourceInvoiceInScope($draft)) {
             throw (new ModelNotFoundException)->setModel(AssetDraft::class);
         }
 
         return $draft;
     }
 
-    /** Scoped users only see drafts targeting at least one assigned branch. */
+    /** Every target branch and the source invoice must be within the caller's scope. */
     private function draftInScope(AssetDraft $draft, ?array $branchIds): bool
     {
-        return $branchIds === null || array_intersect($draft->target_branches ?? [], $branchIds) !== [];
+        $targets = array_values(array_unique(array_map('strval', $draft->target_branches ?? [])));
+        return $targets !== [] && ($branchIds === null || array_diff($targets, $branchIds) === []);
+    }
+
+    private function sourceInvoiceInScope(AssetDraft $draft): bool
+    {
+        if ($draft->expense_op_id === null) return false;
+        return $this->scopeToAssignedBranches(Operation::query())->whereKey($draft->expense_op_id)->exists();
     }
 
     private function primeBranchNames(array $assets): void
@@ -229,9 +368,103 @@ class AssetController extends AsabController
         return $this->branchNames[$id];
     }
 
+    public function attachments(string $id): JsonResponse
+    {
+        return $this->run(function () use ($id) {
+            $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
+            $items = $this->resolveAssetAttachments($asset);
+
+            return $this->listResponse(array_map(fn ($att) => [
+                'id' => $att['id'],
+                'kind' => $att['kind'],
+                'fileName' => $att['fileName'],
+                'fileType' => $att['fileType'],
+                'fileSize' => $att['fileSize'],
+                'uploadedAt' => $att['uploadedAt'],
+                'downloadUrl' => "/accountant/assets/{$asset->id}/attachments/{$att['id']}/download",
+            ], $items));
+        });
+    }
+
+    public function downloadAttachment(string $id, string $attachmentId)
+    {
+        $asset = $this->scopeToAssignedBranches(Asset::query())->findOrFail($id);
+        $items = $this->resolveAssetAttachments($asset);
+        $found = collect($items)->firstWhere('id', $attachmentId);
+        $diskName = $found ? \Modules\FixedAssets\Services\FixedAssetMediaService::resolveDisk($found['path']) : null;
+
+        if (! $found || $diskName === null) {
+            abort(404, 'Attachment not found');
+        }
+
+        return \Illuminate\Support\Facades\Storage::disk($diskName)->response(
+            $found['path'],
+            $found['fileName'],
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
+        );
+    }
+
+    /** @return array<int, array{id: string, kind: string, fileName: string, fileType: ?string, fileSize: ?int, uploadedAt: ?string, path: string}> */
+    private function resolveAssetAttachments(Asset $asset): array
+    {
+        $fixedAsset = \Modules\FixedAssets\Models\FixedAsset::query()
+            ->where('asab_asset_id', $asset->id)
+            ->first();
+
+        if (! $fixedAsset) {
+            $receipt = \Modules\FixedAssets\Models\PendingReceipt::query()
+                ->where('asab_asset_id', $asset->id)
+                ->first();
+            if ($receipt) {
+                $receiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
+                    ->where('pending_receipt_id', $receipt->id)
+                    ->first();
+                $fixedAsset = $receiveItem?->fixedAsset;
+            }
+        }
+
+        if (! $fixedAsset) {
+            return [];
+        }
+
+        $rows = \Modules\FixedAssets\Models\Attachment::query()
+            ->where('attachable_type', \Modules\FixedAssets\Models\FixedAsset::class)
+            ->where('attachable_id', $fixedAsset->id)
+            ->orderBy('created_at')
+            ->get()
+            ->map(fn ($a) => [
+                'id' => (string) $a->id,
+                'kind' => (string) $a->kind,
+                'fileName' => (string) $a->file_name,
+                'fileType' => $a->file_type,
+                'fileSize' => $a->file_size,
+                'uploadedAt' => optional($a->uploaded_at ?? $a->created_at)->toIso8601String(),
+                'path' => (string) $a->path,
+            ])
+            ->all();
+
+        $receiveItem = \Modules\FixedAssets\Models\ReceiveItem::query()
+            ->where('fixed_asset_id', $fixedAsset->id)
+            ->first();
+
+        if ($receiveItem && $receiveItem->image_path && ! collect($rows)->contains(fn ($r) => $r['path'] === $receiveItem->image_path)) {
+            $rows[] = [
+                'id' => (string) $receiveItem->id,
+                'kind' => 'receipt_photo',
+                'fileName' => basename($receiveItem->image_path),
+                'fileType' => 'image/jpeg',
+                'fileSize' => null,
+                'uploadedAt' => optional($receiveItem->created_at)->toIso8601String(),
+                'path' => (string) $receiveItem->image_path,
+            ];
+        }
+
+        return $rows;
+    }
+
     public function present(Asset $a): array
     {
-        $cost = (int) $a->cost;
+        $cost = $a->documentedOriginalValueHalalas();
 
         return [
             'id' => $a->id,
@@ -247,15 +480,35 @@ class AssetController extends AsabController
             // `cost` verbatim, so the cost column rendered 100× too large beside
             // a correct book value (which does have its halalas alias).
             'costHalalas' => $cost,
+            'originalValueDocumented' => $cost !== null,
+            'originalValueHalalas' => $cost,
             'bookValue' => $a->book_value,
             'bookValueHalalas' => $a->book_value,
             'usefulLifeMonths' => $a->useful_life_months,
+            'caseType' => $a->case_type,
             'status' => $a->status,
             'statusLabelAr' => AssetEnums::statusLabelAr($a->status),
             'invNum' => $a->inv_num,
             'serial' => $a->serial,
             'purchaseDate' => optional($a->purchased_at)->toIso8601String(),
+            'receivedById' => $a->received_by_id,
+            'receivedAt' => optional($a->received_at)->toIso8601String(),
             'custodian' => $a->custodian,
+            'custodianId' => $a->custodian_employee_id,
+            'history' => $a->custodyTransfers
+                ->map(fn ($transfer) => [
+                    'id' => $transfer->id,
+                    'fromEmployeeId' => $transfer->from_employee_id,
+                    'toEmployeeId' => $transfer->to_employee_id,
+                    'fromBranchId' => $transfer->from_branch_id,
+                    'toBranchId' => $transfer->to_branch_id,
+                    'from' => $transfer->from_name,
+                    'to' => $transfer->to_name,
+                    'note' => $transfer->reason,
+                    'by' => $transfer->actor_id,
+                    'actorName' => $transfer->actor_name,
+                    'date' => $transfer->transferred_at?->toIso8601String(),
+                ])->all(),
             'notes' => $a->notes,
         ];
     }

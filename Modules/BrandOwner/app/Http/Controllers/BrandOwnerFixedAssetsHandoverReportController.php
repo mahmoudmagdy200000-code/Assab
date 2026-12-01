@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\BrandOwner\Models\BrandOwner;
 use Modules\BrandOwner\Services\BrandOwnerFixedAssetsHandoverReportService;
 use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsHandoverReportDetailsResource;
@@ -25,7 +26,7 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
         }
 
         return $this->successResponse(
-            BrandOwnerFixedAssetsHandoverReportListResource::collection($this->service->list())->resolve(),
+            BrandOwnerFixedAssetsHandoverReportListResource::collection($this->service->list(auth()->user()))->resolve(),
             'Handover reports retrieved successfully',
         );
     }
@@ -37,7 +38,7 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
         }
 
         try {
-            $req = $this->service->find($id);
+            $req = $this->service->find($id, auth()->user());
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Handover report not found');
         }
@@ -65,6 +66,8 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
             $req = $this->service->approve($id, auth()->user(), (string) $request->input('warningNote'));
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Handover report not found');
+        } catch (AsabException $e) {
+            return $this->errorResponse($e->getMessage(), $e->status);
         } catch (\Throwable $e) {
             return $this->errorResponse($e->getMessage(), 400);
         }
@@ -105,6 +108,8 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
             );
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Handover report not found');
+        } catch (AsabException $e) {
+            return $this->errorResponse($e->getMessage(), $e->status);
         } catch (\Throwable $e) {
             return $this->errorResponse($e->getMessage(), 400);
         }
@@ -112,22 +117,9 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
         return $this->successResponse(
             [
                 'data' => (new BrandOwnerFixedAssetsHandoverReportDetailsResource($req))->toArray(request()),
-                'side_effects' => [
-                    [
-                        'kind' => 'major_discrepancy_record_update',
-                        'employee_name' => (string) ($req->employee_responsible ?? ''),
-                        'amount' => (float) $req->salary_deduction_amount,
-                        'reason' => (string) ($req->salary_deduction_reason ?? ''),
-                        'note' => (string) ($req->salary_deduction_note ?? ''),
-                    ],
-                    [
-                        'kind' => 'handover_item_marked_deducted',
-                        'handover_item_id' => (string) $req->handover_item_id,
-                        'isDeducted' => true,
-                    ],
-                ],
+                'side_effects' => [['kind' => 'employee_fixed_asset_debit', 'incident_id' => $req->incident_id]],
             ],
-            'Salary deduction applied',
+            'Employee debt recorded',
         );
     }
 
@@ -148,6 +140,8 @@ class BrandOwnerFixedAssetsHandoverReportController extends BaseController
             $req = $this->service->reject($id, auth()->user(), (string) $request->input('reason'));
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Handover report not found');
+        } catch (AsabException $e) {
+            return $this->errorResponse($e->getMessage(), $e->status);
         } catch (\Throwable $e) {
             return $this->errorResponse($e->getMessage(), 400);
         }

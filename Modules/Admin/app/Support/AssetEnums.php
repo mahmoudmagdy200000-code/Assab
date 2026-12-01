@@ -33,16 +33,33 @@ final class AssetEnums
      */
     private const CATEGORY_ALIASES = [
         'kitchen equipment' => 'kitchen',
+        'Kitchen Equipment' => 'kitchen',
+        'معدات' => 'kitchen',
+        'معدات مطبخ' => 'kitchen',
         'electrical equipment' => 'electrical',
+        'Electrical Equipment' => 'electrical',
         'leasehold improvements' => 'construction',
+        'Leasehold Improvements' => 'construction',
         'furniture & fixtures' => 'furniture',
+        'Furniture & Fixtures' => 'furniture',
         'furniture and fixtures' => 'furniture',
+        'Furniture and Fixtures' => 'furniture',
         'smallwares & operating equipment' => 'smallwares',
+        'Smallwares & Operating Equipment' => 'smallwares',
         'smallwares and operating equipment' => 'smallwares',
+        'Smallwares and Operating Equipment' => 'smallwares',
         'pos & it equipment' => 'tech',
+        'POS & IT Equipment' => 'tech',
         'pos and it equipment' => 'tech',
+        'POS and IT Equipment' => 'tech',
+        'تقنية' => 'tech',
+        'تقنية وأجهزة' => 'tech',
+        'أثاث' => 'furniture',
+        'أثاث ومفروشات' => 'furniture',
         'software & licenses' => 'software',
+        'Software & Licenses' => 'software',
         'software and licenses' => 'software',
+        'Software and Licenses' => 'software',
         'vehicles' => 'vehicles',
     ];
 
@@ -75,6 +92,37 @@ final class AssetEnums
         }
 
         return trim($label);
+    }
+
+    /**
+     * All stored category values that correspond to a filter input (canonical key,
+     * Arabic label, English aliases, and the raw input itself for legacy rows).
+     *
+     * @return array<int, string>
+     */
+    public static function categoryQueryValues(string $category): array
+    {
+        $raw = trim($category);
+        if ($raw === '') {
+            return [];
+        }
+
+        $canonical = self::canonicalCategory($raw);
+        $values = [$raw];
+
+        if ($canonical !== null) {
+            $values[] = $canonical;
+            if (isset(self::CATEGORIES[$canonical])) {
+                $values[] = self::CATEGORIES[$canonical]['labelAr'];
+                foreach (self::CATEGORY_ALIASES as $alias => $target) {
+                    if ($target === $canonical) {
+                        $values[] = $alias;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($values));
     }
 
     /** The conversion wizard's «العمر الإنتاجي» dropdown: 2–7 years. */

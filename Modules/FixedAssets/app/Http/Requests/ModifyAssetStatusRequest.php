@@ -27,6 +27,9 @@ class ModifyAssetStatusRequest extends FormRequest
             'done_actions.*' => ['string', 'in:'.implode(',', ModificationDoneAction::values())],
             'next_action' => ['required', 'string', 'in:'.implode(',', ModificationNextAction::values())],
             'approval_request_owner_note' => ['required', 'string', 'min:1'],
+            'incident_kind' => ['nullable', 'required_with:incident_id', 'in:loss,damage'],
+            'incident_id' => ['nullable', 'uuid'],
+            'incident_previous_id' => ['nullable', 'uuid'],
         ];
     }
 

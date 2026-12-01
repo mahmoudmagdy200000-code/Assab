@@ -163,6 +163,7 @@ class ExportController extends AsabController
             $request->query('branchId'),
             // Zero-trust: a branch-scoped accountant exports only their branches.
             $this->assignedBranchIds(),
+            $request->only(['status', 'category', 'brandId', 'branchId', 'year', 'search']),
         );
     }
 

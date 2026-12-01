@@ -4,7 +4,6 @@ namespace Modules\FixedAssets\Http\Controllers;
 
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
-use Modules\FixedAssets\Models\Handover;
 use Modules\FixedAssets\Services\HandoverService;
 use Modules\FixedAssets\Services\HandoverSummaryService;
 use RuntimeException;
@@ -19,7 +18,7 @@ class HandoverSignatureController extends BaseController
 
     public function state(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         return $this->successResponse(
             $this->summaryService->signatureStatePayload($handover),
@@ -29,12 +28,14 @@ class HandoverSignatureController extends BaseController
 
     public function receiver(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         $actor = auth()->user();
 
         try {
             $this->handoverService->signReceiver($handover, $actor);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            throw $e;
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), 422);
         } catch (Throwable $e) {
@@ -49,13 +50,15 @@ class HandoverSignatureController extends BaseController
 
     public function sender(string $sessionId): JsonResponse
     {
-        $handover = Handover::query()->findOrFail($sessionId);
+        $handover = $this->handoverService->findForParticipant($sessionId, auth()->user());
 
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
 
         try {
             $this->handoverService->signSender($handover, $manager);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            throw $e;
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), 422);
         } catch (Throwable $e) {

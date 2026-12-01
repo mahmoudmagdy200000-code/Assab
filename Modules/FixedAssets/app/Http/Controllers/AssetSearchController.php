@@ -38,7 +38,7 @@ class AssetSearchController extends BaseController
     {
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
-        $result = $this->service->searchByImage($manager->branch_id);
+        $result = $this->service->searchByImage($manager->branch_id, $request->file('image'));
 
         return $this->successResponse(
             [

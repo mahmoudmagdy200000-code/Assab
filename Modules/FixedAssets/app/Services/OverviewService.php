@@ -3,6 +3,7 @@
 namespace Modules\FixedAssets\Services;
 
 use Illuminate\Support\Facades\DB;
+use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Enums\RecipientInspectionResult;
 use Modules\FixedAssets\Models\FixedAsset;
@@ -15,10 +16,10 @@ class OverviewService
         private readonly HandoverRecipientResolver $recipientResolver,
     ) {}
 
-    public function stats(string $branchId): array
+    public function stats(BranchManager $manager): array
     {
         $rows = FixedAsset::query()
-            ->where('branch_id', $branchId)
+            ->where('branch_id', $manager->branch_id)
             ->select('status', DB::raw('COUNT(*) as total'))
             ->groupBy('status')
             ->pluck('total', 'status')
@@ -29,19 +30,13 @@ class OverviewService
         $problem = (int) ($rows[AssetStatus::PROBLEM->value] ?? 0);
         $total = $excellent + $needAttention + $problem;
 
-        $handover = $this->latestHandoverForBranch($branchId);
+        $handover = Handover::query()->forManager($manager)->latest('started_at')->latest()->first();
         $handoverPayload = null;
         $rejectedAssets = [];
 
         if ($handover) {
             $recipient = $handover->recipient()->first();
-            $viewer = auth()->user();
-            $viewerId = $viewer ? (string) $viewer->getKey() : '';
-            $viewerType = $viewer?->getMorphClass();
-
-            $type = (string) $handover->sender_id === $viewerId
-                ? 'sender'
-                : (((string) $handover->recipient_id === $viewerId && $handover->recipient_type === $viewerType) ? 'receiver' : 'sender');
+            $type = $handover->isSender($manager) ? 'sender' : 'receiver';
 
             $handoverPayload = [
                 'id' => (string) $handover->id,
@@ -61,7 +56,7 @@ class OverviewService
                     'name' => (string) $item->asset_name_snapshot,
                     'code' => (string) $item->asset_code_snapshot,
                     'zoneName' => (string) ($item->zone_name_snapshot ?? ''),
-                    'imageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                    'imageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                     'assetType' => (string) ($item->asset_type_name_snapshot ?? ''),
                     'age' => $this->handoverService->ageLabel($item->acquired_at_snapshot),
                     'handoverDescription' => (string) ($item->recipient_note ?? ''),
@@ -77,14 +72,5 @@ class OverviewService
             'totalAssetsMaintenance' => $needAttention,
             'totalAssetsProblem' => $problem,
         ];
-    }
-
-    private function latestHandoverForBranch(string $branchId): ?Handover
-    {
-        return Handover::query()
-            ->where('branch_id', $branchId)
-            ->orderByDesc('started_at')
-            ->orderByDesc('created_at')
-            ->first();
     }
 }

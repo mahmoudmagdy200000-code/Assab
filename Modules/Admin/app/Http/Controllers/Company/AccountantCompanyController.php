@@ -337,7 +337,15 @@ class AccountantCompanyController extends AsabController
     public function updateAsset(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $asset = $this->scopeToAssignedBranches(Asset::whereIn('company_id', $this->tenantCompanyIdsFor($request->user())))->findOrFail($id);
+            $ctx = app(\Modules\Admin\Support\TenantContext::class);
+            if ($ctx->roleKey === 'head' && ! $ctx->isAdmin) {
+                throw new AsabException(
+                    'ROLE_FORBIDDEN',
+                    'Head accountant has read-only access to fixed assets.',
+                    'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                    403,
+                );
+            }
             $data = $request->validate([
                 'name' => 'sometimes|string|max:200', 'category' => 'sometimes|string|max:32', 'custodian' => 'sometimes|nullable|string|max:200',
                 'status' => ['sometimes', 'string', AssetEnums::statusRule()],
@@ -346,6 +354,16 @@ class AccountantCompanyController extends AsabController
                 'bookValue' => 'sometimes|integer|min:0', 'bookValueHalalas' => 'sometimes|integer|min:0',
                 'branchId' => 'sometimes|nullable|string', 'note' => 'sometimes|nullable|string',
             ]);
+
+            if (array_key_exists('custodian', $data) || array_key_exists('branchId', $data)) {
+                throw new AsabException(
+                    'TRANSFER_REQUIRED',
+                    'Custody and branch changes must use the authorized fixed-asset transfer lifecycle.',
+                    'يجب تغيير العهدة أو الفرع عبر مسار نقل الأصول المعتمد.',
+                    422,
+                );
+            }
+
             if (($data['branchId'] ?? null) !== null) {
                 $this->assertBranchAssigned($data['branchId']);
             }
@@ -363,7 +381,63 @@ class AccountantCompanyController extends AsabController
             if (array_key_exists('bookValue', $data) || array_key_exists('bookValueHalalas', $data)) {
                 $patch['book_value'] = $data['bookValue'] ?? $data['bookValueHalalas'];
             }
-            $asset->update($patch);
+            $asset = DB::transaction(function () use ($request, $id, $data, $patch) {
+                $asset = $this->scopeToAssignedBranches(Asset::whereIn('company_id', $this->tenantCompanyIdsFor($request->user())))
+                    ->lockForUpdate()
+                    ->findOrFail($id);
+
+                if (array_key_exists('branch_id', $patch)
+                    && (string) $patch['branch_id'] !== (string) $asset->branch_id
+                    && in_array($asset->status, ['pending_branch', 'pending_accountant'], true)) {
+                    throw new AsabException(
+                        'INVALID_STATUS_TRANSITION',
+                        'Cannot reassign branch while asset registration or receipt is pending (FR-06).',
+                        'لا يمكن تغيير فرع الأصل أثناء انتظار الاستلام أو التأكيد.',
+                        422,
+                        ['status' => $asset->status, 'branchId' => $asset->branch_id, 'targetBranchId' => $patch['branch_id']],
+                    );
+                }
+
+                if (array_key_exists('status', $patch)) {
+                    $target = $patch['status'];
+                    if ($target !== $asset->status) {
+                        if ($asset->status === 'pending_branch') {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Asset must complete physical branch receipt before status changes (FR-06).',
+                                'يجب إتمام استلام الفرع الفعلي قبل تغيير حالة الأصل.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
+                        if ($asset->status === 'pending_accountant' && $target !== 'confirmed') {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Asset awaiting accountant confirmation can only transition to confirmed (FR-06).',
+                                'الأصل بانتظار تأكيد المحاسب لا يمكن نقله إلا إلى حالة مؤكد.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
+                        if ($asset->status === 'pending_accountant' && $target === 'confirmed') {
+                            $asset->assertHasVerifiedBranchReceiptForConfirmation();
+                        }
+                        if (in_array($target, ['pending_branch', 'pending_accountant'], true)) {
+                            throw new AsabException(
+                                'INVALID_STATUS_TRANSITION',
+                                'Completed or active assets cannot be reopened to pending registration statuses.',
+                                'لا يمكن إعادة فتح أصل مؤكد أو نشط إلى حالة انتظار التسجيل.',
+                                422,
+                                ['status' => $asset->status, 'target' => $target],
+                            );
+                        }
+                    }
+                }
+
+                $asset->update($patch);
+
+                return $asset->fresh();
+            });
 
             return $this->ok([
                 'id' => $asset->id,

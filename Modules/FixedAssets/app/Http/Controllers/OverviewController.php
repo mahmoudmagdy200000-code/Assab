@@ -16,7 +16,7 @@ class OverviewController extends BaseController
     {
         /** @var \Modules\BranchManagers\Models\BranchManager $manager */
         $manager = auth()->user();
-        $stats = $this->overviewService->stats($manager->branch_id);
+        $stats = $this->overviewService->stats($manager);
 
         return $this->successResponse($stats, 'Overview retrieved successfully');
     }

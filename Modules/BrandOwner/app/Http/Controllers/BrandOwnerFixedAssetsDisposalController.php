@@ -6,11 +6,14 @@ use App\Http\Controllers\BaseController;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Modules\BrandOwner\Models\BrandOwner;
 use Modules\BrandOwner\Services\BrandOwnerFixedAssetsDisposalService;
 use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsDisposalDetailsResource;
 use Modules\BrandOwner\Transformers\BrandOwnerFixedAssetsDisposalListResource;
+use Modules\FixedAssets\Services\FixedAssetMediaService;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class BrandOwnerFixedAssetsDisposalController extends BaseController
 {
@@ -25,7 +28,7 @@ class BrandOwnerFixedAssetsDisposalController extends BaseController
         }
 
         return $this->successResponse(
-            BrandOwnerFixedAssetsDisposalListResource::collection($this->service->list())->resolve(),
+            BrandOwnerFixedAssetsDisposalListResource::collection($this->service->list(auth()->user()))->resolve(),
             'Disposal & external transfer requests retrieved successfully',
         );
     }
@@ -37,7 +40,7 @@ class BrandOwnerFixedAssetsDisposalController extends BaseController
         }
 
         try {
-            $item = $this->service->find($id);
+            $item = $this->service->find($id, auth()->user());
         } catch (ModelNotFoundException) {
             return $this->notFoundResponse('Disposal request not found');
         }
@@ -46,6 +49,27 @@ class BrandOwnerFixedAssetsDisposalController extends BaseController
             (new BrandOwnerFixedAssetsDisposalDetailsResource($item))->toArray(request()),
             'Disposal request details retrieved successfully',
         );
+    }
+
+    public function evidence(string $id): StreamedResponse
+    {
+        abort_unless($this->isBrandOwner(), 403);
+
+        try {
+            $item = $this->service->find($id, auth()->user());
+        } catch (ModelNotFoundException) {
+            abort(404, 'Disposal request not found');
+        }
+
+        $attachment = $item->visualEvidence ?? $item->documentationPhoto;
+        $path = $attachment?->path;
+        $diskName = FixedAssetMediaService::resolveDisk($path);
+        abort_unless($path && $diskName !== null, 404, 'Evidence not found');
+
+        return Storage::disk($diskName)->response($path, null, [
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function approve(string $id): JsonResponse

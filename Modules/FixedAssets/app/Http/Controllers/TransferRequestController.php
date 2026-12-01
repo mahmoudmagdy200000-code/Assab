@@ -5,9 +5,12 @@ namespace Modules\FixedAssets\Http\Controllers;
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+use Modules\FixedAssets\Services\FixedAssetMediaService;
 use Modules\FixedAssets\Services\TransferDisposalService;
 use Modules\FixedAssets\Transformers\TransferDetailsResource;
 use Modules\FixedAssets\Transformers\TransferRequestListItemResource;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class TransferRequestController extends BaseController
 {
@@ -103,5 +106,23 @@ class TransferRequestController extends BaseController
             ['id' => (string) $item->id, 'status' => $item->status?->value ?? ''],
             'Transfer item rejected by destination',
         );
+    }
+
+    public function evidence(string $requestId): StreamedResponse
+    {
+        /** @var \Modules\BranchManagers\Models\BranchManager $manager */
+        $manager = auth()->user();
+        $item = $this->service->transferDetails($requestId, $manager->branch_id);
+        abort_unless($item !== null, 404, 'Transfer request not found');
+
+        $attachment = $item->documentationPhoto ?? $item->visualEvidence;
+        $path = $attachment?->path;
+        $diskName = FixedAssetMediaService::resolveDisk($path);
+        abort_unless($path && $diskName !== null, 404, 'Evidence not found');
+
+        return Storage::disk($diskName)->response($path, null, [
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 }

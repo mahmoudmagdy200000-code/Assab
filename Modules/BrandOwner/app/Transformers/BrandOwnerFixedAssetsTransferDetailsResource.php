@@ -30,7 +30,7 @@ class BrandOwnerFixedAssetsTransferDetailsResource extends JsonResource
             'submitted_on' => $req?->created_at?->toIso8601String() ?? '',
             'cancellation' => $i->cancellation,
             'asset' => [
-                'image_url' => $asset?->image ? asset('storage/'.$asset->image) : '',
+                'image_url' => $asset?->image ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($asset->image) : '',
                 'name' => (string) ($asset?->name ?? ''),
                 'code' => (string) ($asset?->code ?? ''),
                 'condition' => FixedAssetsCondition::fromAny($asset?->status?->value)->value,

@@ -30,6 +30,15 @@ class AssetZone extends Model
         return $this->belongsTo(Branch::class, 'branch_id');
     }
 
+    public function hasAssetReferences(): bool
+    {
+        return $this->assets()->withTrashed()->exists()
+            || ReceiveItem::query()->where('assigned_zone_id', $this->id)->exists()
+            || HandoverItem::query()->where('zone_id', $this->id)->exists()
+            || HandoverZoneApproval::query()->where('zone_id', $this->id)->exists()
+            || ReviewAuditRequest::withTrashed()->where('zone_id', $this->id)->exists();
+    }
+
     public function assets(): HasMany
     {
         return $this->hasMany(FixedAsset::class, 'zone_id');

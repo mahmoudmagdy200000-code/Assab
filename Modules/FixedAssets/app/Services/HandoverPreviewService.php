@@ -57,7 +57,7 @@ class HandoverPreviewService
                 'assetId' => (string) $item->asset_id,
                 'assetName' => (string) $item->asset_name_snapshot,
                 'assetCode' => (string) $item->asset_code_snapshot,
-                'assetImageUrl' => $item->asset_image_snapshot ? asset('storage/'.$item->asset_image_snapshot) : '',
+                'assetImageUrl' => $item->asset_image_snapshot ? FixedAssetMediaService::signedUrl($item->asset_image_snapshot) : '',
                 'zoneName' => (string) ($item->zone_name_snapshot ?? ''),
                 'typeName' => (string) ($item->asset_type_name_snapshot ?? ''),
                 'value' => (float) $item->value_snapshot,

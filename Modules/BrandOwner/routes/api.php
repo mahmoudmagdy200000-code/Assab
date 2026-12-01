@@ -230,6 +230,11 @@ Route::prefix('brand-owner/fixed-assets/requests')
     ->middleware(['auth:sanctum', 'brand.owner'])
     ->name('api.brand-owner.fixed-assets.requests.')
     ->group(function () {
+        Route::post('{source}/{id}/incident-decision', [\Modules\BrandOwner\Http\Controllers\BrandOwnerFixedAssetIncidentController::class, 'decide'])
+            ->whereIn('source', ['modification', 'handover-reports'])->whereUuid('id');
+        Route::get('{source}/{id}/evidence', [\Modules\BrandOwner\Http\Controllers\BrandOwnerFixedAssetIncidentController::class, 'evidence'])
+            ->whereIn('source', ['modification', 'handover-reports'])->whereUuid('id')->name('evidence');
+
         // Modification
         Route::get('modification', [BrandOwnerFixedAssetsModificationController::class, 'index']);
         Route::get('modification/{id}', [BrandOwnerFixedAssetsModificationController::class, 'show'])
@@ -251,6 +256,8 @@ Route::prefix('brand-owner/fixed-assets/requests')
         // Disposal & external transfer
         Route::get('disposal-and-external-transfer', [BrandOwnerFixedAssetsDisposalController::class, 'index']);
         Route::get('disposal-and-external-transfer/{id}', [BrandOwnerFixedAssetsDisposalController::class, 'show'])
+            ->where('id', '[0-9a-f-]{36}');
+        Route::get('disposal-and-external-transfer/{id}/evidence', [BrandOwnerFixedAssetsDisposalController::class, 'evidence'])
             ->where('id', '[0-9a-f-]{36}');
         Route::post('disposal-and-external-transfer/{id}/approve', [BrandOwnerFixedAssetsDisposalController::class, 'approve'])
             ->where('id', '[0-9a-f-]{36}');
@@ -302,6 +309,10 @@ Route::prefix('brand-owner')
             ->name('asset-overview.branch');
         Route::post('asset-overview/export', [BrandOwnerAssetOverviewController::class, 'export'])
             ->name('asset-overview.export');
+        Route::get('asset-overview/branch/{branchId}/export/{file}', [BrandOwnerAssetOverviewController::class, 'downloadExport'])
+            ->whereUuid('branchId')
+            ->where('file', '[A-Za-z0-9._-]+')
+            ->name('asset-overview.export.download');
 
         Route::get('control-panel', [BrandOwnerControlPanelController::class, 'index'])
             ->name('control-panel');

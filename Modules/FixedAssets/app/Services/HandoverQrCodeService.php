@@ -30,7 +30,7 @@ class HandoverQrCodeService
         $result = (new PngWriter)->write($qrCode);
 
         $path = "fixed-assets/handover-qr/{$handoverId}.png";
-        Storage::disk('public')->put($path, $result->getString());
+        Storage::disk('local')->put($path, $result->getString());
 
         return $path;
     }
@@ -41,6 +41,6 @@ class HandoverQrCodeService
             return '';
         }
 
-        return asset('storage/'.$path);
+        return FixedAssetMediaService::signedUrl($path);
     }
 }

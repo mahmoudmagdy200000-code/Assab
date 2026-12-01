@@ -32,7 +32,7 @@ class BrandOwnerFixedAssetsReviewAuditDetailsResource extends JsonResource
                 'audit_date' => $r->audit_date?->toDateString() ?? '',
             ],
             'asset' => [
-                'image_url' => (string) ($r->image_url ?? ''),
+                'image_url' => $r->image_url ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($r->image_url) : '',
                 'name' => (string) ($r->asset_name_snapshot ?? ''),
                 'code' => (string) ($r->asset_code_snapshot ?? ''),
                 'type' => (string) ($r->asset_type_snapshot ?? ''),

@@ -5,6 +5,7 @@ use Modules\FixedAssets\Http\Controllers\AssetController;
 use Modules\FixedAssets\Http\Controllers\AssetHistoryController;
 use Modules\FixedAssets\Http\Controllers\AssetSearchController;
 use Modules\FixedAssets\Http\Controllers\DisposalRequestController;
+use Modules\FixedAssets\Http\Controllers\FixedAssetMediaController;
 use Modules\FixedAssets\Http\Controllers\HandoverController;
 use Modules\FixedAssets\Http\Controllers\HandoverIncludedZonesController;
 use Modules\FixedAssets\Http\Controllers\HandoverSessionController;
@@ -24,6 +25,11 @@ use Modules\FixedAssets\Http\Controllers\TransferRequestController;
 | Auth: Bearer token (Sanctum) + branch.manager middleware
 */
 
+Route::middleware('signed')
+    ->get('v1/fixed-assets/media/{token}', [FixedAssetMediaController::class, 'show'])
+    ->where('token', '[A-Za-z0-9\-_]+')
+    ->name('fixed-assets.media');
+
 Route::middleware(['auth:sanctum', 'branch.manager'])
     ->prefix('v1/branch-manager/fixed-assets')
     ->name('branch-manager.fixed-assets.')
@@ -33,6 +39,11 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('overview');
 
         Route::get('zones', [ReferenceDataController::class, 'zones'])->name('zones');
+        Route::post('zones', [ReferenceDataController::class, 'storeZone'])->name('zones.store');
+        Route::patch('zones/{zoneId}', [ReferenceDataController::class, 'renameZone'])
+            ->whereUuid('zoneId')->name('zones.update');
+        Route::delete('zones/{zoneId}', [ReferenceDataController::class, 'deleteZone'])
+            ->whereUuid('zoneId')->name('zones.destroy');
         Route::get('types', [ReferenceDataController::class, 'types'])->name('types');
         Route::get('employees', [ReferenceDataController::class, 'employees'])->name('employees');
         Route::get('branches', [ReferenceDataController::class, 'branches'])->name('branches');
@@ -42,9 +53,12 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
         // — literal route, declared before the assets/{assetId} wildcard.
         Route::get('register', [\Modules\FixedAssets\Http\Controllers\AssetRegisterController::class, 'index'])
             ->name('register');
+        Route::post('register', [\Modules\FixedAssets\Http\Controllers\AssetRegisterController::class, 'store'])
+            ->name('register.store');
 
         Route::get('assets/{assetId}', [AssetController::class, 'show'])
             ->name('assets.show');
+        Route::get('assets/{assetId}/incidents', [ModificationRequestController::class, 'incidents'])->whereUuid('assetId');
         Route::match(['patch', 'post'], 'assets/{assetId}/settings', [AssetController::class, 'updateSettings'])
             ->name('assets.update-settings');
 
@@ -52,6 +66,9 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('assets.history.show');
         Route::post('assets/{assetId}/history/report', [AssetHistoryController::class, 'generateReport'])
             ->name('assets.history.report');
+        Route::get('assets/{assetId}/history/reports/{reportId}/download', [AssetHistoryController::class, 'downloadReport'])
+            ->whereUuid(['assetId', 'reportId'])
+            ->name('assets.history.report.download');
 
         Route::post('assets/search', [AssetSearchController::class, 'search'])
             ->name('assets.search');
@@ -76,11 +93,15 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('requests.modifications.store');
         Route::get('requests/modifications/{requestId}', [ModificationRequestController::class, 'show'])
             ->name('requests.modifications.show');
+        Route::get('requests/modifications/{requestId}/evidence', [ModificationRequestController::class, 'evidence'])->whereUuid('requestId');
 
         Route::get('requests/transfers', [TransferRequestController::class, 'index'])
             ->name('requests.transfers.index');
         Route::get('requests/transfers/{requestId}', [TransferRequestController::class, 'show'])
             ->name('requests.transfers.show');
+        Route::get('requests/transfers/{requestId}/evidence', [TransferRequestController::class, 'evidence'])
+            ->whereUuid('requestId')
+            ->name('requests.transfers.evidence');
         Route::post('requests/transfers/{requestId}/approve', [TransferRequestController::class, 'approve'])
             ->name('requests.transfers.approve');
 
@@ -93,6 +114,9 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
             ->name('requests.disposals.index');
         Route::get('requests/disposals/{requestId}', [DisposalRequestController::class, 'show'])
             ->name('requests.disposals.show');
+        Route::get('requests/disposals/{requestId}/evidence', [DisposalRequestController::class, 'evidence'])
+            ->whereUuid('requestId')
+            ->name('requests.disposals.evidence');
 
         Route::get('requests/handovers', [HandoverController::class, 'index'])
             ->name('requests.handovers.index');
@@ -123,6 +147,8 @@ Route::middleware(['auth:sanctum', 'branch.manager'])
                         ->name('sessions.approve-zone');
                     Route::post('approve-all', [HandoverSessionController::class, 'approveAll'])
                         ->name('sessions.approve-all');
+                    Route::get('items/{itemId}/evidence', [HandoverSessionController::class, 'evidence'])
+                        ->whereUuid(['sessionId', 'itemId']);
 
                     Route::get('signature', [HandoverSignatureController::class, 'state'])
                         ->name('sessions.signature.state');

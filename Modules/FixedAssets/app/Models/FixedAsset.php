@@ -19,6 +19,7 @@ class FixedAsset extends Model
     protected $table = 'fixed_assets';
 
     protected $fillable = [
+        'asab_asset_id',
         'name',
         'code',
         'image',

@@ -17,12 +17,13 @@ class ModificationRequestService
     public function __construct(
         private readonly AttachmentService $attachmentService,
         private readonly TimelineService $timelineService,
+        private readonly FixedAssetIncidentService $incidents,
     ) {}
 
     public function paginate(string $branchId, int $page = 1, int $perPage = 15): LengthAwarePaginator
     {
         return ModificationRequest::query()
-            ->with(['asset:id,name'])
+            ->with(['asset:id,name', 'incident'])
             ->where('branch_id', $branchId)
             ->orderByDesc('created_at')
             ->paginate(perPage: $perPage, page: $page);
@@ -34,7 +35,15 @@ class ModificationRequestService
             $asset = FixedAsset::query()
                 ->where('id', $payload['asset_id'])
                 ->where('branch_id', $manager->branch_id)
+                ->lockForUpdate()
                 ->firstOrFail();
+
+            $incident = isset($payload['incident_kind'])
+                ? $this->incidents->report(
+                    $asset, $manager, $payload['incident_kind'], $payload['reason'],
+                    $payload['incident_id'] ?? null, $payload['incident_previous_id'] ?? null,
+                )
+                : null;
 
             $request = ModificationRequest::create([
                 'asset_id' => $asset->id,
@@ -45,6 +54,7 @@ class ModificationRequestService
                 'reason' => $payload['reason'],
                 'next_action' => $payload['next_action'],
                 'approval_request_owner_note' => $payload['approval_request_owner_note'],
+                'incident_id' => $incident?->id,
             ]);
 
             foreach ((array) ($payload['done_actions'] ?? []) as $action) {
@@ -54,7 +64,7 @@ class ModificationRequestService
                 ]);
             }
 
-            $this->attachmentService->store($attachment, 'modification_doc', $request, $manager);
+            $this->attachmentService->store($attachment, 'modification_doc', $request, $manager, 'local');
 
             $this->timelineService->log(
                 $request,
@@ -76,6 +86,7 @@ class ModificationRequestService
                 'asset.assignedTo',
                 'doneActions',
                 'attachment',
+                'incident.timelines',
                 'timelines' => fn ($q) => $q->orderBy('occurred_at'),
             ])
             ->where('id', $requestId)

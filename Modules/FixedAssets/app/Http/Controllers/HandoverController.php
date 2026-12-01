@@ -6,7 +6,6 @@ use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\FixedAssets\Http\Requests\StartHandoverRequest;
-use Modules\FixedAssets\Models\Handover;
 use Modules\FixedAssets\Services\HandoverDetailsService;
 use Modules\FixedAssets\Services\HandoverService;
 use Modules\FixedAssets\Transformers\HandoverRequestListItemResource;
@@ -75,8 +74,7 @@ class HandoverController extends BaseController
 
     public function show(string $handoverId): JsonResponse
     {
-        /** @var Handover $handover */
-        $handover = Handover::query()->findOrFail($handoverId);
+        $handover = $this->handoverService->findForParticipant($handoverId, auth()->user());
 
         return $this->successResponse(
             $this->detailsService->payload($handover),

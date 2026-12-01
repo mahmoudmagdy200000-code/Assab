@@ -15,7 +15,9 @@ class ModificationRequestListItemResource extends JsonResource
         return [
             'id' => (string) $r->id,
             'asset_name' => (string) ($r->asset?->name ?? ''),
-            'status' => $r->status?->value ?? '',
+            'status' => $r->reviewStatus(),
+            'condition_status' => $r->status?->value ?? 'pending',
+            'incident_decision' => $r->incident?->decision,
         ];
     }
 }

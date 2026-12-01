@@ -27,12 +27,16 @@ class TransferDisposalItem extends Model
         'bo_decided_at',
         'rejection_reason',
         'cancellation',
+        'received_at',
+        'received_by_id',
+        'received_branch_id',
     ];
 
     protected $casts = [
         'status' => \Modules\FixedAssets\Enums\RequestStatus::class,
         'dest_decided_at' => 'datetime',
         'bo_decided_at' => 'datetime',
+        'received_at' => 'datetime',
         'cancellation' => 'array',
     ];
 

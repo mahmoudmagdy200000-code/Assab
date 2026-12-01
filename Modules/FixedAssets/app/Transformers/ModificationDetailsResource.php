@@ -15,7 +15,10 @@ class ModificationDetailsResource extends JsonResource
         $attachment = $r->attachment;
 
         return [
-            'status' => $r->status?->value ?? '',
+            'status' => $r->reviewStatus(),
+            'condition_status' => $r->status?->value ?? 'pending',
+            'incident_id' => $r->incident_id,
+            'incident' => $r->incident ? (new FixedAssetIncidentResource($r->incident))->resolve() : null,
             'asset_details' => $r->asset
                 ? (new AssetSearchItemResource($r->asset))->toArray($request)
                 : null,
@@ -23,7 +26,9 @@ class ModificationDetailsResource extends JsonResource
                 'new_status' => $r->new_status?->value ?? '',
                 'reason' => (string) $r->reason,
                 'attachment' => $attachment
-                    ? (new AttachmentResource($attachment))->toArray($request)
+                    ? array_replace((new AttachmentResource($attachment))->toArray($request), [
+                        'url' => url("api/v1/branch-manager/fixed-assets/requests/modifications/{$r->id}/evidence"),
+                    ])
                     : null,
             ],
             'required_actions' => [
@@ -31,7 +36,8 @@ class ModificationDetailsResource extends JsonResource
                 'next_action' => $r->next_action?->value ?? '',
                 'approval_request_owner_note' => (string) $r->approval_request_owner_note,
             ],
-            'timelines' => TimelineItemResource::collection($r->timelines)->resolve($request),
+            'timelines' => TimelineItemResource::collection($r->timelines
+                ->concat($r->incident?->timelines ?? [])->unique('id')->sortBy('occurred_at')->values())->resolve($request),
         ];
     }
 }

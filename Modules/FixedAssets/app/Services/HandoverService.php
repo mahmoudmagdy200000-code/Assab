@@ -31,6 +31,7 @@ class HandoverService
         private readonly HandoverRecipientResolver $recipientResolver,
         private readonly HandoverBroadcastService $broadcaster,
         private readonly TimelineService $timeline,
+        private readonly FixedAssetIncidentService $incidents,
     ) {}
 
     public function paginateRequestsForManager(
@@ -38,19 +39,8 @@ class HandoverService
         int $page = 1,
         int $perPage = 15,
     ): LengthAwarePaginator {
-        $managerId = (string) $manager->id;
-        $managerMorph = $manager->getMorphClass();
-        $branchId = (string) $manager->branch_id;
-
         return Handover::query()
-            ->where('branch_id', $branchId)
-            ->where(function ($q) use ($managerId, $managerMorph) {
-                $q->where('sender_id', $managerId)
-                    ->orWhere(function ($q2) use ($managerId, $managerMorph) {
-                        $q2->where('recipient_type', $managerMorph)
-                            ->where('recipient_id', $managerId);
-                    });
-            })
+            ->forManager($manager)
             ->orderByDesc('created_at')
             ->paginate(perPage: $perPage, page: $page);
     }
@@ -81,22 +71,24 @@ class HandoverService
             throw new RuntimeException('Recipient employee not found in this branch.');
         }
 
-        $assets = FixedAsset::query()
-            ->with(['zone', 'assetType'])
-            ->whereIn('id', array_values(array_unique($includedAssetIds)))
-            ->where('branch_id', $branchId)
-            ->get();
-
-        if ($assets->count() === 0) {
-            throw new RuntimeException('No valid assets found for this branch.');
-        }
-
         $sendInvitations = array_values(array_intersect(
             HandoverNotificationChannel::values(),
             array_unique($sendInvitations),
         ));
 
-        return DB::transaction(function () use ($sender, $recipient, $branchId, $note, $assets, $sendInvitations) {
+        return DB::transaction(function () use ($sender, $recipient, $branchId, $note, $includedAssetIds, $sendInvitations) {
+            $assets = FixedAsset::query()
+                ->with(['zone', 'assetType'])
+                ->whereIn('id', array_values(array_unique($includedAssetIds)))
+                ->where('branch_id', $branchId)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($assets->isEmpty()) {
+                throw new RuntimeException('No valid assets found for this branch.');
+            }
+
             $handover = Handover::create([
                 'session_code' => $this->generateSessionCode(),
                 'branch_id' => $branchId,
@@ -150,6 +142,14 @@ class HandoverService
             ->findOrFail($handoverId);
     }
 
+    public function findForParticipant(string $handoverId, Model $actor): Handover
+    {
+        $handover = Handover::query()->where('branch_id', $actor->branch_id)->find($handoverId);
+        abort_unless($handover?->hasParticipant($actor), 404);
+
+        return $handover;
+    }
+
     public function joinDetails(Handover $handover): Handover
     {
         return $handover->load(['items', 'sender.branch', 'branch']);
@@ -157,6 +157,7 @@ class HandoverService
 
     public function recordJoin(Handover $handover, BranchManager $actor): void
     {
+        abort_unless($handover->isRecipient($actor), 404);
         $this->timeline->log(
             $handover,
             TimelineEventType::HANDOVER_JOINED,
@@ -172,24 +173,16 @@ class HandoverService
         array $files,
         BranchManager $actor,
     ): Handover {
-        $this->guardCanInspect($handover);
-
         DB::transaction(function () use ($handover, $zoneId, $items, $files, $actor) {
+            $handover = $this->lockForRecipient($handover, $actor);
+            $this->guardCanInspect($handover);
+            $zoneItems = $handover->items()->where('zone_id', $zoneId)->get()->keyBy('asset_id');
+            foreach ($items as $payload) {
+                abort_unless($zoneItems->has((string) ($payload['assetId'] ?? '')), 404);
+            }
+
             foreach ($items as $key => $payload) {
-                $assetId = (string) ($payload['assetId'] ?? '');
-                if ($assetId === '') {
-                    continue;
-                }
-
-                $item = HandoverItem::query()
-                    ->where('handover_id', $handover->id)
-                    ->where('asset_id', $assetId)
-                    ->where('zone_id', $zoneId)
-                    ->first();
-
-                if (! $item) {
-                    continue;
-                }
+                $item = $zoneItems->get((string) $payload['assetId']);
 
                 $inspection = (string) ($payload['recipientInspection'] ?? '');
                 $note = $payload['recipientNote'] ?? null;
@@ -200,8 +193,25 @@ class HandoverService
                 /** @var UploadedFile|null $photo */
                 $photo = $files[$key]['photo'] ?? null;
                 $photoPath = $item->recipient_photo_path;
+                $incidentId = $item->incident_id;
+                if (isset($payload['incidentKind'])) {
+                    $asset = FixedAsset::query()->where('branch_id', $handover->branch_id)
+                        ->lockForUpdate()->findOrFail($item->asset_id);
+                    $link = $payload['incidentId'] ?? $incidentId;
+                    abort_if($incidentId && $link !== $incidentId, 409, 'Handover evidence is already linked to an incident.');
+                    $incidentId = $this->incidents->report(
+                        $asset, $actor, $payload['incidentKind'], $note, $link,
+                        $payload['incidentPreviousId'] ?? null, $handover->sender_id,
+                    )->id;
+                }
+                if ($item->incident_id !== null) {
+                    abort_unless($inspection === $item->recipient_inspection?->value && $note === $item->recipient_note,
+                        409, 'Incident evidence is already recorded.');
+                    continue;
+                }
                 if ($photo instanceof UploadedFile) {
-                    $photoPath = $photo->store('fixed-assets/handover-photos', 'public');
+                    $photoPath = $photo->store(HandoverItem::EVIDENCE_DIRECTORY, 'local');
+                    abort_if($photoPath === false, 500, 'Attachment storage failed.');
                 }
 
                 $item->update([
@@ -210,6 +220,7 @@ class HandoverService
                     'recipient_photo_path' => $photoPath,
                     'new_qty' => $newQty,
                     'inspected_at' => now(),
+                    'incident_id' => $incidentId,
                 ]);
             }
 
@@ -231,15 +242,10 @@ class HandoverService
 
     public function approveAll(Handover $handover, BranchManager $actor): Handover
     {
-        $this->guardCanInspect($handover);
-
-        $zoneIds = HandoverItem::query()
-            ->where('handover_id', $handover->id)
-            ->whereNotNull('zone_id')
-            ->distinct()
-            ->pluck('zone_id');
-
-        DB::transaction(function () use ($handover, $zoneIds, $actor) {
+        DB::transaction(function () use ($handover, $actor) {
+            $handover = $this->lockForRecipient($handover, $actor);
+            $this->guardCanInspect($handover);
+            $zoneIds = $handover->items()->whereNotNull('zone_id')->distinct()->pluck('zone_id');
             $now = now();
 
             HandoverItem::query()
@@ -270,15 +276,11 @@ class HandoverService
 
     public function signReceiver(Handover $handover, Model $actor): HandoverSignature
     {
-        if ($handover->status !== HandoverStatus::PENDING_APPROVAL) {
-            throw new RuntimeException('Recipient has already signed or handover is completed.');
-        }
-
-        if ((string) $handover->recipient_id !== (string) $actor->getKey()) {
-            throw new RuntimeException('Only the assigned recipient may sign as receiver.');
-        }
-
         return DB::transaction(function () use ($handover, $actor) {
+            $handover = $this->lockForRecipient($handover, $actor);
+            if ($handover->status !== HandoverStatus::PENDING_APPROVAL) {
+                throw new RuntimeException('Recipient has already signed or handover is completed.');
+            }
             $signature = HandoverSignature::create([
                 'handover_id' => (string) $handover->id,
                 'role' => HandoverSignatureRole::RECEIVER->value,
@@ -307,15 +309,19 @@ class HandoverService
 
     public function signSender(Handover $handover, BranchManager $actor): HandoverSignature
     {
-        if ($handover->status !== HandoverStatus::PENDING) {
-            throw new RuntimeException('Sender can only sign after the recipient has signed.');
-        }
-
-        if ((string) $actor->id !== (string) $handover->sender_id) {
-            throw new RuntimeException('Only the original sender may sign as sender.');
-        }
-
         return DB::transaction(function () use ($handover, $actor) {
+            $handover = Handover::query()->lockForUpdate()->findOrFail($handover->id);
+            abort_unless($handover->isSender($actor), 404);
+            if ($handover->status !== HandoverStatus::PENDING) {
+                throw new RuntimeException('Sender can only sign after the recipient has signed.');
+            }
+            $existing = HandoverSignature::query()
+                ->where('handover_id', (string) $handover->id)
+                ->where('role', HandoverSignatureRole::SENDER->value)
+                ->first();
+            if ($existing !== null) {
+                return $existing;
+            }
             $signature = HandoverSignature::create([
                 'handover_id' => (string) $handover->id,
                 'role' => HandoverSignatureRole::SENDER->value,
@@ -340,24 +346,16 @@ class HandoverService
 
     public function complete(Handover $handover, Model $actor): Handover
     {
-        if ($handover->status === HandoverStatus::COMPLETED) {
-            return $handover;
-        }
-
-        if ($handover->status !== HandoverStatus::PENDING) {
-            throw new RuntimeException('Handover cannot be completed before both signatures are present.');
-        }
-
-        $signatures = $handover->signatures()->get()->keyBy(fn ($s) => $s->role->value);
-        if (! isset($signatures[HandoverSignatureRole::SENDER->value], $signatures[HandoverSignatureRole::RECEIVER->value])) {
-            throw new RuntimeException('Both sender and recipient must sign before completion.');
-        }
-
-        if ((string) $handover->recipient_id !== (string) $actor->getKey()) {
-            throw new RuntimeException('Only the recipient may complete the handover.');
-        }
-
         return DB::transaction(function () use ($handover, $actor) {
+            $handover = $this->lockForRecipient($handover, $actor);
+            if ($handover->status === HandoverStatus::COMPLETED) {
+                return $handover;
+            }
+            $signatures = $handover->signatures()->get()->keyBy(fn ($s) => $s->role->value);
+            if ($handover->status !== HandoverStatus::PENDING
+                || ! isset($signatures[HandoverSignatureRole::SENDER->value], $signatures[HandoverSignatureRole::RECEIVER->value])) {
+                throw new RuntimeException('Both sender and recipient must sign before completion.');
+            }
             $handover->update([
                 'status' => HandoverStatus::COMPLETED->value,
                 'completed_at' => now(),
@@ -377,6 +375,14 @@ class HandoverService
 
             return $fresh;
         });
+    }
+
+    private function lockForRecipient(Handover $handover, Model $actor): Handover
+    {
+        $locked = Handover::query()->lockForUpdate()->findOrFail($handover->id);
+        abort_unless($locked->isRecipient($actor), 404);
+
+        return $locked;
     }
 
     private function autoCreateMajorDiscrepancies(Handover $handover): void
@@ -402,6 +408,7 @@ class HandoverService
                 'branch_id' => (string) $handover->branch_id,
                 'status' => RequestStatus::PENDING->value,
                 'employee_responsible' => null,
+                'incident_id' => $item->incident_id,
             ]);
         }
     }

@@ -11,6 +11,7 @@ use Modules\Admin\Models\Employee;
 use Modules\Admin\Models\EmployeeMovement;
 use Modules\Admin\Models\EmployeeSettlementRequest;
 use Modules\Admin\Support\EmployeeMovementCategory as Cat;
+use Modules\FixedAssets\Models\FixedAssetIncident;
 
 /**
  * SRS §7 ACC-7 — the read/write core of the employee account ledger: signed
@@ -22,6 +23,32 @@ use Modules\Admin\Support\EmployeeMovementCategory as Cat;
  */
 class EmployeeLedgerService
 {
+    public function postFixedAssetDebt(FixedAssetIncident $incident): EmployeeMovement
+    {
+        if (DB::transactionLevel() === 0 || $incident->decision !== 'charge'
+            || $incident->decided_by_id === null || $incident->decided_at === null
+            || $incident->employee_id === null || $incident->original_value_halalas <= 0) {
+            throw new \LogicException('Fixed asset debt requires a verified charge decision in a transaction.');
+        }
+
+        // Settlement and manual movements lock the same employee before posting.
+        Employee::withoutGlobalScope('tenant')
+            ->where('company_id', $incident->company_id)
+            ->lockForUpdate()
+            ->findOrFail($incident->employee_id);
+
+        return EmployeeMovement::create([
+            'employee_id' => $incident->employee_id,
+            'movement_date' => $incident->decided_at,
+            'description' => Str::limit($incident->decision_reason, 255, ''),
+            'movement_type' => 'debit',
+            'category' => 'fixed_asset_debt',
+            'ref' => Cat::makeRef('fixed_asset_debt', $incident->id),
+            'amount' => $incident->original_value_halalas,
+            'fixed_asset_incident_id' => $incident->id,
+        ]);
+    }
+
     /**
      * Signed standing balance (all-time) for many employees in one query.
      * CASE-WHEN aggregation is identical on MySQL and SQLite.
@@ -101,10 +128,10 @@ class EmployeeLedgerService
         foreach ($asc as $m) {
             $running += $m->movement_type === 'credit' ? (int) $m->amount : -(int) $m->amount;
 
-            $isShortage = $m->category === 'cash_variance'
+            $isShortage = $m->category !== 'fixed_asset_debt' && ($m->category === 'cash_variance'
                 || str_contains((string) $m->description, 'فرق كاش')
                 || ! empty($m->lineage_key)
-                || ! empty($m->posting_id);
+                || ! empty($m->posting_id));
 
             $reviewStatus = null;
             if ($isShortage) {
@@ -138,6 +165,7 @@ class EmployeeLedgerService
                 'runningBalanceHalalas' => $running,
                 'reviewStatus' => $reviewStatus,
                 'lineageKey' => $m->lineage_key ?? null,
+                'fixedAssetIncidentId' => $m->fixed_asset_incident_id,
             ];
         }
         $closing = $running;
@@ -174,6 +202,7 @@ class EmployeeLedgerService
             'autoDeductFromSalary' => $current < 0,
             'hasDebitBalance' => $current < 0,
             'settlementStatus' => $settlementStatus,
+            'settlementId' => $pendingSettlement?->id,
             'totalCredit' => (int) (clone $windowed)->where('movement_type', 'credit')->sum('amount'),
             'totalDebit' => (int) (clone $windowed)->where('movement_type', 'debit')->sum('amount'),
             'movementCount' => $total,

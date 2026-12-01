@@ -11,6 +11,8 @@ class HandoverItem extends Model
 {
     use HasUuids;
 
+    public const EVIDENCE_DIRECTORY = 'fixed-assets/handover-evidence';
+
     protected $table = 'fixed_asset_handover_items';
 
     protected $fillable = [
@@ -32,6 +34,7 @@ class HandoverItem extends Model
         'inspected_at',
         'is_deducted',
         'deduction',
+        'incident_id',
     ];
 
     protected $casts = [
@@ -44,6 +47,13 @@ class HandoverItem extends Model
         'is_deducted' => 'boolean',
         'deduction' => 'array',
     ];
+
+    public function evidenceDisk(): string
+    {
+        return $this->incident_id || str_starts_with($this->recipient_photo_path ?? '', self::EVIDENCE_DIRECTORY.'/')
+            ? 'local'
+            : 'public';
+    }
 
     public function handover(): BelongsTo
     {

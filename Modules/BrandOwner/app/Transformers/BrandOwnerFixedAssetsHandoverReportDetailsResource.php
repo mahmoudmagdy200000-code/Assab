@@ -5,6 +5,7 @@ namespace Modules\BrandOwner\Transformers;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Modules\FixedAssets\Enums\HandoverSignatureRole;
 use Modules\FixedAssets\Models\MajorDiscrepancyRequest;
+use Modules\FixedAssets\Transformers\FixedAssetIncidentResource;
 use Modules\FixedAssets\Transformers\TimelineItemResource;
 
 class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
@@ -35,16 +36,21 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
 
             return [
                 'image_url' => $hi?->asset_image_snapshot
-                    ? asset('storage/'.$hi->asset_image_snapshot)
+                    ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($hi->asset_image_snapshot)
                     : '',
                 'name' => (string) ($hi?->asset_name_snapshot ?? ''),
+                'id' => (string) $m->id,
+                'status' => $m->reviewStatus(),
+                'decision_reason' => $m->reviewReason(),
+                'employee_responsible' => $m->incident?->employee_name ?? $m->employee_responsible,
+                'incident' => $m->incident ? (new FixedAssetIncidentResource($m->incident))->resolve() : null,
                 'subtitle' => (string) ($hi?->asset_type_name_snapshot ?? ''),
                 'affected_value' => $hi?->value_snapshot !== null
                     ? (string) $hi->value_snapshot
                     : '-',
                 'evidence_caption' => (string) ($hi?->recipient_note ?? ''),
                 'evidence_image_url' => $hi?->recipient_photo_path
-                    ? asset('storage/'.$hi->recipient_photo_path)
+                    ? url("api/brand-owner/fixed-assets/requests/handover-reports/{$m->id}/evidence")
                     : '',
             ];
         })->values()->all();
@@ -61,7 +67,8 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
 
         return [
             'id' => (string) $r->id,
-            'status' => $r->status?->value ?? 'pending',
+            'incident' => $r->incident ? (new FixedAssetIncidentResource($r->incident))->resolve() : null,
+            'status' => MajorDiscrepancyRequest::groupReviewStatus($rejectedRequests),
             'route_details' => [
                 'request_id' => (string) ($handover?->id ?? ''),
                 'session_code' => (string) ($handover?->session_code ?? ''),
@@ -82,7 +89,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                     'signed_at' => $sender?->signed_at?->toIso8601String() ?? '',
                     'note' => '',
                     'image_url' => $sender?->signature_image_path
-                        ? asset('storage/'.$sender->signature_image_path)
+                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($sender->signature_image_path)
                         : '',
                 ],
                 'receiver' => [
@@ -91,7 +98,7 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                     'signed_at' => $receiver?->signed_at?->toIso8601String() ?? '',
                     'note' => '',
                     'image_url' => $receiver?->signature_image_path
-                        ? asset('storage/'.$receiver->signature_image_path)
+                        ? \Modules\FixedAssets\Services\FixedAssetMediaService::displayUrl($receiver->signature_image_path)
                         : '',
                 ],
             ],
@@ -100,15 +107,17 @@ class BrandOwnerFixedAssetsHandoverReportDetailsResource extends JsonResource
                 'impact_ratio' => $impactRatio,
                 'employee_record' => (string) ($r->employee_responsible ?? ''),
             ],
-            'employee_responsible' => (string) ($r->employee_responsible ?? ''),
-            'warning_note' => (string) ($r->warning_note ?? ''),
+            'employee_responsible' => (string) ($r->incident?->employee_name ?? $r->employee_responsible ?? ''),
+            'warning_note' => (string) ($r->incident?->decision_reason ?? $r->warning_note ?? ''),
             'salary_deduction_amount' => $r->salary_deduction_amount !== null
                 ? (string) $r->salary_deduction_amount
                 : '',
             'salary_deduction_reason' => (string) ($r->salary_deduction_reason ?? ''),
-            'approved_on' => $r->bo_decided_at?->toIso8601String() ?? '',
+            'approved_on' => ($r->incident?->decided_at ?? $r->bo_decided_at)?->toIso8601String() ?? '',
             'cancellation' => $r->cancellation,
-            'timelines' => TimelineItemResource::collection($r->timelines ?? collect())->resolve(),
+            'timelines' => TimelineItemResource::collection($rejectedRequests
+                ->flatMap(fn (MajorDiscrepancyRequest $item) => $item->timelines->concat($item->incident?->timelines ?? []))
+                ->unique('id')->sortBy('occurred_at')->values())->resolve(),
         ];
     }
 }

@@ -9,10 +9,11 @@ use Modules\FixedAssets\Models\Attachment;
 
 class AttachmentService
 {
-    public function store(UploadedFile $file, string $kind, Model $attachable, ?BranchManager $uploader = null): Attachment
+    public function store(UploadedFile $file, string $kind, Model $attachable, ?BranchManager $uploader = null, string $disk = 'local'): Attachment
     {
         $directory = "fixed-assets/{$kind}";
-        $path = $file->store($directory, 'public');
+        $path = $file->store($directory, $disk);
+        abort_if($path === false, 500, 'Attachment storage failed.');
 
         return Attachment::create([
             'attachable_type' => $attachable->getMorphClass(),
@@ -33,7 +34,7 @@ class AttachmentService
             return '';
         }
 
-        return asset('storage/'.$attachment->path);
+        return FixedAssetMediaService::displayUrl($attachment->path);
     }
 
     public function urlFromPath(?string $path): string
@@ -42,6 +43,6 @@ class AttachmentService
             return '';
         }
 
-        return asset('storage/'.$path);
+        return FixedAssetMediaService::displayUrl($path);
     }
 }
