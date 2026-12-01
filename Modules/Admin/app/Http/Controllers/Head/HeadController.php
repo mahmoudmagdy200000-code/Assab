@@ -433,7 +433,7 @@ class HeadController extends AsabController
             'branchName' => $branch['name'] ?? null,
             'moduleKey' => $op->module_key,
             'workflowKind' => app(\Modules\Admin\Services\OperationWorkflowClassifier::class)->classify($op),
-            'reportReview' => $op->payload['pkg6Review'] ?? null,
+            'reportReview' => app(\Modules\Shift\Services\ShiftReportReviewService::class)->presentOperationReportReview($op),
             'moduleLabel' => self::moduleLabel($op->module_key, 'ar'),
             'amount' => $op->amount,
             'amountHalalas' => $op->amount,

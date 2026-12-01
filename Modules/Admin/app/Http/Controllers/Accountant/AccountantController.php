@@ -500,7 +500,7 @@ class AccountantController extends AsabController
             'moduleKey' => $op->module_key,
             'workflowKind' => $op->module_key === 'sales'
                 ? app(\Modules\Admin\Services\OperationWorkflowClassifier::class)->classify($op) : null,
-            'reportReview' => $op->payload['pkg6Review'] ?? null,
+            'reportReview' => app(\Modules\Shift\Services\ShiftReportReviewService::class)->presentOperationReportReview($op),
             'amount' => $op->amount,
             // Same integer, named for its unit. `amount` alone is ambiguous, and
             // the dashboard reads `amountHalalas` when present and otherwise

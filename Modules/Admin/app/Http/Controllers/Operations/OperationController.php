@@ -165,6 +165,9 @@ class OperationController extends AsabController
                 }
 
                 if (is_array($data['payload'])) {
+                    if ($data['reportReview'] !== null || array_key_exists('pkg6Review', $data['payload'])) {
+                        $data['payload']['pkg6Review'] = $data['reportReview'];
+                    }
                     $data['payload']['reportRevision'] = $reportRevision;
                     $data['payload']['allocationVersion'] = $allocationVersion;
                     $data['payload']['liability'] = $liability;
@@ -669,7 +672,7 @@ class OperationController extends AsabController
             'originLabelAr' => $origin['labelAr'],
             'originIcon' => $origin['icon'],
             'attachmentCount' => $op->attachment_count,
-            'reportReview' => $op->payload['pkg6Review'] ?? null,
+            'reportReview' => app(ShiftReportReviewService::class)->presentOperationReportReview($op),
             'status' => $op->status,
             'statusLabelAr' => $status['labelAr'],
             'statusLabelShortAr' => $status['labelShortAr'],

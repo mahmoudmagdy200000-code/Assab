@@ -38,6 +38,288 @@ class ShiftReportReviewService
     }
 
     /**
+     * Read-only fail-closed presentation of `reportReview` for operations lists and details.
+     * Preserves non-pending states (`approved`/`head_review`, `rejected`/`manager_returned`,
+     * `final-approved`), `head_returned` return flow, unknown explicit phases, and non-shift
+     * operations. Whenever stored phase is `null` or `accountant_review` on a pending cashier
+     * shift, re-runs full readiness checks and clears `phase` to `null` if any invariant fails.
+     */
+    public function presentOperationReportReview(Operation $operation): ?array
+    {
+        $stored = $operation->payload['pkg6Review'] ?? null;
+        if ($operation->module_key !== 'shifts'
+            || $operation->status !== Operation::STATUS_PENDING
+            || $operation->corrective_ref_id !== null) {
+            return is_array($stored) ? $stored : null;
+        }
+
+        $storedPhase = is_array($stored) ? ($stored['phase'] ?? null) : null;
+        if (is_string($storedPhase) && $storedPhase !== 'accountant_review') {
+            return $stored;
+        }
+
+        try {
+            $projected = $this->resolveAccountantReviewProjection($operation, lock: false);
+        } catch (\Throwable) {
+            $projected = null;
+        }
+
+        if ($projected !== null) {
+            if ($projected['submitted_day_revision_id'] === null
+                && is_array($stored)
+                && isset($stored['submitted_day_revision_id'])) {
+                $projected['submitted_day_revision_id'] = $stored['submitted_day_revision_id'];
+            }
+
+            return array_merge(is_array($stored) ? $stored : [], $projected);
+        }
+
+        return is_array($stored) ? array_merge($stored, ['phase' => null]) : null;
+    }
+
+    /**
+     * Evaluate whether a pending member cashier shift operation satisfies every
+     * readiness invariant required to initialize or present `accountant_review`.
+     */
+    public function resolveAccountantReviewProjection(Operation $operation, bool $lock = false): ?array
+    {
+        if ($operation->module_key !== 'shifts'
+            || $operation->status !== Operation::STATUS_PENDING
+            || $operation->corrective_ref_id !== null) {
+            return null;
+        }
+
+        try {
+            $sourceId = $this->cashierSource($operation, current: $lock);
+        } catch (\Throwable) {
+            return null;
+        }
+        if ($sourceId === null) {
+            return null;
+        }
+
+        $source = CashierShift::withoutEagerLoads()
+            ->whereKey($sourceId)
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+        if (! $source || ! in_array($source->getRawOriginal('status'), ['completed', 'reassigned'], true)) {
+            return null;
+        }
+
+        $branch = DB::table('shifts')->join('branches', 'branches.id', '=', 'shifts.branch_id')
+            ->where('shifts.id', $source->shift_id)
+            ->first(['branches.id', 'branches.asab_company_id']);
+        if (! $branch
+            || $branch->asab_company_id === null
+            || (string) $branch->id !== (string) $operation->branch_id
+            || (string) $branch->asab_company_id !== (string) $operation->company_id) {
+            return null;
+        }
+
+        $adminIds = DB::table('asab_shifts')
+            ->where('legacy_shift_id', $sourceId)
+            ->where('role', 'cashier')
+            ->pluck('id');
+        if ($adminIds->isEmpty()) {
+            return null;
+        }
+
+        $matchingOps = Operation::query()
+            ->where('module_key', 'shifts')
+            ->whereNull('corrective_ref_id')
+            ->where(fn ($query) => $query
+                ->whereIn('payload->shiftId', $adminIds)
+                ->orWhereIn('source_id', $adminIds)
+                ->orWhere('payload->legacyShiftId', $sourceId))
+            ->when($lock, fn ($query) => $query->orderBy('id')->lockForUpdate())
+            ->get(['id', 'status']);
+        if ($matchingOps->count() !== 1 || (string) $matchingOps->first()->id !== (string) $operation->id) {
+            return null;
+        }
+
+        $finalShiftExists = DB::table('asab_operations')
+            ->where('module_key', 'shifts')
+            ->where('status', Operation::STATUS_FINAL)
+            ->where(fn ($query) => $query
+                ->whereIn('source_id', $adminIds)
+                ->orWhereIn('payload->shiftId', $adminIds)
+                ->orWhere('payload->legacyShiftId', $sourceId))
+            ->when($lock, fn ($query) => $query->orderBy('id')->lockForUpdate())
+            ->exists();
+        if ($finalShiftExists) {
+            return null;
+        }
+
+        $locks = DB::table('shift_liability_daily_locks')
+            ->where('cashier_shift_id', $sourceId)
+            ->whereNull('released_at')
+            ->whereNull('superseded_at')
+            ->orderBy('id')
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->get();
+        if ($locks->count() !== 1) {
+            return null;
+        }
+
+        $membership = $locks->first();
+        $finalDayExists = DB::table('asab_operations')
+            ->where('module_key', 'sales')
+            ->where('origin', 'mobile')
+            ->where('status', Operation::STATUS_FINAL)
+            ->where('payload->managerShiftId', $membership->branch_manager_shift_id)
+            ->when($lock, fn ($query) => $query->orderBy('id')->lockForUpdate())
+            ->exists();
+        if ($finalDayExists) {
+            return null;
+        }
+
+        $day = BranchManagerShift::withoutEagerLoads()
+            ->whereKey($membership->branch_manager_shift_id)
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+        if (! $day || ! $day->daily_report_submitted || (string) $day->branch_id !== (string) $branch->id) {
+            return null;
+        }
+
+        $aggregate = DB::table('shift_report_aggregates')
+            ->where('source_type', 'cashier_shift')
+            ->where('source_id', $source->id)
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+        if (! $aggregate || ! empty($aggregate->fresh_count_required)) {
+            return null;
+        }
+
+        $revision = app(ShiftReportRevisionService::class)->currentCashierRevision($source);
+        $count = app(ShiftCashCountService::class)->currentFor($sourceId);
+        if (! $revision || ! $count) {
+            return null;
+        }
+
+        $evidence = trim((string) ($count->evidence_revision_id ?? $count->counted_revision_id));
+        if ($evidence === '') {
+            return null;
+        }
+
+        foreach (['total_sales' => 'gross_halalas', 'card_payments' => 'cards_halalas'] as $field => $countField) {
+            if (\App\Support\ShiftFinancialCalculator::storedSarToHalalas($source->$field ?? '0.00') !== (int) $count->$countField) {
+                return null;
+            }
+        }
+
+        $admin = AdminShift::query()
+            ->whereKey($operation->payload['shiftId'] ?? $operation->source_id)
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+        if (! $admin || $admin->status === 'closed') {
+            return null;
+        }
+
+        $fields = [
+            'gross_halalas' => ['sales_amount', 'salesHalalas'],
+            'cards_halalas' => [null, 'cardTotalHalalas'],
+            'apps_halalas' => [null, 'aggregatorTotalsHalalas'],
+            'counted_halalas' => ['cash_actual', 'cashActualHalalas'],
+            'expected_halalas' => ['cash_expected', 'cashExpectedHalalas'],
+            'variance_halalas' => ['variance', 'varianceHalalas'],
+        ];
+        foreach ($fields as $countField => [$adminField, $payloadKey]) {
+            if (! array_key_exists($payloadKey, $operation->payload ?? [])
+                || (int) $operation->payload[$payloadKey] !== (int) $count->$countField
+                || ($adminField !== null && (int) $admin->$adminField !== (int) $count->$countField)) {
+                return null;
+            }
+        }
+
+        if ((string) $membership->report_revision !== $evidence) {
+            return null;
+        }
+
+        $activeAllocation = \Modules\Shift\Models\ShiftLiabilityAllocation::query()
+            ->where('cashier_shift_id', $sourceId)
+            ->whereNull('superseded_at')
+            ->orderByDesc('version')
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->first();
+        if ($activeAllocation !== null && (int) $membership->allocation_version !== (int) $activeAllocation->version) {
+            return null;
+        }
+
+        if ((int) $count->variance_halalas < 0) {
+            $latest = \Modules\Shift\Models\ShiftLiabilityAllocation::query()
+                ->where('cashier_shift_id', $sourceId)
+                ->orderByDesc('version')
+                ->when($lock, fn ($query) => $query->lockForUpdate())
+                ->with('shares')
+                ->first();
+            if ($latest === null
+                || $latest->superseded_at !== null
+                || (int) $membership->allocation_version !== (int) $latest->version
+                || (int) $latest->variance_halalas !== (int) $count->variance_halalas
+                || (string) $latest->branch_id !== (string) $branch->id
+                || (string) $latest->company_id !== (string) $branch->asab_company_id
+                || ! $this->matchesAllocationEvidenceRevision($latest, $sourceId, $evidence)) {
+                return null;
+            }
+
+            try {
+                \Modules\Shift\Liability\AllocationRules::validate(
+                    (int) $latest->variance_halalas,
+                    $latest->shares->map(fn ($share) => [
+                        'type' => $share->responsible_type,
+                        'id' => $share->responsible_id,
+                        'amount' => $share->amount_halalas,
+                    ])->all(),
+                );
+                $actors = app(\Modules\Shift\Liability\ResponsibleActorResolver::class);
+                foreach ($latest->shares as $share) {
+                    $actors->resolve($share->responsible_type, $share->responsible_id, $latest->company_id, $latest->branch_id);
+                }
+            } catch (\Throwable) {
+                return null;
+            }
+
+            if ($latest->manager_approval_status !== 'approved') {
+                return null;
+            }
+            if ($latest->created_by_type !== 'accountant'
+                && ($latest->manager_approved_by === null || $latest->manager_approved_at === null)) {
+                return null;
+            }
+            if ($latest->created_by_type === 'cashier' && $latest->cashier_confirmed_at === null) {
+                return null;
+            }
+        }
+
+        return [
+            'phase' => 'accountant_review',
+            'day_id' => (string) $day->id,
+            'submitted_day_revision_id' => app(ShiftReportRevisionService::class)->currentManagerRevision($day)?->id,
+        ];
+    }
+
+    private function matchesAllocationEvidenceRevision(
+        \Modules\Shift\Models\ShiftLiabilityAllocation $allocation,
+        string $sourceId,
+        string $evidenceRevisionId,
+    ): bool {
+        if ((string) $allocation->report_revision === $evidenceRevisionId) {
+            return true;
+        }
+        if (! preg_match('/\A[1-9][0-9]*\z/', (string) $allocation->report_revision)) {
+            return false;
+        }
+
+        return DB::table('shift_report_revisions as revision')
+            ->join('shift_report_aggregates as report', 'report.id', '=', 'revision.report_aggregate_id')
+            ->where('revision.id', $evidenceRevisionId)
+            ->where('revision.revision_number', $allocation->report_revision)
+            ->where('report.source_type', 'cashier_shift')
+            ->where('report.source_id', $sourceId)
+            ->exists();
+    }
+
+    /**
      * FUND-01: is this manager workday's canonical SAL operation fully approved by
      * the accountant and then the head of accounts, so its sales cash may fund
      * branch expense custody? Member SHF approval alone is not the day approval.
@@ -490,8 +772,8 @@ class ShiftReportReviewService
                 throw new \Modules\Admin\Exceptions\AsabException('BRANCH_LIABILITY_APPROVAL_PENDING',
                     'The shortage requires a current approved branch liability allocation', 'يلزم توزيع عجز حالي معتمد', 409);
             }
-            $phase = $operation->payload['pkg6Review']['phase'] ?? 'accountant_review';
-            if (in_array($phase, ['head_returned', 'manager_returned'], true)) {
+            $phase = $operation->payload['pkg6Review']['phase'] ?? null;
+            if ($phase !== null && $phase !== ($final ? 'head_review' : 'accountant_review')) {
                 throw new ConflictHttpException('REPORT_RETURN_CYCLE_REQUIRED');
             }
             $snapshot = $this->memberSnapshot($sourceId, $operation);
