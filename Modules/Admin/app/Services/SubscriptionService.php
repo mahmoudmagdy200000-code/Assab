@@ -142,10 +142,15 @@ class SubscriptionService
                 $sub->update(['plan_id' => $target->id, 'billing_cycle' => $cycle]);
                 $this->regateModules($sub->company_id, $target);
 
-                // Synchronize legacy store only when the transition takes effect immediately.
-                \Modules\Admin\Models\AsabSubscription::withoutGlobalScopes()->where('company_id', $sub->company_id)->update([
-                    'plan' => $target->name_ar ?? $target->code,
-                ]);
+                // Synchronize company-level legacy store only (never brand/restaurant/soft-deleted rows).
+                \Modules\Admin\Models\AsabSubscription::withoutGlobalScopes()
+                    ->where('company_id', $sub->company_id)
+                    ->whereNull('brand_id')
+                    ->whereNull('restaurant_id')
+                    ->whereNull('deleted_at')
+                    ->update([
+                        'plan' => $target->name_ar ?? $target->code,
+                    ]);
             } else {
                 // Deferred to period end: record intent only, preserving current effective plan.
                 $sub->update(['billing_cycle' => $cycle]);

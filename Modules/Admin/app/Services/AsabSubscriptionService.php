@@ -51,7 +51,10 @@ class AsabSubscriptionService
     public function renew(AsabSubscription $sub, int $months = 12): AsabSubscription
     {
         return DB::transaction(function () use ($sub, $months) {
-            $locked = AsabSubscription::where('id', $sub->id)->lockForUpdate()->firstOrFail();
+            $locked = AsabSubscription::whereNull('deleted_at')->where('id', $sub->id)->lockForUpdate()->firstOrFail();
+            if (in_array($locked->status, ['expired', 'cancelled', 'suspended'], true)) {
+                $this->assertNoDuplicateActiveInSameScope($locked);
+            }
             $renewal = $this->computeRenewal($locked->expires_at, $months);
             $locked->update([
                 'status' => 'active',
@@ -59,10 +62,38 @@ class AsabSubscriptionService
                 'days_left' => $renewal['daysLeft'],
             ]);
             $fresh = $locked->fresh();
-            $this->resolver->syncCompanySubscriptionFromLegacy($fresh);
+            $this->resolver->syncCompanySubscriptionFromLegacy($fresh, 'renew');
 
             return $fresh;
         });
+    }
+
+    /** Ensure activating/renewing does not create duplicate active rows in the same scope. */
+    public function assertNoDuplicateActiveInSameScope(AsabSubscription $sub): void
+    {
+        $q = AsabSubscription::withoutGlobalScopes()
+            ->whereNull('deleted_at')
+            ->where('id', '!=', $sub->id)
+            ->whereIn('status', ['active', 'warning', 'danger']);
+
+        if ($sub->restaurant_id !== null) {
+            $q->where('restaurant_id', $sub->restaurant_id);
+        } elseif ($sub->brand_id !== null) {
+            $q->where('brand_id', $sub->brand_id)->whereNull('restaurant_id');
+        } elseif ($sub->company_id !== null) {
+            $q->where('company_id', $sub->company_id)->whereNull('brand_id')->whereNull('restaurant_id');
+        } else {
+            return;
+        }
+
+        if ($q->lockForUpdate()->exists()) {
+            throw new \Modules\Admin\Exceptions\AsabException(
+                'ACTIVE_SUBSCRIPTION_EXISTS',
+                'An active subscription already exists for this scope.',
+                'يوجد اشتراك نشط بالفعل في هذا النطاق',
+                409,
+            );
+        }
     }
 
     /** Resolve the active subscription owned by a restaurant (newest expiry wins). */

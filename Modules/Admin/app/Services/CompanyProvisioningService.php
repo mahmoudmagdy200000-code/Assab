@@ -92,9 +92,9 @@ class CompanyProvisioningService
             ],
         );
 
-        // Also sync AsabSubscription so both stores remain authoritative and consistent
+        // Also sync company-level AsabSubscription without matching brand/restaurant rows
         \Modules\Admin\Models\AsabSubscription::firstOrCreate(
-            ['company_id' => $company->id],
+            ['company_id' => $company->id, 'brand_id' => null, 'restaurant_id' => null],
             [
                 'plan' => $plan->name_ar ?? $planLabel,
                 'status' => 'active',

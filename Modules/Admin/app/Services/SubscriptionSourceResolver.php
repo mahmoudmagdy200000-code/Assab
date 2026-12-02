@@ -11,10 +11,10 @@ use Modules\Admin\Models\Plan;
 /**
  * Shared read/sync resolver for DEC-02:
  * - CompanySubscription is canonical for company-level subscriptions.
- * - Read-only fallback to a single company-level AsabSubscription when no
- *   CompanySubscription exists, failing closed on ambiguous legacy rows.
- * - Atomic write-through sync for company-level System Admin mutations only,
- *   keeping brand/restaurant-scoped subscriptions strictly isolated.
+ * - Read-only fallback to a single non-deleted company-level AsabSubscription
+ *   when no CompanySubscription exists, failing closed on unresolved/ambiguous rows.
+ * - Atomic write-through sync for targeted fields on non-conflicting company-level
+ *   System Admin mutations only; brand/restaurant scopes stay strictly isolated.
  */
 class SubscriptionSourceResolver
 {
@@ -39,6 +39,7 @@ class SubscriptionSourceResolver
         }
 
         $legacyRows = AsabSubscription::withoutGlobalScopes()
+            ->whereNull('deleted_at')
             ->where('company_id', $companyId)
             ->whereNull('brand_id')
             ->whereNull('restaurant_id')
@@ -46,7 +47,7 @@ class SubscriptionSourceResolver
             ->get();
 
         if ($legacyRows->count() === 0) {
-            throw new AsabException('NOT_FOUND', 'No subscription for company', 'لا يوجد اشتراك للشركة', 404);
+            throw new AsabException('NO_SUBSCRIPTION', 'No subscription for company', 'لا يوجد اشتراك للشركة', 404);
         }
         if ($legacyRows->count() !== 1) {
             throw new AsabException(
@@ -60,7 +61,12 @@ class SubscriptionSourceResolver
         $legacy = $legacyRows->first();
         $plan = $this->resolveExactPlanForLabel((string) $legacy->plan);
         if ($plan === null) {
-            throw new AsabException('NOT_FOUND', 'Legacy subscription plan is unresolved', 'خطة الاشتراك القديمة غير معروفة', 404);
+            throw new AsabException(
+                'LEGACY_PLAN_UNRESOLVED',
+                'Legacy subscription plan is unresolved.',
+                'خطة الاشتراك القديمة غير معروفة',
+                409,
+            );
         }
 
         $projection = new CompanySubscription([
@@ -68,9 +74,9 @@ class SubscriptionSourceResolver
             'plan_id' => $plan->id,
             'status' => $legacy->status ?? 'active',
             'billing_cycle' => 'monthly',
-            'current_period_start' => $legacy->created_at ?? now(),
-            'current_period_end' => $legacy->expires_at ?? now()->addMonth(),
-            'start_date' => $legacy->created_at ?? now(),
+            'current_period_start' => $legacy->created_at,
+            'current_period_end' => $legacy->expires_at,
+            'start_date' => $legacy->created_at,
             'days_remaining' => $legacy->days_left,
             'auto_renew' => (bool) $legacy->auto_renew,
         ]);
@@ -81,15 +87,16 @@ class SubscriptionSourceResolver
     }
 
     /**
-     * Resolve active plan for quota checks: returns null only when no
-     * subscription exists; fails closed on ambiguous or invalid sources.
+     * Resolve active plan for quota checks: returns null ONLY when no
+     * subscription exists (NO_SUBSCRIPTION); fails closed on unresolved,
+     * ambiguous, or invalid subscription sources.
      */
     public function resolvePlanOrFailClosed(string $companyId): ?Plan
     {
         try {
             return $this->resolveForCompany($companyId)->plan;
         } catch (AsabException $e) {
-            if ($e->errorCode === 'NOT_FOUND') {
+            if ($e->errorCode === 'NO_SUBSCRIPTION') {
                 return null;
             }
             throw $e;
@@ -114,71 +121,78 @@ class SubscriptionSourceResolver
     }
 
     /**
-     * Sync a company-level AsabSubscription mutation into CompanySubscription
-     * inside the caller's DB transaction. Brand/restaurant rows are ignored.
+     * Sync ONLY the targeted fields of a company-level AsabSubscription mutation
+     * into an existing non-conflicting CompanySubscription inside the caller's
+     * DB transaction. Never silently overwrites historical conflicts, never
+     * touches non-targeted fields, and never fabricates a new CompanySubscription.
+     *
+     * @param  'plan'|'renew'|'status'  $operation
      */
-    public function syncCompanySubscriptionFromLegacy(AsabSubscription $legacy, ?Plan $explicitPlan = null): ?CompanySubscription
-    {
+    public function syncCompanySubscriptionFromLegacy(
+        AsabSubscription $legacy,
+        string $operation,
+        ?Plan $explicitPlan = null,
+        ?string $previousLegacyPlanLabel = null,
+    ): ?CompanySubscription {
         if ($legacy->brand_id !== null || $legacy->restaurant_id !== null || ! $legacy->company_id) {
             return null;
         }
 
         $canonical = CompanySubscription::withoutGlobalScopes()
+            ->with('plan')
             ->where('company_id', $legacy->company_id)
             ->lockForUpdate()
             ->first();
 
-        $mappedStatus = match ($legacy->status) {
-            'expired', 'cancelled', 'suspended' => $legacy->status,
-            default => 'active',
-        };
+        // Never fabricate unknown contractual values for legacy-only companies.
+        if ($canonical === null) {
+            return null;
+        }
 
-        if ($canonical !== null) {
-            $updates = [
-                'status' => $mappedStatus,
+        // Refuse silent overwrite if canonical and legacy were already historically drifted.
+        if ($operation === 'plan' && $previousLegacyPlanLabel !== null) {
+            $prevPlan = $this->resolveExactPlanForLabel($previousLegacyPlanLabel);
+            if ($prevPlan === null || $prevPlan->id !== $canonical->plan_id) {
+                throw new AsabException(
+                    'SUBSCRIPTION_SOURCE_CONFLICT',
+                    'Existing company subscription conflicts with legacy record; manual reconciliation required.',
+                    'يوجد تعارض تاريخي بين سجل الاشتراك المرجعي والقديم ويتطلب مطابقة يدوية',
+                    409,
+                );
+            }
+        } elseif ($operation !== 'plan') {
+            $currentLegacyPlan = $this->resolveExactPlanForLabel((string) $legacy->plan);
+            if ($currentLegacyPlan === null || $currentLegacyPlan->id !== $canonical->plan_id) {
+                throw new AsabException(
+                    'SUBSCRIPTION_SOURCE_CONFLICT',
+                    'Existing company subscription conflicts with legacy record; manual reconciliation required.',
+                    'يوجد تعارض تاريخي بين سجل الاشتراك المرجعي والقديم ويتطلب مطابقة يدوية',
+                    409,
+                );
+            }
+        }
+
+        if ($operation === 'plan') {
+            if ($explicitPlan === null) {
+                return null;
+            }
+            $canonical->update(['plan_id' => $explicitPlan->id]);
+            $this->regateModules($legacy->company_id, $explicitPlan);
+        } elseif ($operation === 'renew') {
+            $canonical->update([
+                'status' => 'active',
                 'current_period_end' => $legacy->expires_at ?? $canonical->current_period_end,
                 'days_remaining' => $legacy->days_left,
-            ];
-            if ($explicitPlan !== null) {
-                $updates['plan_id'] = $explicitPlan->id;
-            }
-            $canonical->update($updates);
-            if ($explicitPlan !== null) {
-                $this->regateModules($legacy->company_id, $explicitPlan);
-            }
-
-            return $canonical->fresh('plan');
+            ]);
+        } elseif ($operation === 'status') {
+            $mappedStatus = match ($legacy->status) {
+                'expired', 'cancelled', 'suspended' => $legacy->status,
+                default => 'active',
+            };
+            $canonical->update(['status' => $mappedStatus]);
         }
 
-        // Only promote if there is no ambiguous multiple-legacy conflict.
-        $legacyCount = AsabSubscription::withoutGlobalScopes()
-            ->where('company_id', $legacy->company_id)
-            ->whereNull('brand_id')
-            ->whereNull('restaurant_id')
-            ->count();
-        if ($legacyCount > 1) {
-            return null;
-        }
-
-        $plan = $explicitPlan ?? $this->resolveExactPlanForLabel((string) $legacy->plan);
-        if ($plan === null) {
-            return null;
-        }
-
-        $created = CompanySubscription::create([
-            'company_id' => $legacy->company_id,
-            'plan_id' => $plan->id,
-            'status' => $mappedStatus,
-            'billing_cycle' => 'monthly',
-            'current_period_start' => $legacy->created_at ?? now(),
-            'current_period_end' => $legacy->expires_at ?? now()->addMonth(),
-            'start_date' => $legacy->created_at ?? now(),
-            'days_remaining' => $legacy->days_left,
-            'auto_renew' => (bool) ($legacy->auto_renew ?? true),
-        ]);
-        $this->regateModules($legacy->company_id, $plan);
-
-        return $created->fresh('plan');
+        return $canonical->fresh('plan');
     }
 
     public function regateModules(string $companyId, Plan $plan): void

@@ -28,6 +28,16 @@ class CheckExpiringSubscriptions extends Command
         $count = 0;
         $notifiedCompanyIds = [];
 
+        $suppressedCompanyIds = AsabSubscription::withoutGlobalScopes()
+            ->whereNull('deleted_at')
+            ->whereNull('brand_id')
+            ->whereNull('restaurant_id')
+            ->where('reminder_enabled', false)
+            ->whereNotNull('company_id')
+            ->pluck('company_id')
+            ->flip()
+            ->all();
+
         AsabSubscription::query()
             ->where('reminder_enabled', true)
             ->whereNotNull('expires_at')
@@ -64,8 +74,11 @@ class CheckExpiringSubscriptions extends Command
             ->where('current_period_end', '>=', $now)
             ->where('current_period_end', '<=', $cutoff)
             ->whereIn('status', ['active', 'warning'])
-            ->chunkById(100, function ($subs) use ($notifications, &$count, &$notifiedCompanyIds) {
+            ->chunkById(100, function ($subs) use ($notifications, &$count, &$notifiedCompanyIds, $suppressedCompanyIds) {
                 foreach ($subs as $sub) {
+                    if ($sub->company_id && isset($suppressedCompanyIds[$sub->company_id])) {
+                        continue;
+                    }
                     $daysLeft = AsabSubscriptionService::daysUntil($sub->current_period_end) ?? 0;
                     $sub->update(['days_remaining' => $daysLeft]);
                     if ($sub->company_id && ! isset($notifiedCompanyIds[$sub->company_id])) {

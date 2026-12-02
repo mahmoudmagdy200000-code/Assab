@@ -172,10 +172,11 @@ class SubscriptionController extends AsabController
                     }
                 }
 
+                $previousPlanLabel = (string) $sub->plan;
                 $sub->update(['plan' => $plan, 'monthly_price' => $price]);
                 $fresh = $sub->fresh();
                 if ($mappedPlan !== null) {
-                    $this->resolver->syncCompanySubscriptionFromLegacy($fresh, $mappedPlan);
+                    $this->resolver->syncCompanySubscriptionFromLegacy($fresh, 'plan', $mappedPlan, $previousPlanLabel);
                 }
 
                 return $fresh;
@@ -210,10 +211,13 @@ class SubscriptionController extends AsabController
     {
         return $this->run(function () use ($id, $status) {
             $fresh = DB::transaction(function () use ($id, $status) {
-                $sub = AsabSubscription::where('id', $id)->lockForUpdate()->firstOrFail();
+                $sub = AsabSubscription::whereNull('deleted_at')->where('id', $id)->lockForUpdate()->firstOrFail();
+                if ($status === 'active') {
+                    $this->subs->assertNoDuplicateActiveInSameScope($sub);
+                }
                 $sub->update(['status' => $status]);
                 $fresh = $sub->fresh();
-                $this->resolver->syncCompanySubscriptionFromLegacy($fresh);
+                $this->resolver->syncCompanySubscriptionFromLegacy($fresh, 'status');
 
                 return $fresh;
             });
