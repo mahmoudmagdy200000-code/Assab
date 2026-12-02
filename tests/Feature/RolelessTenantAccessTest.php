@@ -253,7 +253,7 @@ class RolelessTenantAccessTest extends TestCase
         AsabUserRole::create([
             'user_id' => $invalidScopeUser->id,
             'role_key' => 'accountant',
-            'scope' => 'unsupported_custom_scope',
+            'scope' => 'unknown_scope',
             'branch_ids' => [$this->branch1->id],
         ]);
 

@@ -67,7 +67,7 @@ class ScopedAdminTenantAccessTest extends TestCase
         ]);
 
         $this->operation1 = Operation::create([
-            'public_id' => 'OP-ALPHA-00000001',
+            'public_id' => 'OP-ALPHA-0000001',
             'company_id' => $this->company1->id,
             'branch_id' => $this->branch1->id,
             'module_key' => 'shifts',
@@ -129,7 +129,7 @@ class ScopedAdminTenantAccessTest extends TestCase
 
         $response->assertStatus(200);
         $content = $response->getContent();
-        $this->assertStringContainsString('OP-ALPHA-00000001', $content);
+        $this->assertStringContainsString('OP-ALPHA-0000001', $content);
         $this->assertStringContainsString('OP-BETA-00000002', $content);
 
         // Show detail returns payload
@@ -175,7 +175,7 @@ class ScopedAdminTenantAccessTest extends TestCase
 
         $response->assertStatus(200);
         $content = $response->getContent();
-        $this->assertStringContainsString('OP-ALPHA-00000001', $content);
+        $this->assertStringContainsString('OP-ALPHA-0000001', $content);
         $this->assertStringNotContainsString('OP-BETA-00000002', $content);
 
         // Show allowed operation
@@ -244,7 +244,7 @@ class ScopedAdminTenantAccessTest extends TestCase
         $response->assertStatus(200);
         $content = $response->getContent();
         // Visible: Branch 1 data
-        $this->assertStringContainsString('OP-ALPHA-00000001', $content);
+        $this->assertStringContainsString('OP-ALPHA-0000001', $content);
         // Inaccessible: Company 2 / Branch 2 data
         $this->assertStringNotContainsString('OP-BETA-00000002', $content);
 
@@ -284,7 +284,7 @@ class ScopedAdminTenantAccessTest extends TestCase
 
         $response->assertStatus(200);
         $content = $response->getContent();
-        $this->assertStringContainsString('OP-ALPHA-00000001', $content);
+        $this->assertStringContainsString('OP-ALPHA-0000001', $content);
         $this->assertStringContainsString('OP-BETA-00000002', $content);
 
         $showAlpha = $this->actingAs($globalAdmin, 'sanctum')
