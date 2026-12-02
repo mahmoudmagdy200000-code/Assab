@@ -11,7 +11,6 @@ use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabBrandPackage;
 use Modules\Admin\Models\AsabSubscription;
-use Modules\Admin\Models\CompanyModule;
 use Modules\Admin\Services\AsabSubscriptionService;
 use Modules\Admin\Services\SubscriptionSourceResolver;
 
@@ -108,14 +107,11 @@ class SubscriptionController extends AsabController
         return $this->run(function () use ($request, $id) {
             $data = $request->validate(['modules' => 'required|array', 'modules.*' => 'string']);
             $fresh = DB::transaction(function () use ($id, $data) {
-                $sub = AsabSubscription::where('id', $id)->lockForUpdate()->firstOrFail();
+                $sub = AsabSubscription::whereNull('deleted_at')->where('id', $id)->lockForUpdate()->firstOrFail();
+                $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($sub);
                 $sub->update(['modules' => $data['modules']]);
                 if ($sub->brand_id === null && $sub->restaurant_id === null && $sub->company_id) {
-                    $keys = $data['modules'];
-                    CompanyModule::withoutGlobalScopes()->where('company_id', $sub->company_id)->get()->each(function (CompanyModule $m) use ($keys) {
-                        $enabled = in_array($m->module_key, $keys, true);
-                        $m->update(['is_in_plan' => $enabled, 'is_active' => $enabled ? $m->is_active : false]);
-                    });
+                    $this->resolver->syncCompanyModules($sub->company_id, $data['modules']);
                 }
 
                 return $sub->fresh();

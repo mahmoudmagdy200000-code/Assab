@@ -8,7 +8,8 @@ use Modules\Admin\Models\CompanySubscription;
 
 /**
  * Read-only historical subscription reconciliation report (DEC-02).
- * Never mutates historical records, prices, or catalog entries.
+ * Uses the exact same conflict criteria and SoftDeletes boundaries as
+ * SubscriptionSourceResolver. Never mutates historical rows or prices.
  */
 class SubscriptionReconciliationService
 {
@@ -29,14 +30,16 @@ class SubscriptionReconciliationService
                 ->first();
 
             $legacyRows = AsabSubscription::withoutGlobalScopes()
+                ->whereNull('deleted_at')
                 ->where('company_id', $company->id)
                 ->whereNull('brand_id')
                 ->whereNull('restaurant_id')
                 ->get();
 
-            if ($canonical === null && $legacyRows->count() > 1) {
+            if ($legacyRows->count() > 1) {
                 $ambiguousLegacy[] = [
                     'company_id' => $company->id,
+                    'has_canonical' => $canonical !== null,
                     'legacy_count' => $legacyRows->count(),
                     'legacy_ids' => $legacyRows->pluck('id')->all(),
                 ];
@@ -53,20 +56,14 @@ class SubscriptionReconciliationService
                 }
 
                 if ($canonical !== null) {
-                    $planMismatch = $mappedPlan === null || $mappedPlan->id !== $canonical->plan_id;
-                    $canonicalExp = optional($canonical->current_period_end)->format('Y-m-d');
-                    $legacyExp = optional($legacy->expires_at)->format('Y-m-d');
-                    $expiryMismatch = $legacyExp !== null && $canonicalExp !== $legacyExp;
-                    if ($planMismatch || $expiryMismatch) {
-                        $driftedCompanyVsLegacy[] = [
+                    $conflict = $this->resolver->detectConflict($canonical, $legacy);
+                    if ($conflict !== null) {
+                        $driftedCompanyVsLegacy[] = array_merge([
                             'company_id' => $company->id,
                             'canonical_id' => $canonical->id,
-                            'canonical_plan_code' => $canonical->plan?->code,
-                            'canonical_period_end' => $canonicalExp,
                             'legacy_id' => $legacy->id,
                             'legacy_plan' => $legacy->plan,
-                            'legacy_expires_at' => $legacyExp,
-                        ];
+                        ], $conflict);
                     }
                 }
             }

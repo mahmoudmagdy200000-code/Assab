@@ -158,6 +158,26 @@ class SubscriptionSourceResolver
             return null;
         }
 
+        if ($this->detectConflict($canonical, $legacy) !== null) {
+            throw new AsabException(
+                'SUBSCRIPTION_SOURCE_CONFLICT',
+                'Existing company subscription conflicts with legacy record; manual reconciliation required.',
+                'يوجد تعارض تاريخي بين سجل الاشتراك المرجعي والقديم ويتطلب مطابقة يدوية',
+                409,
+            );
+        }
+
+        return $canonical;
+    }
+
+    /**
+     * Unified conflict detector shared between mutation guards and the
+     * read-only reconciliation report (plan, expiry date, and status).
+     *
+     * @return ?array<string, mixed>
+     */
+    public function detectConflict(CompanySubscription $canonical, AsabSubscription $legacy): ?array
+    {
         $legacyPlan = $this->resolveExactPlanForLabel((string) $legacy->plan);
         $planMismatch = $legacyPlan === null || $legacyPlan->id !== $canonical->plan_id;
 
@@ -169,16 +189,20 @@ class SubscriptionSourceResolver
         $legStatusNorm = $this->normalizeStatus((string) $legacy->status);
         $statusMismatch = $canonStatusNorm !== $legStatusNorm;
 
-        if ($planMismatch || $expiryMismatch || $statusMismatch) {
-            throw new AsabException(
-                'SUBSCRIPTION_SOURCE_CONFLICT',
-                'Existing company subscription conflicts with legacy record; manual reconciliation required.',
-                'يوجد تعارض تاريخي بين سجل الاشتراك المرجعي والقديم ويتطلب مطابقة يدوية',
-                409,
-            );
+        if (! $planMismatch && ! $expiryMismatch && ! $statusMismatch) {
+            return null;
         }
 
-        return $canonical;
+        return [
+            'plan_mismatch' => $planMismatch,
+            'expiry_mismatch' => $expiryMismatch,
+            'status_mismatch' => $statusMismatch,
+            'canonical_plan_code' => $canonical->plan?->code,
+            'canonical_period_end' => $canonDate,
+            'canonical_status' => $canonStatusNorm,
+            'legacy_expires_at' => $legDate,
+            'legacy_status' => $legStatusNorm,
+        ];
     }
 
     /**
@@ -226,7 +250,12 @@ class SubscriptionSourceResolver
 
     public function regateModules(string $companyId, Plan $plan): void
     {
-        $included = $plan->modules_included ?? [];
+        $this->syncCompanyModules($companyId, $plan->modules_included ?? []);
+    }
+
+    /** @param array<int, string> $included */
+    public function syncCompanyModules(string $companyId, array $included): void
+    {
         CompanyModule::withoutGlobalScopes()->where('company_id', $companyId)->get()->each(function (CompanyModule $m) use ($included) {
             $inPlan = in_array($m->module_key, $included, true);
             $m->update(['is_in_plan' => $inPlan, 'is_active' => $inPlan ? $m->is_active : false]);
