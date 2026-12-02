@@ -53,8 +53,14 @@ class AsabSubscriptionService
         return DB::transaction(function () use ($sub, $months) {
             $locked = AsabSubscription::whereNull('deleted_at')->where('id', $sub->id)->lockForUpdate()->firstOrFail();
             if (in_array($locked->status, ['expired', 'cancelled', 'suspended'], true)) {
-                $this->assertNoDuplicateActiveInSameScope($locked);
+                $this->assertNoDuplicateActiveForScope(
+                    $locked->company_id,
+                    $locked->brand_id,
+                    $locked->restaurant_id,
+                    $locked->id,
+                );
             }
+            $canonical = $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($locked);
             $renewal = $this->computeRenewal($locked->expires_at, $months);
             $locked->update([
                 'status' => 'active',
@@ -62,26 +68,33 @@ class AsabSubscriptionService
                 'days_left' => $renewal['daysLeft'],
             ]);
             $fresh = $locked->fresh();
-            $this->resolver->syncCompanySubscriptionFromLegacy($fresh, 'renew');
+            $this->resolver->applyTargetedCompanySync($canonical, $fresh, 'renew');
 
             return $fresh;
         });
     }
 
-    /** Ensure activating/renewing does not create duplicate active rows in the same scope. */
-    public function assertNoDuplicateActiveInSameScope(AsabSubscription $sub): void
-    {
+    /** Unified duplicate-active check strictly isolated to company, brand, or restaurant scope. */
+    public function assertNoDuplicateActiveForScope(
+        ?string $companyId,
+        ?string $brandId,
+        ?string $restaurantId,
+        ?string $ignoreId = null,
+    ): void {
         $q = AsabSubscription::withoutGlobalScopes()
             ->whereNull('deleted_at')
-            ->where('id', '!=', $sub->id)
             ->whereIn('status', ['active', 'warning', 'danger']);
 
-        if ($sub->restaurant_id !== null) {
-            $q->where('restaurant_id', $sub->restaurant_id);
-        } elseif ($sub->brand_id !== null) {
-            $q->where('brand_id', $sub->brand_id)->whereNull('restaurant_id');
-        } elseif ($sub->company_id !== null) {
-            $q->where('company_id', $sub->company_id)->whereNull('brand_id')->whereNull('restaurant_id');
+        if ($ignoreId !== null) {
+            $q->where('id', '!=', $ignoreId);
+        }
+
+        if ($restaurantId !== null) {
+            $q->where('restaurant_id', $restaurantId);
+        } elseif ($brandId !== null) {
+            $q->where('brand_id', $brandId)->whereNull('restaurant_id');
+        } elseif ($companyId !== null) {
+            $q->where('company_id', $companyId)->whereNull('brand_id')->whereNull('restaurant_id');
         } else {
             return;
         }
