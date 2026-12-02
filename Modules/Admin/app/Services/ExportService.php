@@ -858,29 +858,55 @@ class ExportService
      * All invoices for a company as an xlsx download. Called by the queued
      * GenerateCompanyExportJob (the HTTP endpoint returns 202 + jobId).
      */
-    public function billingInvoicesToFile(string $companyId, ?string $from, ?string $to, string $format): string
-    {
+    public function billingInvoicesToFile(
+        string $companyId,
+        ?string $from,
+        ?string $to,
+        string $format,
+        ?string $status = null,
+        ?int $year = null,
+    ): string {
         $q = BillingInvoice::withoutGlobalScopes()->where('company_id', $companyId);
+        if ($status !== null && $status !== '' && $status !== 'all') {
+            $statuses = array_values(array_filter(array_map('trim', explode(',', $status)), fn ($s) => $s !== '' && $s !== 'all'));
+            if ($statuses !== []) {
+                $q->whereIn('status', $statuses);
+            }
+        }
+        if ($year !== null) {
+            $q->whereYear('issue_date', $year);
+        }
         if ($from) {
             $q->where('issue_date', '>=', $from);
         }
         if ($to) {
-            $q->where('issue_date', '<=', $to);
+            $toEnd = str_contains($to, ':') ? $to : $to.' 23:59:59';
+            $q->where('issue_date', '<=', $toEnd);
         }
-        $invoices = $q->orderByDesc('issue_date')->limit(5000)->get();
 
         $headings = ['رقم الفاتورة', 'تاريخ الإصدار', 'تاريخ الاستحقاق', 'الإجمالي (ر.س)', 'المدفوع (ر.س)', 'المتبقي (ر.س)', 'الحالة'];
-        $rows = $invoices->map(fn (BillingInvoice $i) => [
-            $i->public_id,
-            optional($i->issue_date)->toDateString(),
-            optional($i->due_date)->toDateString(),
-            $this->sar($i->total),
-            $this->sar($i->amount_paid),
-            $this->sar($i->amount_due),
-            $i->status,
-        ])->all();
+        $format = in_array($format, ['xlsx', 'csv'], true) ? $format : 'xlsx';
+        $tmp = tempnam(sys_get_temp_dir(), 'asab_export_');
+        if ($tmp === false) {
+            throw new \RuntimeException('Could not allocate the export file.');
+        }
+        $writer = $format === 'csv' ? new CsvWriter : new XlsxWriter;
+        $writer->openToFile($tmp);
+        $writer->addRow(Row::fromValues($headings));
+        foreach ($q->orderByDesc('issue_date')->cursor() as $i) {
+            $writer->addRow(Row::fromValues([
+                $i->public_id,
+                optional($i->issue_date)->toDateString(),
+                optional($i->due_date)->toDateString(),
+                $this->sar($i->total),
+                $this->sar($i->amount_paid),
+                $this->sar($i->amount_due),
+                $i->status,
+            ]));
+        }
+        $writer->close();
 
-        return $this->writeToPath($format, $headings, $rows);
+        return $tmp;
     }
 
     /** Write a sheet to a stable storage path and return that path. */

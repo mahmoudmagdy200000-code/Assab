@@ -49,19 +49,38 @@ class BillingController extends AsabController
     public function invoices(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            $data = $request->validate([
+                'status' => 'sometimes|string|max:120',
+                'year' => 'sometimes|integer|min:2000|max:2100',
+                'dateFrom' => 'sometimes|date',
+                'dateTo' => 'sometimes|date',
+                'page' => 'sometimes|integer|min:1',
+                'pageSize' => 'sometimes|integer|min:1|max:100',
+            ]);
             $q = BillingInvoice::where('company_id', $request->user()->company_id);
-            if ($status = $request->query('status')) {
-                $q->whereIn('status', explode(',', $status));
+            if (! empty($data['status']) && $data['status'] !== 'all') {
+                $statuses = array_values(array_filter(array_map('trim', explode(',', $data['status'])), fn ($s) => $s !== '' && $s !== 'all'));
+                if ($statuses !== []) {
+                    $q->whereIn('status', $statuses);
+                }
             }
-            if ($year = $request->query('year')) {
-                $q->whereYear('issue_date', $year);
+            if (! empty($data['year'])) {
+                $q->whereYear('issue_date', (int) $data['year']);
             }
-            $page = $q->orderByDesc('issue_date')->paginate(min((int) $request->query('pageSize', 20), 100));
+            if (! empty($data['dateFrom'])) {
+                $q->where('issue_date', '>=', $data['dateFrom']);
+            }
+            if (! empty($data['dateTo'])) {
+                $to = str_contains($data['dateTo'], ':') ? $data['dateTo'] : $data['dateTo'].' 23:59:59';
+                $q->where('issue_date', '<=', $to);
+            }
+            $pageSize = (int) ($data['pageSize'] ?? 20);
+            $page = $q->orderByDesc('issue_date')->paginate($pageSize);
 
             $items = collect($page->items())->map(fn (BillingInvoice $i) => [
                 'id' => $i->id, 'publicId' => $i->public_id, 'issueDate' => optional($i->issue_date)->toIso8601String(),
                 'issueDateLabel' => optional($i->issue_date)->translatedFormat('d F Y'), 'dueDate' => optional($i->due_date)->toIso8601String(),
-                'totalHalalas' => $i->total, 'status' => $i->status,
+                'totalHalalas' => $i->total, 'amountDueHalalas' => $i->amount_due, 'status' => $i->status,
                 'paymentMethod' => $i->payment_method_id ? $this->pmBrief($i->payment_method_id) : null,
                 'pdfUrl' => "/api/v1/company/me/billing/invoices/{$i->id}/pdf",
             ])->all();
@@ -106,6 +125,8 @@ class BillingController extends AsabController
                 'format' => 'sometimes|in:xlsx,csv',
                 'dateFrom' => 'sometimes|date',
                 'dateTo' => 'sometimes|date',
+                'status' => 'sometimes|string|max:120',
+                'year' => 'sometimes|integer|min:2000|max:2100',
             ]);
             $jobId = 'job_'.strtoupper(bin2hex(random_bytes(6)));
             GenerateCompanyExportJob::dispatch(
@@ -113,7 +134,13 @@ class BillingController extends AsabController
                 $request->user()->company_id,
                 $request->user()->id,
                 'billing-invoices',
-                ['format' => $data['format'] ?? 'xlsx', 'from' => $data['dateFrom'] ?? null, 'to' => $data['dateTo'] ?? null],
+                [
+                    'format' => $data['format'] ?? 'xlsx',
+                    'from' => $data['dateFrom'] ?? null,
+                    'to' => $data['dateTo'] ?? null,
+                    'status' => (! empty($data['status']) && $data['status'] !== 'all') ? $data['status'] : null,
+                    'year' => ! empty($data['year']) ? (int) $data['year'] : null,
+                ],
             );
 
             return $this->ok(['jobId' => $jobId, 'status' => 'queued'], 202);

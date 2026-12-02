@@ -4,6 +4,8 @@ namespace Modules\Admin\Http\Controllers\Company;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Validation\ValidationException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\Operation;
@@ -26,8 +28,7 @@ class DashboardController extends AsabController
     {
         return $this->run(function () use ($request) {
             $companyId = $request->user()->company_id;
-            $from = $request->query('dateFrom', now()->startOfMonth()->toDateString());
-            $to = $request->query('dateTo', now()->endOfMonth()->toDateString());
+            [$from, $to] = $this->validatedDateRange($request);
 
             $company = AsabCompany::findOrFail($companyId);
             $sub = $this->subscriptions->current($companyId);
@@ -60,6 +61,10 @@ class DashboardController extends AsabController
                 ], $this->dashboard->kpis($companyId, $from, $to)),
                 'totals' => $this->dashboard->totals($companyId),
                 'brandPerformance' => $this->dashboard->brandBreakdown($companyId, $from, $to)['brands'],
+                'policyNotices' => [
+                    'kpiDefinition' => 'POLICY_OPEN',
+                    'priorPeriodBasis' => 'equal_day_window',
+                ],
             ]);
         });
     }
@@ -68,11 +73,28 @@ class DashboardController extends AsabController
     public function brandPerformance(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
-            $from = $request->query('dateFrom', now()->startOfMonth()->toDateString());
-            $to = $request->query('dateTo', now()->endOfMonth()->toDateString());
+            [$from, $to] = $this->validatedDateRange($request);
 
             return $this->ok($this->dashboard->brandBreakdown($request->user()->company_id, $from, $to));
         });
+    }
+
+    /** @return array{0:string,1:string} [dateFrom, dateTo] */
+    private function validatedDateRange(Request $request): array
+    {
+        $validated = $request->validate([
+            'dateFrom' => 'sometimes|date',
+            'dateTo' => 'sometimes|date',
+        ]);
+        $from = $validated['dateFrom'] ?? now()->startOfMonth()->toDateString();
+        $to = $validated['dateTo'] ?? now()->endOfMonth()->toDateString();
+        if (Carbon::parse($from)->gt(Carbon::parse($to))) {
+            throw ValidationException::withMessages([
+                'dateTo' => ['dateTo must be on or after dateFrom.'],
+            ]);
+        }
+
+        return [$from, $to];
     }
 
     /** @return array{0:int,1:int} [sales, expenses] */
