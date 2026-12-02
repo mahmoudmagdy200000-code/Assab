@@ -4,21 +4,25 @@ namespace Modules\Admin\Http\Controllers\Company;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\SubscriptionService;
+use Modules\Admin\Services\SubscriptionSourceResolver;
 use Modules\Admin\Services\SupportTicketNumberAllocator;
 
 /**
  * Company subscription & plan management (COMPANY_DASHBOARD_API_SPEC.md §5.1.2).
+ * Per SUB-01, subscription mutations are restricted to System Admin only.
  */
 class SubscriptionController extends AsabController
 {
     public function __construct(
         private readonly SubscriptionService $subscriptions,
         private readonly PlanLimitService $limits,
+        private readonly SubscriptionSourceResolver $resolver,
     ) {}
 
     public function show(Request $request): JsonResponse
@@ -43,8 +47,7 @@ class SubscriptionController extends AsabController
     public function plans(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
-            $currentPlanId = optional(CompanySubscription::withoutGlobalScopes()
-                ->where('company_id', $request->user()->company_id)->first())?->plan_id;
+            $currentPlanId = $this->resolver->resolvePlanOrFailClosed($request->user()->company_id)?->id;
 
             $plans = Plan::where('status', 'active')->orderBy('sort_order')->with('features')->get()
                 ->map(fn (Plan $p) => $this->presentPlan($p, $currentPlanId))->all();
@@ -55,59 +58,22 @@ class SubscriptionController extends AsabController
 
     public function upgrade(Request $request): JsonResponse
     {
-        return $this->run(function () use ($request) {
-            $data = $request->validate([
-                'targetPlanCode' => 'required|in:professional,enterprise',
-                'billingCycle' => 'required|in:monthly,annual',
-                'paymentMethodId' => 'sometimes|string',
-                'applyImmediately' => 'sometimes|boolean',
-            ]);
-            $r = $this->subscriptions->upgrade(
-                $request->user()->company_id, $data['targetPlanCode'], $data['billingCycle'],
-                $request->user(), $data['applyImmediately'] ?? true,
-            );
-
-            return $this->ok($this->presentChangeResult($r));
-        });
+        return $this->run(fn () => $this->denySelfServiceMutation());
     }
 
     public function downgrade(Request $request): JsonResponse
     {
-        return $this->run(function () use ($request) {
-            $data = $request->validate([
-                'targetPlanCode' => 'required|in:basic,professional',
-                'effectiveAt' => 'sometimes|in:immediately,period_end',
-            ]);
-            $r = $this->subscriptions->downgrade(
-                $request->user()->company_id, $data['targetPlanCode'], $request->user(), $data['effectiveAt'] ?? 'period_end',
-            );
-
-            return $this->ok($this->presentChangeResult($r));
-        });
+        return $this->run(fn () => $this->denySelfServiceMutation());
     }
 
     public function cancel(Request $request): JsonResponse
     {
-        return $this->run(function () use ($request) {
-            $data = $request->validate([
-                'reason' => 'required|in:too_expensive,missing_features,switching_provider,shutting_down,other',
-                'feedback' => 'sometimes|string|max:1000',
-                'cancelAtPeriodEnd' => 'sometimes|boolean',
-            ]);
-            $sub = $this->subscriptions->cancel(
-                $request->user()->company_id, $data['reason'], $data['feedback'] ?? null,
-                $request->user(), $data['cancelAtPeriodEnd'] ?? true,
-            );
-
-            return $this->ok($this->presentSub($sub));
-        });
+        return $this->run(fn () => $this->denySelfServiceMutation());
     }
 
     public function reactivate(Request $request): JsonResponse
     {
-        return $this->run(fn () => $this->ok(
-            $this->presentSub($this->subscriptions->reactivate($request->user()->company_id, $request->user()))
-        ));
+        return $this->run(fn () => $this->denySelfServiceMutation());
     }
 
     public function contactSales(Request $request): JsonResponse
@@ -130,12 +96,17 @@ class SubscriptionController extends AsabController
 
     public function billingCycle(Request $request): JsonResponse
     {
-        return $this->run(function () use ($request) {
-            $data = $request->validate(['billingCycle' => 'required|in:annual,monthly']);
-            $sub = $this->subscriptions->changeCycle($request->user()->company_id, $data['billingCycle'], $request->user());
+        return $this->run(fn () => $this->denySelfServiceMutation());
+    }
 
-            return $this->ok($this->presentSub($sub));
-        });
+    private function denySelfServiceMutation(): never
+    {
+        throw new AsabException(
+            'SUBSCRIPTION_SELF_SERVICE_DISABLED',
+            'Subscription changes are managed by System Admin only (SUB-01).',
+            'تعديل الاشتراك متاح لإدارة المنصة فقط',
+            403,
+        );
     }
 
     private function presentSub(CompanySubscription $s): array

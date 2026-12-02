@@ -15,6 +15,7 @@ use Modules\Admin\Models\AsabSubscription;
  */
 class AsabSubscriptionService
 {
+    public function __construct(private readonly SubscriptionSourceResolver $resolver) {}
     /**
      * Renewal date math, shared by subscription renew and brand-level renew/activate
      * (Admin dashboard contract batch 1, A1/A2) so the "extend from later of now /
@@ -50,14 +51,17 @@ class AsabSubscriptionService
     public function renew(AsabSubscription $sub, int $months = 12): AsabSubscription
     {
         return DB::transaction(function () use ($sub, $months) {
-            $renewal = $this->computeRenewal($sub->expires_at, $months);
-            $sub->update([
+            $locked = AsabSubscription::where('id', $sub->id)->lockForUpdate()->firstOrFail();
+            $renewal = $this->computeRenewal($locked->expires_at, $months);
+            $locked->update([
                 'status' => 'active',
                 'expires_at' => $renewal['expires'],
                 'days_left' => $renewal['daysLeft'],
             ]);
+            $fresh = $locked->fresh();
+            $this->resolver->syncCompanySubscriptionFromLegacy($fresh);
 
-            return $sub->fresh();
+            return $fresh;
         });
     }
 

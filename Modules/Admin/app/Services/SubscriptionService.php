@@ -23,6 +23,7 @@ class SubscriptionService
         private readonly PlanLimitService $limits,
         private readonly NotificationService $notifications,
         private readonly RealtimeBroadcaster $rt,
+        private readonly SubscriptionSourceResolver $resolver,
     ) {}
 
     public function priceFor(Plan $plan, string $cycle): ?int
@@ -32,75 +33,7 @@ class SubscriptionService
 
     public function current(string $companyId): CompanySubscription
     {
-        $sub = CompanySubscription::withoutGlobalScopes()->with('plan')->where('company_id', $companyId)->first();
-        if ($sub !== null) {
-            if ($sub->plan === null) {
-                throw new AsabException(
-                    'SUBSCRIPTION_PLAN_INVALID',
-                    'The company subscription references a missing plan.',
-                    'الخطة المرتبطة بالاشتراك غير صالحة',
-                    409,
-                );
-            }
-
-            return $sub;
-        }
-
-        // Read-only compatibility projection for legacy company rows. Do not
-        // promote this data during GET; mutations reject this unsaved model.
-        $legacyRows = \Modules\Admin\Models\AsabSubscription::withoutGlobalScopes()
-            ->where('company_id', $companyId)
-            ->whereNull('brand_id')
-            ->whereNull('restaurant_id')
-            ->limit(2)
-            ->get();
-
-        if ($legacyRows->count() === 0) {
-            throw new AsabException('NOT_FOUND', 'No subscription for company', 'لا يوجد اشتراك للشركة', 404);
-        }
-        if ($legacyRows->count() !== 1) {
-            throw new AsabException(
-                'SUBSCRIPTION_SOURCE_AMBIGUOUS',
-                'Multiple legacy company subscriptions require reconciliation.',
-                'توجد سجلات اشتراك متعارضة للشركة وتحتاج إلى مطابقة',
-                409,
-            );
-        }
-
-        $legacy = $legacyRows->first();
-        $planLabel = trim((string) $legacy->plan);
-        if ($planLabel === '') {
-            throw new AsabException('NOT_FOUND', 'Legacy subscription plan is unresolved', 'خطة الاشتراك القديمة غير معروفة', 404);
-        }
-
-        $plans = Plan::query()->where(function ($query) use ($planLabel) {
-            $query->whereRaw('LOWER(code) = ?', [mb_strtolower($planLabel)])
-                ->orWhere('name_ar', $planLabel)
-                ->orWhere('name_en', $planLabel);
-        })->limit(2)->get();
-
-        if ($plans->count() !== 1) {
-            throw new AsabException('NOT_FOUND', 'Legacy subscription plan is unresolved', 'خطة الاشتراك القديمة غير معروفة', 404);
-        }
-
-        $plan = $plans->first();
-        $projection = new CompanySubscription([
-            'company_id' => $companyId,
-            'plan_id' => $plan->id,
-            'status' => $legacy->status ?? 'active',
-            'billing_cycle' => 'monthly',
-            'current_period_start' => $legacy->created_at ?? now(),
-            'current_period_end' => $legacy->expires_at ?? now()->addMonth(),
-            'start_date' => $legacy->created_at ?? now(),
-            'days_remaining' => $legacy->days_left,
-            'auto_renew' => (bool) $legacy->auto_renew,
-        ]);
-        // Keep the stable legacy identifier in the unchanged response contract;
-        // `exists` remains false, so it cannot be updated as a canonical row.
-        $projection->setAttribute('id', $legacy->id);
-        $projection->setRelation('plan', $plan);
-
-        return $projection;
+        return $this->resolver->resolveForCompany($companyId);
     }
 
     /**

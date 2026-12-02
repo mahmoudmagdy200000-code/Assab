@@ -17,13 +17,14 @@ use Modules\Admin\Models\SubscriptionQuotaUsage;
  */
 class PlanLimitService
 {
-    public function __construct(private readonly RealtimeBroadcaster $rt) {}
+    public function __construct(
+        private readonly RealtimeBroadcaster $rt,
+        private readonly SubscriptionSourceResolver $resolver,
+    ) {}
 
     public function planFor(string $companyId): ?Plan
     {
-        return optional(
-            CompanySubscription::withoutGlobalScopes()->where('company_id', $companyId)->first()
-        )?->plan;
+        return $this->resolver->resolvePlanOrFailClosed($companyId);
     }
 
     /** @return array<string, int> live usage counts */
