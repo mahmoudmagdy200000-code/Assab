@@ -7,9 +7,9 @@ use Illuminate\Http\Request;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\Plan;
-use Modules\Admin\Models\SupportTicket;
 use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\SubscriptionService;
+use Modules\Admin\Services\SupportTicketNumberAllocator;
 
 /**
  * Company subscription & plan management (COMPANY_DASHBOARD_API_SPEC.md §5.1.2).
@@ -118,8 +118,7 @@ class SubscriptionController extends AsabController
                 'expectedBranches' => 'sometimes|integer|min:0',
                 'message' => 'sometimes|string|max:2000',
             ]);
-            SupportTicket::create([
-                'public_id' => 'TCK-'.str_pad((string) (SupportTicket::withoutGlobalScopes()->count() + 1), 3, '0', STR_PAD_LEFT),
+            app(SupportTicketNumberAllocator::class)->create([
                 'company_id' => $request->user()->company_id, 'opened_by_id' => $request->user()->id,
                 'category' => 'subscription', 'subject' => 'طلب ترقية لخطة مؤسسي (Enterprise)',
                 'body' => $data['message'] ?? 'طلب تواصل مع المبيعات', 'priority' => 'high', 'status' => 'open',

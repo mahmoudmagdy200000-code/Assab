@@ -9,6 +9,7 @@ use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\SupportChannel;
 use Modules\Admin\Models\SupportTicket;
 use Modules\Admin\Models\TicketMessage;
+use Modules\Admin\Services\SupportTicketNumberAllocator;
 
 /**
  * Technical support (COMPANY_DASHBOARD_API_SPEC.md §5.1.8).
@@ -33,8 +34,7 @@ class SupportController extends AsabController
                 'subject' => 'sometimes|string|max:200', 'body' => 'required|string|min:10',
                 'priority' => 'sometimes|in:low,normal,high,urgent', 'attachments' => 'sometimes|array',
             ]);
-            $ticket = SupportTicket::create([
-                'public_id' => 'TCK-'.str_pad((string) (SupportTicket::withoutGlobalScopes()->count() + 1), 3, '0', STR_PAD_LEFT),
+            $ticket = app(SupportTicketNumberAllocator::class)->create([
                 'company_id' => $request->user()->company_id, 'opened_by_id' => $request->user()->id,
                 'category' => $data['category'], 'subject' => $data['subject'] ?? $this->subjectFor($data['category']),
                 'body' => $data['body'], 'priority' => $data['priority'] ?? 'normal', 'status' => 'open',
