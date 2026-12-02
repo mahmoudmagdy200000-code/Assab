@@ -3,6 +3,7 @@
 namespace Modules\Admin\Services;
 
 use LogicException;
+use Modules\Admin\Exceptions\SupportTicketNumberLockTimeout;
 use Modules\Admin\Models\SupportTicket;
 use PDO;
 use PDOException;
@@ -28,7 +29,11 @@ class SupportTicketNumberAllocator
                 $pdo = $connection->getPdo();
                 $lock = $pdo->prepare('SELECT GET_LOCK(?, 10)');
                 $lock->execute([$lockName]);
-                if ((int) $lock->fetchColumn() !== 1) {
+                $acquired = $lock->fetchColumn();
+                if ((string) $acquired === '0') {
+                    throw new SupportTicketNumberLockTimeout('Could not acquire the support ticket number lock.');
+                }
+                if ((int) $acquired !== 1) {
                     throw new RuntimeException('Could not acquire the support ticket number lock.');
                 }
                 $lockOwner = $pdo;
