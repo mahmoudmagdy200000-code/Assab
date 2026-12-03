@@ -22,6 +22,7 @@ use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\RealtimeBroadcaster;
 use Modules\Admin\Services\AuthService;
 use Modules\Admin\Services\CompanyMembershipAccessService;
+use Modules\Admin\Services\CredentialSyncService;
 
 /**
  * Company user management + invitations (COMPANY_DASHBOARD_API_SPEC.md §5.1.3 / §4.2).
@@ -41,6 +42,7 @@ class UserController extends AsabController
         private readonly RealtimeBroadcaster $rt,
         private readonly CompanyMembershipAccessService $membershipAccess,
         private readonly AuthService $auth,
+        private readonly CredentialSyncService $credentials,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -140,26 +142,28 @@ class UserController extends AsabController
     public function update(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->with('user')->findOrFail($id);
+            $companyId = $request->user()->company_id;
             $data = $request->validate([
                 'name' => 'sometimes|string|max:200', 'roleKey' => 'sometimes|in:head,accountant,branch,procurement,company-admin',
                 'brandId' => 'sometimes|nullable|string', 'branchId' => 'sometimes|nullable|string', 'phone' => 'sometimes|string|max:32',
             ]);
 
-            if (isset($data['roleKey']) && $cu->role_key === 'company-admin' && $data['roleKey'] !== 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ADMIN_CANNOT_DEMOTE', 'Cannot demote the last admin', 'لا يمكن تنزيل آخر أدمن', 409);
-            }
-            $effectiveRole = $data['roleKey'] ?? $cu->role_key;
-            $scope = $this->membershipAccess->resolveScope(
-                $cu->company_id,
-                $effectiveRole,
-                array_key_exists('brandId', $data) ? $data['brandId'] : $cu->brand_id,
-                array_key_exists('branchId', $data) ? $data['branchId'] : $cu->branch_id,
-            );
-            $scopeChanged = $cu->role_key !== $effectiveRole || $cu->brand_id !== $scope['brandId'] || $cu->branch_id !== $scope['branchId'];
+            $cu = DB::transaction(function () use ($companyId, $id, $data) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $lockedCu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if (isset($data['roleKey']) && $lockedCu->role_key === 'company-admin' && $data['roleKey'] !== 'company-admin' && $this->isLastAdmin($lockedCu)) {
+                    throw new AsabException('LAST_ADMIN_CANNOT_DEMOTE', 'Cannot demote the last admin', 'لا يمكن تنزيل آخر أدمن', 409);
+                }
 
-            DB::transaction(function () use ($cu, $data, $effectiveRole, $scope, $scopeChanged) {
-                $lockedCu = CompanyUser::whereKey($cu->id)->lockForUpdate()->firstOrFail();
+                $effectiveRole = $data['roleKey'] ?? $lockedCu->role_key;
+                $scope = $this->membershipAccess->resolveScope(
+                    $lockedCu->company_id,
+                    $effectiveRole,
+                    array_key_exists('brandId', $data) ? $data['brandId'] : $lockedCu->brand_id,
+                    array_key_exists('branchId', $data) ? $data['branchId'] : $lockedCu->branch_id,
+                );
+                $scopeChanged = $lockedCu->role_key !== $effectiveRole || $lockedCu->brand_id !== $scope['brandId'] || $lockedCu->branch_id !== $scope['branchId'];
+
                 $lockedUser = AsabUser::whereKey($lockedCu->user_id)->lockForUpdate()->firstOrFail();
                 if ($scopeChanged) {
                     $this->membershipAccess->syncRoleAssignment($lockedCu, $effectiveRole, $scope['brandId'], $scope['branchId']);
@@ -175,9 +179,11 @@ class UserController extends AsabController
                 if ($scopeChanged) {
                     $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 }
+
+                return $lockedCu;
             });
             if (isset($data['roleKey'])) {
-                $this->rt->userLifecycle($request->user()->company_id, 'role_changed', $cu->fresh());
+                $this->rt->userLifecycle($companyId, 'role_changed', $cu->fresh());
             }
 
             return $this->ok($this->present($cu->fresh('user'), AsabRole::pluck('name_ar', 'key')));
@@ -187,21 +193,32 @@ class UserController extends AsabController
     public function toggleStatus(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->findOrFail($id);
-            if ($cu->user_id === $request->user()->id) {
-                throw new AsabException('CANNOT_DISABLE_SELF', 'Cannot disable yourself', 'لا يمكنك إيقاف حسابك', 409);
-            }
-            if ($cu->status === 'archived') {
-                throw new AsabException('CANNOT_TOGGLE_ARCHIVED', 'Cannot toggle status of archived member', 'لا يمكن تعديل حالة عضو مؤرشف بواسطة التبديل السريع', 409);
-            }
-            if ($cu->status === 'active' && $cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot disable the last admin', 'لا يمكن إيقاف آخر أدمن نشط', 409);
-            }
-            $new = $cu->status === 'active' ? 'inactive' : 'active';
-            $cu->update(['status' => $new]);
+            $companyId = $request->user()->company_id;
+            [$cu, $new] = DB::transaction(function () use ($request, $companyId, $id) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $cu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($cu->user_id === $request->user()->id) {
+                    throw new AsabException('CANNOT_DISABLE_SELF', 'Cannot disable yourself', 'لا يمكنك إيقاف حسابك', 409);
+                }
+                if ($cu->status === 'archived') {
+                    throw new AsabException('CANNOT_TOGGLE_ARCHIVED', 'Cannot toggle status of archived member', 'لا يمكن تعديل حالة عضو مؤرشف بواسطة التبديل السريع', 409);
+                }
+                if ($cu->status === 'active' && $cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
+                    throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot disable the last admin', 'لا يمكن إيقاف آخر أدمن نشط', 409);
+                }
+                $new = $cu->status === 'active' ? 'inactive' : 'active';
+                $cu->update(['status' => $new]);
+                if ($new === 'inactive') {
+                    $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
+                    if ($user = AsabUser::whereKey($cu->user_id)->first()) {
+                        $this->credentials->revokeMobileForCompany($user, $cu->company_id);
+                    }
+                }
+
+                return [$cu, $new];
+            });
             if ($new === 'inactive') {
-                $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
-                $this->rt->userLifecycle($request->user()->company_id, 'suspended', $cu->fresh());
+                $this->rt->userLifecycle($companyId, 'suspended', $cu->fresh());
             }
 
             return $this->ok(['id' => $cu->id, 'status' => $new]);
@@ -211,13 +228,22 @@ class UserController extends AsabController
     public function destroy(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->findOrFail($id);
-            if ($cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot remove the last admin', 'لا يمكن حذف آخر أدمن', 409);
-            }
-            $cu->update(['status' => 'archived']);
-            $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
-            $this->rt->userLifecycle($request->user()->company_id, 'archived', $cu->fresh());
+            $companyId = $request->user()->company_id;
+            $cu = DB::transaction(function () use ($companyId, $id) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $cu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
+                    throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot remove the last admin', 'لا يمكن حذف آخر أدمن', 409);
+                }
+                $cu->update(['status' => 'archived']);
+                $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
+                if ($user = AsabUser::whereKey($cu->user_id)->first()) {
+                    $this->credentials->revokeMobileForCompany($user, $cu->company_id);
+                }
+
+                return $cu;
+            });
+            $this->rt->userLifecycle($companyId, 'archived', $cu->fresh());
 
             return $this->noContent();
         });
@@ -280,15 +306,21 @@ class UserController extends AsabController
             }
 
             // Pre-Implementation Correction 2:
-            // Delete Legacy tokens (session_id = null) for this user to prevent replay.
-            // Uses both morph relation and direct tokenable_id to support any model morph mapping.
-            $user->tokens()->whereNull('session_id')->lockForUpdate()->get()->each->delete();
+            // Delete Legacy tokens (session_id = null) only when the user has
+            // no active membership in another company, so other companies stay intact.
+            $hasOtherActiveCompany = CompanyUser::where('user_id', $userId)
+                ->where('company_id', '!=', $companyId)
+                ->where('status', 'active')
+                ->exists();
+            if (! $hasOtherActiveCompany) {
+                $user->tokens()->whereNull('session_id')->lockForUpdate()->get()->each->delete();
 
-            PersonalAccessToken::where('tokenable_id', $userId)
-                ->whereNull('session_id')
-                ->lockForUpdate()
-                ->get()
-                ->each->delete();
+                PersonalAccessToken::where('tokenable_id', $userId)
+                    ->whereNull('session_id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->each->delete();
+            }
         });
     }
 

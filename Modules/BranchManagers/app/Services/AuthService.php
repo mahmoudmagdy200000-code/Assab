@@ -33,7 +33,7 @@ class AuthService
             throw new \Exception('Invalid credentials ');
         }
 
-        if (! $manager->isActive()) {
+        if (! $manager->isActive() || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($manager)) {
             throw new \Exception('Account is inactive');
         }
 
@@ -121,7 +121,7 @@ class AuthService
             throw new BranchManagerAuthException('Invalid credentials', 'bad_password');
         }
 
-        if (! $manager->isActive()) {
+        if (! $manager->isActive() || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($manager)) {
             throw new BranchManagerAuthException('Account is inactive', 'inactive');
         }
 

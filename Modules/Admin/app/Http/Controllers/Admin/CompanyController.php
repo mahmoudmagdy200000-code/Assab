@@ -8,12 +8,15 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Models\AdminSession;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Notifications\SubscriptionReminderNotification;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
@@ -198,7 +201,12 @@ class CompanyController extends AsabController
     public function destroy(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            $this->findScopedCompany($id)->delete();
+            $scoped = $this->findScopedCompany($id);
+            DB::transaction(function () use ($scoped) {
+                $company = AsabCompany::whereKey($scoped->id)->lockForUpdate()->firstOrFail();
+                $this->revokeCompanySessionsAndTokens($company->id);
+                $company->delete();
+            });
 
             return $this->noContent();
         });
@@ -217,8 +225,16 @@ class CompanyController extends AsabController
     private function setStatus(string $id, string $status): JsonResponse
     {
         return $this->run(function () use ($id, $status) {
-            $company = $this->findScopedCompany($id);
-            $company->update(['status' => $status]);
+            $scoped = $this->findScopedCompany($id);
+            $company = DB::transaction(function () use ($scoped, $status) {
+                $company = AsabCompany::whereKey($scoped->id)->lockForUpdate()->firstOrFail();
+                $company->update(['status' => $status]);
+                if ($status === 'suspended') {
+                    $this->revokeCompanySessionsAndTokens($company->id);
+                }
+
+                return $company;
+            });
 
             // Notify the company's dashboard in real time when it is suspended (spec §8).
             if ($status === 'suspended') {
@@ -230,6 +246,72 @@ class CompanyController extends AsabController
 
             return $this->ok($this->present($company));
         });
+    }
+
+    /**
+     * Revoke all dashboard sessions, tokens, and linked mobile tokens scoped to
+     * this company without touching sessions/memberships in other companies.
+     */
+    private function revokeCompanySessionsAndTokens(string $companyId): void
+    {
+        $sessions = AdminSession::where('company_id', $companyId)
+            ->whereNull('revoked_at')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        $tokenIds = [];
+        foreach ($sessions as $session) {
+            $session->update(['revoked_at' => now()]);
+            foreach (['current_access_token_id', 'current_refresh_token_id', 'legacy_access_token_id'] as $col) {
+                if ($session->{$col}) {
+                    $tokenIds[] = $session->{$col};
+                }
+            }
+        }
+
+        $sessionIds = $sessions->pluck('id')->all();
+        if ($sessionIds !== []) {
+            $familyTokenIds = PersonalAccessToken::whereIn('session_id', $sessionIds)->pluck('id')->all();
+            $tokenIds = array_merge($tokenIds, $familyTokenIds);
+        }
+
+        if ($tokenIds !== []) {
+            $tokenIds = array_values(array_unique($tokenIds));
+            sort($tokenIds);
+            PersonalAccessToken::whereIn('id', $tokenIds)
+                ->orderBy('id', 'asc')
+                ->lockForUpdate()
+                ->get()
+                ->each->delete();
+        }
+
+        $userIds = CompanyUser::where('company_id', $companyId)->pluck('user_id')->all();
+        $primaryUserIds = AsabUser::withoutGlobalScope('tenant')
+            ->where('company_id', $companyId)
+            ->pluck('id')
+            ->all();
+        $allUserIds = array_values(array_unique(array_merge($userIds, $primaryUserIds)));
+
+        $credentials = app(CredentialSyncService::class);
+        foreach ($allUserIds as $userId) {
+            $user = AsabUser::withoutGlobalScope('tenant')->whereKey($userId)->first();
+            if (! $user) {
+                continue;
+            }
+            $hasOtherActiveCompany = CompanyUser::where('user_id', $userId)
+                ->where('company_id', '!=', $companyId)
+                ->where('status', 'active')
+                ->exists();
+            if (! $hasOtherActiveCompany) {
+                PersonalAccessToken::where('tokenable_id', $userId)
+                    ->whereNull('session_id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->each->delete();
+            }
+            $credentials->revokeMobileForCompany($user, $companyId);
+        }
     }
 
     public function upgrade(Request $request, string $id): JsonResponse

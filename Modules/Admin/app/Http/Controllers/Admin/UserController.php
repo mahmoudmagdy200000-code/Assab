@@ -314,19 +314,33 @@ class UserController extends AsabController
             $data = $request->validate($rules, self::ACCOUNTANT_SCOPE_MESSAGES);
 
             DB::transaction(function () use ($user, $assignment, $roleKey, $data) {
-                $user->update(array_filter([
+                if (($data['status'] ?? null) === 'inactive' && $user->company_id !== null) {
+                    AsabCompany::whereKey($user->company_id)->lockForUpdate()->first();
+                    $this->assertNotLastCompanyAdmin($user);
+                }
+
+                $lockedUser = AsabUser::whereKey($user->id)->lockForUpdate()->firstOrFail();
+                $lockedUser->update(array_filter([
                     'name' => $data['name'] ?? null,
                     'phone' => $data['phone'] ?? null,
                     'status' => $data['status'] ?? null,
                     'reports_to_id' => $data['reportsTo'] ?? null,
                 ], fn ($v) => $v !== null));
 
-                if ($assignment && ($updates = $this->assignmentUpdates($roleKey, $data)) !== []) {
+                $updates = $assignment ? $this->assignmentUpdates($roleKey, $data) : [];
+                if ($assignment && $updates !== []) {
                     $assignment->update($updates);
                 }
 
                 if ($roleKey === 'branch' && ! empty($data['branches'][0])) {
-                    $this->managerSync->sync($user->id, $data['branches'][0]);
+                    $this->managerSync->sync($lockedUser->id, $data['branches'][0]);
+                }
+
+                if (($data['status'] ?? null) === 'inactive') {
+                    $this->auth->invalidateAllSessionsAndTokens($lockedUser);
+                    $this->credentials->disableOnMobile($lockedUser, allowOpenHandoverTokenRevoke: true);
+                } elseif ($updates !== []) {
+                    $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 }
             });
 
@@ -339,14 +353,19 @@ class UserController extends AsabController
         return $this->run(function () use ($id) {
             $user = AsabUser::findOrFail($id);
             DB::transaction(function () use ($user) {
-                $user->tokens()->delete();
+                if ($user->company_id !== null) {
+                    AsabCompany::whereKey($user->company_id)->lockForUpdate()->first();
+                    $this->assertNotLastCompanyAdmin($user);
+                }
+                $lockedUser = AsabUser::whereKey($user->id)->lockForUpdate()->firstOrFail();
+                $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 // Removing the dashboard user must also close the mobile login
                 // it provisioned; asab_users alone cannot reach the legacy guards.
-                $this->credentials->disableOnMobile($user);
+                $this->credentials->disableOnMobile($lockedUser, allowOpenHandoverTokenRevoke: true);
                 // ...and drop its identity links, or the legacy row stays claimed
                 // by a deleted user and re-creating the account 422s as ambiguous.
-                $this->identity->releaseDashboard($user->id);
-                $user->delete();
+                $this->identity->releaseDashboard($lockedUser->id);
+                $lockedUser->delete();
             });
 
             return $this->noContent();
@@ -632,19 +651,53 @@ class UserController extends AsabController
             $user = AsabUser::findOrFail($id);
 
             DB::transaction(function () use ($user, $status) {
-                $user->update(['status' => $status]);
+                if ($status === 'inactive' && $user->company_id !== null) {
+                    AsabCompany::whereKey($user->company_id)->lockForUpdate()->first();
+                    $this->assertNotLastCompanyAdmin($user);
+                }
+
+                $lockedUser = AsabUser::whereKey($user->id)->lockForUpdate()->firstOrFail();
+                $lockedUser->update(['status' => $status]);
 
                 // Deactivating has to reach the mobile login too. Reactivating
                 // deliberately does NOT: the legacy row may have been disabled
                 // for its own reasons, which this flag does not know about.
                 if ($status === 'inactive') {
-                    $user->tokens()->delete();
-                    $this->credentials->disableOnMobile($user);
+                    $this->auth->invalidateAllSessionsAndTokens($lockedUser);
+                    $this->credentials->disableOnMobile($lockedUser, allowOpenHandoverTokenRevoke: true);
                 }
             });
 
-            return $this->ok($this->present($user->load(['roleAssignments', 'reportsTo:id,name'])));
+            return $this->ok($this->present($user->fresh(['roleAssignments', 'reportsTo:id,name'])));
         });
+    }
+
+    private function assertNotLastCompanyAdmin(AsabUser $user): void
+    {
+        if ($user->company_id === null) {
+            return;
+        }
+
+        $cu = CompanyUser::where('company_id', $user->company_id)
+            ->where('user_id', $user->id)
+            ->where('role_key', 'company-admin')
+            ->where('status', 'active')
+            ->lockForUpdate()
+            ->first();
+
+        if (! $cu) {
+            return;
+        }
+
+        $hasOtherActiveAdmin = CompanyUser::where('company_id', $user->company_id)
+            ->where('role_key', 'company-admin')
+            ->where('status', 'active')
+            ->where('id', '!=', $cu->id)
+            ->exists();
+
+        if (! $hasOtherActiveAdmin) {
+            throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot disable the last admin', 'لا يمكن إيقاف آخر أدمن نشط', 409);
+        }
     }
 
     /**

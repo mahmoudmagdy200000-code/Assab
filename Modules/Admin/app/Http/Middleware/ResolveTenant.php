@@ -4,8 +4,10 @@ namespace Modules\Admin\Http\Middleware;
 
 use Closure;
 use Illuminate\Http\Request;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
+use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Services\TenantCompanyResolver;
 use Modules\Admin\Support\TenantContext;
 use Symfony\Component\HttpFoundation\Response;
@@ -50,6 +52,13 @@ class ResolveTenant
                 'error' => ['code' => 'UNAUTHORIZED', 'message' => 'Authentication required', 'messageAr' => 'يلزم تسجيل الدخول'],
                 'requestId' => 'req_'.strtoupper(bin2hex(random_bytes(6))),
             ], 401);
+        }
+
+        if ($user->status !== 'active') {
+            return response()->json([
+                'error' => ['code' => 'USER_INACTIVE', 'message' => 'User account is not active', 'messageAr' => 'الحساب غير مُفعّل'],
+                'requestId' => 'req_'.strtoupper(bin2hex(random_bytes(6))),
+            ], 403);
         }
 
         // F2-A / F2-B: Validate authoritative business role assignment (Deterministic Order).
@@ -132,6 +141,26 @@ class ResolveTenant
                 'error' => ['code' => 'WRONG_TENANT', 'message' => 'User is not attached to a company', 'messageAr' => 'المستخدم غير مرتبط بشركة'],
                 'requestId' => 'req_'.strtoupper(bin2hex(random_bytes(6))),
             ], 403);
+        }
+
+        if (! $ctx->isGlobalAdmin() && ! $ctx->isPlatform && $ctx->companyId !== null) {
+            $company = AsabCompany::where('id', $ctx->companyId)->first();
+            if (! $company || $company->status === 'suspended') {
+                return response()->json([
+                    'error' => ['code' => 'USER_INACTIVE', 'message' => 'Company is not active', 'messageAr' => 'الشركة غير نشطة'],
+                    'requestId' => 'req_'.strtoupper(bin2hex(random_bytes(6))),
+                ], 403);
+            }
+
+            $membership = CompanyUser::where('company_id', $ctx->companyId)
+                ->where('user_id', $user->id)
+                ->first();
+            if ($membership !== null && $membership->status !== 'active') {
+                return response()->json([
+                    'error' => ['code' => 'MEMBERSHIP_INACTIVE', 'message' => 'User membership in company is not active', 'messageAr' => 'عضوية المستخدم في الشركة غير نشطة'],
+                    'requestId' => 'req_'.strtoupper(bin2hex(random_bytes(6))),
+                ], 403);
+            }
         }
 
         return $next($request);

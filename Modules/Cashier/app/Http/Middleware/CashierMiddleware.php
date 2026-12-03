@@ -25,7 +25,7 @@ class CashierMiddleware
             ], 403);
         }
 
-        if (! auth()->user()->isActive()) {
+        if (! auth()->user()->isActive() || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed(auth()->user())) {
             return response()->json([
                 'success' => false,
                 'message' => 'Your account is not active. Please contact your manager.',
