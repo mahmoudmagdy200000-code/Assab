@@ -4,6 +4,7 @@ namespace Modules\Admin\Services;
 
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\CompanySubscription;
@@ -109,6 +110,19 @@ class PlanLimitService
         if (($q['used'] + 1) / $q['max'] >= 0.8) {
             $this->rt->quotaWarning($companyId, $resource, $q['used'] + 1, $q['max']);
         }
+    }
+
+    /**
+     * Serialize quota-consuming writes for a company. Call only inside the
+     * transaction that performs the corresponding write so usage and mutation
+     * are checked against the same company-level lock on MySQL.
+     */
+    public function lockCompanyForQuota(string $companyId): void
+    {
+        AsabCompany::withoutGlobalScopes()
+            ->whereKey($companyId)
+            ->lockForUpdate()
+            ->firstOrFail();
     }
 
     /**

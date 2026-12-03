@@ -157,11 +157,12 @@ class OrgController extends AsabController
             ]);
             $restaurant = AsabRestaurant::where('company_id', $companyId)->findOrFail($data['restaurantId']);
             // Pending branches still consume a quota slot (prevents spamming requests).
-            $this->limits->assertCanAdd($companyId, 'branches');
-
             // CMP-4: a tenant-created branch is inactive + pending_review until a
             // platform admin approves it («سيظهر بعد مراجعة الإدارة»).
             $branch = DB::transaction(function () use ($data, $companyId, $restaurant) {
+                $this->limits->lockCompanyForQuota($companyId);
+                $this->limits->assertCanAdd($companyId, 'branches');
+
                 $branch = \Modules\Branch\Models\Branch::create([
                     'name' => $data['name'], 'location' => $data['address'] ?? $data['city'],
                     'manager' => $data['managerName'] ?? null, 'status' => 'inactive',
