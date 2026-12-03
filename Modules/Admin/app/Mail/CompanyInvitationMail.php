@@ -3,15 +3,15 @@
 namespace Modules\Admin\Mail;
 
 use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
 use Illuminate\Mail\Mailable;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * CMP-3 — the company-staff invitation email carrying the accept link. Queued so
- * inviting a member never blocks the request.
+ * CMP-3 — the company-staff invitation email carrying the accept link. The queued
+ * delivery waits for the surrounding invitation transaction to commit.
  */
-class CompanyInvitationMail extends Mailable implements ShouldQueue
+class CompanyInvitationMail extends Mailable implements ShouldQueueAfterCommit
 {
     use Queueable, SerializesModels;
 
