@@ -94,14 +94,23 @@ class OnboardController extends AsabController
                 'password' => 'required|string|min:8', 'phone' => 'sometimes|nullable|string|max:32',
             ]);
 
-            $acceptance = DB::transaction(function () use ($data, $request) {
-                // Serialize consumers of one invite. Re-read its state after any
-                // competing acceptance commits so only one request can create a
-                // membership and session family.
-                $inv = CompanyInvitation::where('token', $data['token'])->lockForUpdate()->first();
-                if (! $inv || $inv->status !== 'pending') {
-                    throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
-                }
+              // Identify the company first, then acquire the shared quota lock
+              // before locking the invitation. All seat consuming paths use this
+              // lock order so concurrent acceptance cannot oversubscribe the plan.
+              $candidate = CompanyInvitation::where('token', $data['token'])->first();
+              if (! $candidate || $candidate->status !== 'pending') {
+                  throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
+              }
+
+              $acceptance = DB::transaction(function () use ($data, $request, $candidate) {
+                  $this->limits->lockCompanyForQuota($candidate->company_id);
+                  $inv = CompanyInvitation::whereKey($candidate->getKey())
+                      ->where('token', $data['token'])
+                      ->lockForUpdate()
+                      ->first();
+                  if (! $inv || $inv->status !== 'pending') {
+                      throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
+                  }
                 if ($inv->expires_at->isPast()) {
                     $inv->update(['status' => 'expired']);
 
@@ -117,6 +126,9 @@ class OnboardController extends AsabController
                 }
                 // Never overwrite an established account's password on accept.
                 $preservePassword = $existing && $existing->company_id !== null;
+                  if (! $preservePassword) {
+                      $this->limits->assertCanAdd($inv->company_id, 'users');
+                  }
 
                 $user = AsabUser::updateOrCreate(['email' => $inv->email], array_merge([
                     'company_id' => $inv->company_id, 'name' => $data['name'], 'avatar' => mb_substr($data['name'], 0, 1),
