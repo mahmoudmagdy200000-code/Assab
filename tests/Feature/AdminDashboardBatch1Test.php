@@ -14,6 +14,7 @@ use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\Attachment;
 use Modules\Admin\Models\AuditLog;
+use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\ReportDistribution;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
 use Modules\Branch\Models\Branch;
@@ -70,6 +71,12 @@ class AdminDashboardBatch1Test extends TestCase
             'status' => 'active',
         ]);
         AsabUserRole::create(['user_id' => $coAdmin->id, 'role_key' => 'company-admin', 'scope' => 'all']);
+        CompanyUser::create([
+            'company_id' => $company->id,
+            'user_id' => $coAdmin->id,
+            'role_key' => 'company-admin',
+            'status' => 'active',
+        ]);
 
         return [$company, $coAdmin];
     }

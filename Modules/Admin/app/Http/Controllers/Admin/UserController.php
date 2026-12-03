@@ -11,10 +11,12 @@ use Illuminate\Validation\Rule;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AdminSession;
 use Modules\Admin\Models\AsabUserRole;
+use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
 use Modules\Admin\Services\AccountantModuleService;
 use Modules\Admin\Services\AccountantScopeService;
@@ -95,7 +97,7 @@ class UserController extends AsabController
                 'email' => 'required|email|max:191|unique:asab_users,email',
                 'phone' => 'nullable|string|max:32',
                 'role' => 'required|in:admin,head,accountant,branch,procurement,supplier,brand-owner',
-                'companyId' => 'nullable|string',
+                'companyId' => ['nullable', 'uuid', Rule::exists('asab_companies', 'id')->whereNull('deleted_at')],
                 'brands' => 'nullable|array',
                 'restaurants' => 'nullable|array',
                 'branches' => 'nullable|array',
@@ -138,6 +140,9 @@ class UserController extends AsabController
                 // (PATCH /admin/accountants/{id}/assignments).
                 $rules['restaurants'] = 'prohibited';
                 $rules['scope'] = 'prohibited';
+            } elseif ($role === 'brand-owner') {
+                $rules['companyId'] = ['required', 'uuid', Rule::exists('asab_companies', 'id')->whereNull('deleted_at')];
+                $rules['brands.*'] = ['uuid', Rule::exists('asab_brands', 'id')->whereNull('deleted_at')];
             } elseif ($role === 'supplier') {
                 // OPTIONAL since 2026-07-20. A supplier contracts with ASAB and
                 // serves every company, so there is usually no company directory
@@ -155,6 +160,22 @@ class UserController extends AsabController
             // (reported 2026-08-04). The wizard sends brands, brands name a
             // company, so derive it instead of storing NULL.
             $data['companyId'] = $this->resolveAssignedCompanyId($data);
+
+            if ($data['role'] === 'brand-owner' && ! empty($data['brands'])) {
+                $foreignCount = AsabBrand::withoutGlobalScope('tenant')
+                    ->whereIn('id', $data['brands'])
+                    ->where('company_id', '!=', $data['companyId'])
+                    ->count();
+                if ($foreignCount > 0) {
+                    throw new AsabException(
+                        'BRAND_NOT_IN_COMPANY',
+                        'The selected brands do not belong to this company.',
+                        'العلامات المختارة لا تتبع الشركة المحددة.',
+                        422,
+                        ['brands' => ['العلامات المختارة لا تتبع الشركة المحددة.']],
+                    );
+                }
+            }
 
             // One temporary password: used for the account and (optionally) emailed
             // so the user can sign in (Admin dashboard batch 1, Part B).
@@ -182,6 +203,13 @@ class UserController extends AsabController
                     'role_key' => $data['role'],
                     'module_keys' => $data['modules'] ?? [],
                 ], $this->assignmentAttributes($data['role'], $data)));
+
+                if ($user->company_id !== null) {
+                    CompanyUser::firstOrCreate(
+                        ['company_id' => $user->company_id, 'user_id' => $user->id],
+                        ['role_key' => $data['role'], 'status' => $user->status]
+                    );
+                }
 
                 // Roles that also exist in the mobile world get the SAME password
                 // written to their legacy table, so the one email below opens both
@@ -336,68 +364,260 @@ class UserController extends AsabController
         return $this->run(function () use ($request) {
             $validated = $request->validate([
                 'file' => 'required|file',
+                'companyId' => ['nullable', 'uuid', Rule::exists('asab_companies', 'id')->whereNull('deleted_at')],
                 'sendLoginEmail' => 'sometimes|boolean',
             ]);
             $file = $request->file('file');
-            $rows = array_map('str_getcsv', file($file->getRealPath()));
-            $header = array_map('trim', array_shift($rows) ?? []);
+            $rawRows = array_map('str_getcsv', file($file->getRealPath()));
+            $header = array_map('trim', array_shift($rawRows) ?? []);
+            if ($header === [] || $header === ['']) {
+                throw new AsabException(
+                    'VALIDATION_ERROR',
+                    'Import aborted atomically because the CSV header is missing.',
+                    'تم إيقاف الاستيراد بالكامل لعدم وجود ترويسة صالحة في الملف.',
+                    422,
+                    ['errors' => [['row' => 1, 'field' => 'csv', 'message' => 'missing CSV header']], 'imported' => 0, 'skipped' => 0],
+                );
+            }
             $sendLoginEmail = $validated['sendLoginEmail'] ?? true;
+            $defaultCompanyId = $validated['companyId'] ?? $request->user()->company_id;
+            $allowedRoles = ['admin', 'head', 'accountant', 'branch', 'procurement', 'supplier', 'brand-owner'];
+            $allowedScopes = ['all', 'brand', 'restaurant', 'branch'];
+            $allowedStatuses = ['active', 'inactive'];
 
-            $imported = 0;
+            $parseIds = static function ($raw): array {
+                if (! is_string($raw) || trim($raw) === '') {
+                    return [];
+                }
+
+                return array_values(array_filter(array_map('trim', preg_split('/[;|,]/', $raw) ?: [])));
+            };
+
+            $prepared = [];
             $skipped = 0;
-            $emailFailed = 0;
             $errors = [];
-            foreach ($rows as $i => $row) {
-                $data = @array_combine($header, $row);
-                $email = $data['email'] ?? $data['البريد'] ?? null;
-                $name = $data['name'] ?? $data['الاسم'] ?? null;
-                if (! $email || ! $name) {
-                    $errors[] = ['row' => $i + 2, 'field' => 'email/name', 'message' => 'missing required fields'];
+            $seenEmails = [];
+
+            foreach ($rawRows as $i => $row) {
+                if (count($row) === 1 && trim((string) ($row[0] ?? '')) === '') {
+                    continue;
+                }
+                $line = $i + 2;
+                if (count($row) !== count($header)) {
+                    $errors[] = ['row' => $line, 'field' => 'csv', 'message' => 'malformed CSV column count'];
 
                     continue;
                 }
-                // withTrashed: asab_users.email is uniquely indexed regardless of
-                // deleted_at, so a soft-deleted row still owns the address.
+                $data = array_combine($header, $row);
+                $email = trim((string) ($data['email'] ?? $data['البريد'] ?? ''));
+                $name = trim((string) ($data['name'] ?? $data['الاسم'] ?? ''));
+                $role = trim((string) ($data['role'] ?? $data['الدور'] ?? 'accountant'));
+                if ($email === '' || $name === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                    $errors[] = ['row' => $line, 'field' => 'email/name', 'message' => 'missing or invalid email/name'];
+
+                    continue;
+                }
+                if (! in_array($role, $allowedRoles, true)) {
+                    $errors[] = ['row' => $line, 'field' => 'role', 'message' => "unsupported role '{$role}'"];
+
+                    continue;
+                }
+                $lowerEmail = mb_strtolower($email);
+                if (isset($seenEmails[$lowerEmail])) {
+                    $errors[] = ['row' => $line, 'field' => 'email', 'message' => 'duplicate email in import batch'];
+
+                    continue;
+                }
+                $seenEmails[$lowerEmail] = true;
+
                 if (AsabUser::withTrashed()->where('email', $email)->exists()) {
                     $skipped++;
 
                     continue;
                 }
-                $temporaryPassword = TemporaryPassword::generate();
-                $user = AsabUser::create([
-                    'company_id' => $request->user()->company_id,
-                    'name' => $name,
-                    'email' => $email,
-                    'phone' => $data['phone'] ?? null,
-                    'password' => Hash::make($temporaryPassword),
-                    'avatar' => mb_substr($name, 0, 1),
-                    'status' => 'active',
-                ]);
-                $role = $data['role'] ?? 'accountant';
-                // CSV carries no brand/branch columns; scoped roles fail closed
-                // (empty ids -> resolver returns nothing) until an admin assigns,
-                // instead of granting company-wide 'all' visibility. For the same
-                // reason this path must NOT run the legacy provisioners: with no
-                // supplierId/branches column there is nothing to link a mobile
-                // login to, and a half-provisioned one is worse than none.
-                $scope = match ($role) {
-                    'accountant' => 'brand',
-                    'branch' => 'branch',
-                    default => 'all',
-                };
-                AsabUserRole::create(['user_id' => $user->id, 'role_key' => $role, 'scope' => $scope]);
-                $imported++;
 
-                if ($sendLoginEmail && ! $this->emailTemporaryPassword($user, $temporaryPassword)) {
-                    $emailFailed++;
+                $brandIds = $parseIds($data['brand_ids'] ?? $data['brands'] ?? '');
+                $branchIds = $parseIds($data['branch_ids'] ?? $data['branches'] ?? '');
+                $restaurantIds = $parseIds($data['restaurant_ids'] ?? $data['restaurants'] ?? '');
+                $supplierId = trim((string) ($data['supplier_id'] ?? $data['supplierId'] ?? '')) ?: null;
+                $rowScope = trim((string) ($data['scope'] ?? '')) ?: null;
+                $rowStatus = trim((string) ($data['status'] ?? '')) ?: 'active';
+
+                if (! in_array($rowStatus, $allowedStatuses, true)) {
+                    $errors[] = ['row' => $line, 'field' => 'status', 'message' => "unsupported status '{$rowStatus}'"];
+
+                    continue;
+                }
+                if ($rowScope !== null && ! in_array($rowScope, $allowedScopes, true)) {
+                    $errors[] = ['row' => $line, 'field' => 'scope', 'message' => "unsupported scope '{$rowScope}'"];
+
+                    continue;
+                }
+
+                $rowCompanyId = trim((string) ($data['company_id'] ?? $data['companyId'] ?? '')) ?: $defaultCompanyId;
+                $rowPayload = [
+                    'role' => $role,
+                    'companyId' => $rowCompanyId,
+                    'brands' => $brandIds,
+                    'branches' => $branchIds,
+                    'restaurants' => $restaurantIds,
+                    'supplierId' => $supplierId,
+                    'scope' => $rowScope,
+                ];
+                $rowCompanyId = $this->resolveAssignedCompanyId($rowPayload);
+
+                if (in_array($role, ['head', 'accountant', 'branch', 'procurement', 'brand-owner'], true) && ! $rowCompanyId) {
+                    $errors[] = ['row' => $line, 'field' => 'companyId', 'message' => 'companyId is required for tenant-bound role'];
+
+                    continue;
+                }
+                if ($rowCompanyId !== null && ! AsabCompany::whereKey($rowCompanyId)->exists()) {
+                    $errors[] = ['row' => $line, 'field' => 'companyId', 'message' => 'target company does not exist'];
+
+                    continue;
+                }
+                if ($role === 'accountant') {
+                    if ($brandIds === []) {
+                        $errors[] = ['row' => $line, 'field' => 'brand_ids', 'message' => 'accountant row requires brand_ids'];
+
+                        continue;
+                    }
+                    if ($restaurantIds !== []) {
+                        $errors[] = ['row' => $line, 'field' => 'restaurant_ids', 'message' => 'accountant row must not specify restaurant_ids'];
+
+                        continue;
+                    }
+                    if ($rowScope !== null) {
+                        $errors[] = ['row' => $line, 'field' => 'scope', 'message' => "accountant scope is fixed to 'brand' and cannot be overridden"];
+
+                        continue;
+                    }
+                }
+                if ($brandIds !== []) {
+                    $validBrandsCount = AsabBrand::withoutGlobalScope('tenant')
+                        ->whereIn('id', $brandIds)
+                        ->when($rowCompanyId !== null, fn ($q) => $q->where('company_id', $rowCompanyId))
+                        ->count();
+                    if ($validBrandsCount !== count(array_unique($brandIds))) {
+                        $errors[] = ['row' => $line, 'field' => 'brand_ids', 'message' => 'one or more brand_ids invalid or belong to another company'];
+
+                        continue;
+                    }
+                }
+                if ($restaurantIds !== []) {
+                    $validRestaurantsCount = AsabRestaurant::withoutGlobalScope('tenant')
+                        ->whereIn('id', $restaurantIds)
+                        ->when($rowCompanyId !== null, fn ($q) => $q->where('company_id', $rowCompanyId))
+                        ->count();
+                    if ($validRestaurantsCount !== count(array_unique($restaurantIds))) {
+                        $errors[] = ['row' => $line, 'field' => 'restaurant_ids', 'message' => 'one or more restaurant_ids invalid or belong to another company'];
+
+                        continue;
+                    }
+                }
+                if ($role === 'branch' && count($branchIds) !== 1) {
+                    $errors[] = ['row' => $line, 'field' => 'branch_ids', 'message' => 'branch row requires exactly one branch_id'];
+
+                    continue;
+                }
+                if ($branchIds !== [] && $rowCompanyId !== null) {
+                    $validBranchesCount = Branch::whereIn('id', $branchIds)->where('asab_company_id', $rowCompanyId)->count();
+                    if ($validBranchesCount !== count(array_unique($branchIds))) {
+                        $errors[] = ['row' => $line, 'field' => 'branch_ids', 'message' => 'branch_ids invalid or belong to another company'];
+
+                        continue;
+                    }
+                }
+                if ($role === 'supplier' && $supplierId !== null) {
+                    $supplierValid = \Modules\Admin\Models\AsabSupplier::withoutGlobalScope('tenant')
+                        ->whereKey($supplierId)
+                        ->when($rowCompanyId !== null, fn ($q) => $q->where('company_id', $rowCompanyId))
+                        ->exists();
+                    if (! $supplierValid) {
+                        $errors[] = ['row' => $line, 'field' => 'supplier_id', 'message' => 'supplier_id invalid or belongs to another company'];
+
+                        continue;
+                    }
+                }
+
+                $prepared[] = [
+                    'email' => $email,
+                    'name' => $name,
+                    'phone' => trim((string) ($data['phone'] ?? $data['الجوال'] ?? '')) ?: null,
+                    'role' => $role,
+                    'status' => $rowStatus,
+                    'scope' => $rowScope,
+                    'companyId' => $rowCompanyId,
+                    'brands' => $brandIds,
+                    'branches' => $branchIds,
+                    'restaurants' => $restaurantIds,
+                    'supplierId' => $supplierId,
+                ];
+            }
+
+            if ($errors !== []) {
+                throw new AsabException(
+                    'VALIDATION_ERROR',
+                    'Import aborted atomically because one or more CSV rows failed validation.',
+                    'تم إيقاف الاستيراد بالكامل لوجود أخطاء في صفوف الملف.',
+                    422,
+                    ['errors' => $errors, 'imported' => 0, 'skipped' => 0],
+                );
+            }
+
+            $pendingEmails = DB::transaction(function () use ($prepared) {
+                $out = [];
+                foreach ($prepared as $item) {
+                    $temporaryPassword = TemporaryPassword::generate();
+                    $user = AsabUser::create([
+                        'company_id' => $item['companyId'],
+                        'name' => $item['name'],
+                        'email' => $item['email'],
+                        'phone' => $item['phone'],
+                        'password' => Hash::make($temporaryPassword),
+                        'must_change_password' => true,
+                        'avatar' => mb_substr($item['name'], 0, 1),
+                        'status' => $item['status'],
+                        'default_page' => $this->defaultPage($item['role']),
+                    ]);
+
+                    AsabUserRole::create(array_merge([
+                        'user_id' => $user->id,
+                        'role_key' => $item['role'],
+                        'module_keys' => [],
+                    ], $this->assignmentAttributes($item['role'], $item)));
+
+                    if ($user->company_id !== null) {
+                        CompanyUser::firstOrCreate(
+                            ['company_id' => $user->company_id, 'user_id' => $user->id],
+                            ['role_key' => $item['role'], 'status' => $item['status']]
+                        );
+                    }
+
+                    if ($item['role'] !== 'supplier' || $item['supplierId'] !== null || $item['companyId'] === null) {
+                        $this->provisioners->for($item['role'])?->provision($user, $item, $temporaryPassword);
+                    }
+
+                    $out[] = ['user' => $user, 'password' => $temporaryPassword];
+                }
+
+                return $out;
+            });
+
+            $emailFailed = 0;
+            if ($sendLoginEmail) {
+                foreach ($pendingEmails as $entry) {
+                    if (! $this->emailTemporaryPassword($entry['user'], $entry['password'])) {
+                        $emailFailed++;
+                    }
                 }
             }
 
             return $this->ok([
-                'imported' => $imported,
+                'imported' => count($pendingEmails),
                 'skipped' => $skipped,
                 'emailFailed' => $emailFailed,
-                'errors' => $errors,
+                'errors' => [],
             ]);
         });
     }
