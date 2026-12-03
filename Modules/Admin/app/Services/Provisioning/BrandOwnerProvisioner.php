@@ -34,22 +34,29 @@ class BrandOwnerProvisioner implements LegacyProvisioner
         }
 
         $existingOwnerId = $this->identity->legacyIdFor($user->id, AsabIdentityMap::ENTITY_BRAND_OWNER);
-        $mobileOwner = MobileBrandOwner::withTrashed()
-            ->where(function ($q) use ($user, $existingOwnerId) {
-                $q->where('email', $user->email);
-                if ($existingOwnerId !== null) {
-                    $q->orWhere('id', $existingOwnerId);
-                }
-            })
-            ->first();
 
-        if ($mobileOwner && $this->identity->legacyClaimedByOther(AsabIdentityMap::ENTITY_BRAND_OWNER, $mobileOwner->id, $user->id)) {
-            throw new AsabException(
-                'BRAND_OWNER_LOGIN_AMBIGUOUS',
-                'Another user already owns this brand-owner mobile login.',
-                'مستخدم آخر يملك بالفعل حساب الموبايل الخاص بمالك العلامة هذا.',
-                422,
-            );
+        if ($existingOwnerId !== null) {
+            $mobileOwner = MobileBrandOwner::withTrashed()->find($existingOwnerId);
+            if ($mobileOwner && $this->identity->legacyClaimedByOther(AsabIdentityMap::ENTITY_BRAND_OWNER, $mobileOwner->id, $user->id)) {
+                throw new AsabException(
+                    'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                    'Another user already owns this brand-owner mobile login.',
+                    'مستخدم آخر يملك بالفعل حساب الموبايل الخاص بمالك العلامة هذا.',
+                    422,
+                );
+            }
+        } else {
+            // Do NOT claim an unlinked or conflicting legacy BrandOwner account by email alone.
+            $conflictingMobile = MobileBrandOwner::withTrashed()->where('email', $user->email)->first();
+            if ($conflictingMobile !== null) {
+                throw new AsabException(
+                    'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                    'An unlinked or conflicting legacy brand-owner account already uses this email.',
+                    'يوجد حساب مالك علامة قديم غير مربوط أو متعارض يستخدم هذا البريد الإلكتروني بالفعل.',
+                    422,
+                );
+            }
+            $mobileOwner = null;
         }
 
         if ($mobileOwner) {

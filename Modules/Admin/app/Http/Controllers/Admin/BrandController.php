@@ -252,21 +252,27 @@ class BrandController extends AsabController
 
     /**
      * Resolve a brand's eligible owner user strictly within the brand's company,
-     * requiring active user status, brand-owner role, and active company membership.
+     * verifying brand ownership, brand scope, brand-owner role, active status,
+     * and active company membership.
      */
     private function resolveBrandOwner(AsabBrand $b): ?AsabUser
     {
         $eligible = fn ($q) => $q->where('company_id', $b->company_id)
             ->where('status', 'active')
-            ->whereHas('roleAssignments', fn ($r) => $r->where('role_key', 'brand-owner'))
+            ->whereHas('roleAssignments', function ($r) use ($b) {
+                $r->where('role_key', 'brand-owner')
+                    ->where(function ($scopeQuery) use ($b) {
+                        $scopeQuery->where('scope', 'all')
+                            ->orWhereJsonContains('brand_ids', $b->id);
+                    });
+            })
             ->whereHas('companyMemberships', fn ($m) => $m->where('company_id', $b->company_id)
                 ->where('status', 'active'));
 
+        // Explicit owner_user_id takes sole authority; do NOT fall back to email
+        // if the bound owner user is inactive, lacks brand scope, or left.
         if ($b->owner_user_id) {
-            $user = $eligible(AsabUser::whereKey($b->owner_user_id))->first();
-            if ($user) {
-                return $user;
-            }
+            return $eligible(AsabUser::whereKey($b->owner_user_id))->first();
         }
 
         if ($b->owner_email) {

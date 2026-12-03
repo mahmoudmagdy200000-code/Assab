@@ -226,4 +226,115 @@ class P01IdentityProvisioningTest extends TestCase
         $this->assertTrue(Hash::check('OriginalHashPass1', $foreignAcc->fresh()->password));
         $this->assertTrue(Hash::check('OriginalHashPass2', $inactiveCa->fresh()->password));
     }
+
+    public function test_aud01_brand_owner_reset_requires_brand_scope_and_no_fallback_on_bound_owner(): void
+    {
+        $otherBrandInA = AsabBrand::create([
+            'company_id' => $this->companyA->id, 'name' => 'Brand A2', 'abbr' => 'BA2',
+            'sub_status' => 'active', 'status' => 'active',
+        ]);
+        $scopedOwner = AsabUser::create([
+            'company_id' => $this->companyA->id, 'name' => 'Scoped BO', 'email' => 'scoped-bo@p01.test',
+            'password' => 'ScopedPass123!', 'status' => 'active',
+        ]);
+        AsabUserRole::create([
+            'user_id' => $scopedOwner->id, 'role_key' => 'brand-owner', 'scope' => 'brand', 'brand_ids' => [$this->brandA->id],
+        ]);
+        CompanyUser::create([
+            'company_id' => $this->companyA->id, 'user_id' => $scopedOwner->id, 'role_key' => 'brand-owner', 'status' => 'active',
+        ]);
+
+        // Even with matching owner_email in same company, missing otherBrandInA in brand_ids must 404
+        $otherBrandInA->update(['owner_email' => 'scoped-bo@p01.test']);
+        $this->actingAs($this->admin, 'sanctum')
+            ->postJson("/api/v1/admin/brands/{$otherBrandInA->id}/owner/reset-password")
+            ->assertStatus(404);
+
+        // When owner_user_id is bound to an inactive user, must NOT fall back to owner_email
+        $inactiveBound = AsabUser::create([
+            'company_id' => $this->companyA->id, 'name' => 'Inactive Bound', 'email' => 'inactive-bound@p01.test',
+            'password' => 'InactivePass1!', 'status' => 'inactive',
+        ]);
+        $this->brandA->update(['owner_user_id' => $inactiveBound->id, 'owner_email' => 'scoped-bo@p01.test']);
+        $this->actingAs($this->admin, 'sanctum')
+            ->postJson("/api/v1/admin/brands/{$this->brandA->id}/owner/reset-password")
+            ->assertStatus(404);
+    }
+
+    public function test_aud02_blocks_claiming_unlinked_legacy_brand_owner_by_email_alone(): void
+    {
+        MobileBrandOwner::create([
+            'name' => 'Legacy Unlinked',
+            'email' => 'legacy-unlinked@p01.test',
+            'password' => 'LegacyOriginal123!',
+            'is_active' => true,
+            'is_first_login' => false,
+            'status' => 'active',
+        ]);
+
+        $this->actingAs($this->admin, 'sanctum')->postJson('/api/v1/admin/users', [
+            'name' => 'Attempt Claim',
+            'email' => 'legacy-unlinked@p01.test',
+            'role' => 'brand-owner',
+            'companyId' => $this->companyA->id,
+            'brands' => [$this->brandA->id],
+            'credentialMode' => 'manual',
+            'password' => 'HijackPass123!',
+            'passwordConfirmation' => 'HijackPass123!',
+        ])->assertStatus(422);
+
+        $this->assertNull(AsabUser::firstWhere('email', 'legacy-unlinked@p01.test'));
+        $legacy = MobileBrandOwner::where('email', 'legacy-unlinked@p01.test')->firstOrFail();
+        $this->assertTrue(Hash::check('LegacyOriginal123!', $legacy->password));
+    }
+
+    public function test_aud03_csv_import_enforces_restaurant_scope_and_column_mismatch_atomically(): void
+    {
+        $restA = AsabRestaurant::create([
+            'brand_id' => $this->brandA->id, 'company_id' => $this->companyA->id, 'name' => 'Rest A AUD03', 'city' => 'Riyadh', 'status' => 'active',
+        ]);
+        // Column count mismatch must abort atomically with 422
+        $mismatchCsv = UploadedFile::fake()->createWithContent(
+            'mismatch.csv',
+            "name,email,role,company_id\nValid Row,valid-mis@p01.test,head,{$this->companyA->id}\nBad Cols,bad-mis@p01.test,head\n"
+        );
+        $this->actingAs($this->admin, 'sanctum')->post('/api/v1/admin/users/import', [
+            'file' => $mismatchCsv,
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+        $this->assertNull(AsabUser::firstWhere('email', 'valid-mis@p01.test'));
+
+        // Accountant with restaurant_ids must fail closed (422) like direct store()
+        $accRestCsv = UploadedFile::fake()->createWithContent(
+            'acc-rest.csv',
+            "name,email,role,company_id,brand_ids,restaurant_ids\nAcc Rest,acc-rest@p01.test,accountant,{$this->companyA->id},{$this->brandA->id},{$restA->id}\n"
+        );
+        $this->actingAs($this->admin, 'sanctum')->post('/api/v1/admin/users/import', [
+            'file' => $accRestCsv,
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+        $this->assertNull(AsabUser::firstWhere('email', 'acc-rest@p01.test'));
+
+        // Foreign company restaurant_id must fail closed (422)
+        $restB = AsabRestaurant::create([
+            'brand_id' => AsabBrand::create(['company_id' => $this->companyB->id, 'name' => 'Br B', 'abbr' => 'BB', 'sub_status' => 'active', 'status' => 'active'])->id,
+            'company_id' => $this->companyB->id, 'name' => 'Rest B', 'city' => 'Jeddah', 'status' => 'active',
+        ]);
+        $foreignRestCsv = UploadedFile::fake()->createWithContent(
+            'foreign-rest.csv',
+            "name,email,role,company_id,restaurant_ids\nHead Foreign,head-for@p01.test,head,{$this->companyA->id},{$restB->id}\n"
+        );
+        $this->actingAs($this->admin, 'sanctum')->post('/api/v1/admin/users/import', [
+            'file' => $foreignRestCsv,
+        ], ['Accept' => 'application/json'])->assertStatus(422);
+        $this->assertNull(AsabUser::firstWhere('email', 'head-for@p01.test'));
+
+        // Valid head with company-scoped restaurant_ids succeeds (200)
+        $validRestCsv = UploadedFile::fake()->createWithContent(
+            'valid-rest.csv',
+            "name,email,role,company_id,restaurant_ids\nHead Rest,head-rest@p01.test,head,{$this->companyA->id},{$restA->id}\n"
+        );
+        $this->actingAs($this->admin, 'sanctum')->post('/api/v1/admin/users/import', [
+            'file' => $validRestCsv,
+            'sendLoginEmail' => false,
+        ], ['Accept' => 'application/json'])->assertOk()->assertJsonPath('imported', 1);
+    }
 }

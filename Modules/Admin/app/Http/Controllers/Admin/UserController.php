@@ -370,9 +370,20 @@ class UserController extends AsabController
             $file = $request->file('file');
             $rawRows = array_map('str_getcsv', file($file->getRealPath()));
             $header = array_map('trim', array_shift($rawRows) ?? []);
+            if ($header === [] || $header === ['']) {
+                throw new AsabException(
+                    'VALIDATION_ERROR',
+                    'Import aborted atomically because the CSV header is missing.',
+                    'تم إيقاف الاستيراد بالكامل لعدم وجود ترويسة صالحة في الملف.',
+                    422,
+                    ['errors' => [['row' => 1, 'field' => 'csv', 'message' => 'missing CSV header']], 'imported' => 0, 'skipped' => 0],
+                );
+            }
             $sendLoginEmail = $validated['sendLoginEmail'] ?? true;
             $defaultCompanyId = $validated['companyId'] ?? $request->user()->company_id;
             $allowedRoles = ['admin', 'head', 'accountant', 'branch', 'procurement', 'supplier', 'brand-owner'];
+            $allowedScopes = ['all', 'brand', 'restaurant', 'branch'];
+            $allowedStatuses = ['active', 'inactive'];
 
             $parseIds = static function ($raw): array {
                 if (! is_string($raw) || trim($raw) === '') {
@@ -392,12 +403,12 @@ class UserController extends AsabController
                     continue;
                 }
                 $line = $i + 2;
-                $data = @array_combine($header, $row);
-                if (! is_array($data)) {
+                if (count($row) !== count($header)) {
                     $errors[] = ['row' => $line, 'field' => 'csv', 'message' => 'malformed CSV column count'];
 
                     continue;
                 }
+                $data = array_combine($header, $row);
                 $email = trim((string) ($data['email'] ?? $data['البريد'] ?? ''));
                 $name = trim((string) ($data['name'] ?? $data['الاسم'] ?? ''));
                 $role = trim((string) ($data['role'] ?? $data['الدور'] ?? 'accountant'));
@@ -429,6 +440,19 @@ class UserController extends AsabController
                 $branchIds = $parseIds($data['branch_ids'] ?? $data['branches'] ?? '');
                 $restaurantIds = $parseIds($data['restaurant_ids'] ?? $data['restaurants'] ?? '');
                 $supplierId = trim((string) ($data['supplier_id'] ?? $data['supplierId'] ?? '')) ?: null;
+                $rowScope = trim((string) ($data['scope'] ?? '')) ?: null;
+                $rowStatus = trim((string) ($data['status'] ?? '')) ?: 'active';
+
+                if (! in_array($rowStatus, $allowedStatuses, true)) {
+                    $errors[] = ['row' => $line, 'field' => 'status', 'message' => "unsupported status '{$rowStatus}'"];
+
+                    continue;
+                }
+                if ($rowScope !== null && ! in_array($rowScope, $allowedScopes, true)) {
+                    $errors[] = ['row' => $line, 'field' => 'scope', 'message' => "unsupported scope '{$rowScope}'"];
+
+                    continue;
+                }
 
                 $rowCompanyId = trim((string) ($data['company_id'] ?? $data['companyId'] ?? '')) ?: $defaultCompanyId;
                 $rowPayload = [
@@ -438,6 +462,7 @@ class UserController extends AsabController
                     'branches' => $branchIds,
                     'restaurants' => $restaurantIds,
                     'supplierId' => $supplierId,
+                    'scope' => $rowScope,
                 ];
                 $rowCompanyId = $this->resolveAssignedCompanyId($rowPayload);
 
@@ -451,10 +476,22 @@ class UserController extends AsabController
 
                     continue;
                 }
-                if ($role === 'accountant' && $brandIds === []) {
-                    $errors[] = ['row' => $line, 'field' => 'brand_ids', 'message' => 'accountant row requires brand_ids'];
+                if ($role === 'accountant') {
+                    if ($brandIds === []) {
+                        $errors[] = ['row' => $line, 'field' => 'brand_ids', 'message' => 'accountant row requires brand_ids'];
 
-                    continue;
+                        continue;
+                    }
+                    if ($restaurantIds !== []) {
+                        $errors[] = ['row' => $line, 'field' => 'restaurant_ids', 'message' => 'accountant row must not specify restaurant_ids'];
+
+                        continue;
+                    }
+                    if ($rowScope !== null) {
+                        $errors[] = ['row' => $line, 'field' => 'scope', 'message' => "accountant scope is fixed to 'brand' and cannot be overridden"];
+
+                        continue;
+                    }
                 }
                 if ($brandIds !== []) {
                     $validBrandsCount = AsabBrand::withoutGlobalScope('tenant')
@@ -463,6 +500,17 @@ class UserController extends AsabController
                         ->count();
                     if ($validBrandsCount !== count(array_unique($brandIds))) {
                         $errors[] = ['row' => $line, 'field' => 'brand_ids', 'message' => 'one or more brand_ids invalid or belong to another company'];
+
+                        continue;
+                    }
+                }
+                if ($restaurantIds !== []) {
+                    $validRestaurantsCount = AsabRestaurant::withoutGlobalScope('tenant')
+                        ->whereIn('id', $restaurantIds)
+                        ->when($rowCompanyId !== null, fn ($q) => $q->where('company_id', $rowCompanyId))
+                        ->count();
+                    if ($validRestaurantsCount !== count(array_unique($restaurantIds))) {
+                        $errors[] = ['row' => $line, 'field' => 'restaurant_ids', 'message' => 'one or more restaurant_ids invalid or belong to another company'];
 
                         continue;
                     }
@@ -480,12 +528,25 @@ class UserController extends AsabController
                         continue;
                     }
                 }
+                if ($role === 'supplier' && $supplierId !== null) {
+                    $supplierValid = \Modules\Admin\Models\AsabSupplier::withoutGlobalScope('tenant')
+                        ->whereKey($supplierId)
+                        ->when($rowCompanyId !== null, fn ($q) => $q->where('company_id', $rowCompanyId))
+                        ->exists();
+                    if (! $supplierValid) {
+                        $errors[] = ['row' => $line, 'field' => 'supplier_id', 'message' => 'supplier_id invalid or belongs to another company'];
+
+                        continue;
+                    }
+                }
 
                 $prepared[] = [
                     'email' => $email,
                     'name' => $name,
                     'phone' => trim((string) ($data['phone'] ?? $data['الجوال'] ?? '')) ?: null,
                     'role' => $role,
+                    'status' => $rowStatus,
+                    'scope' => $rowScope,
                     'companyId' => $rowCompanyId,
                     'brands' => $brandIds,
                     'branches' => $branchIds,
@@ -516,7 +577,7 @@ class UserController extends AsabController
                         'password' => Hash::make($temporaryPassword),
                         'must_change_password' => true,
                         'avatar' => mb_substr($item['name'], 0, 1),
-                        'status' => 'active',
+                        'status' => $item['status'],
                         'default_page' => $this->defaultPage($item['role']),
                     ]);
 
@@ -529,7 +590,7 @@ class UserController extends AsabController
                     if ($user->company_id !== null) {
                         CompanyUser::firstOrCreate(
                             ['company_id' => $user->company_id, 'user_id' => $user->id],
-                            ['role_key' => $item['role'], 'status' => 'active']
+                            ['role_key' => $item['role'], 'status' => $item['status']]
                         );
                     }
 
