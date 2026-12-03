@@ -88,12 +88,31 @@ class CompanyMembershipAccessService
             ->where('user_id', $membership->user_id)
             ->orderBy('created_at', 'asc')
             ->orderBy('id', 'asc')
+            ->lockForUpdate()
             ->first();
-        if ($primaryAssignment?->role_key !== $newRoleKey) {
+        $requiredScope = $this->grantScope($newRoleKey, $newBrandId, $newBranchId);
+        $primaryMatchesMembership = $primaryAssignment?->role_key === $newRoleKey
+            && $primaryAssignment?->scope === $requiredScope;
+        if ($primaryMatchesMembership && $requiredScope === 'brand' && $newBrandId !== null) {
+            $primaryMatchesMembership = in_array(
+                $newBrandId,
+                array_map('strval', $primaryAssignment->brand_ids ?? []),
+                true,
+            );
+        }
+        if ($primaryMatchesMembership && $requiredScope === 'branch' && $newBranchId !== null) {
+            $primaryMatchesMembership = in_array(
+                $newBranchId,
+                array_map('strval', $primaryAssignment->branch_ids ?? []),
+                true,
+            );
+        }
+
+        if (! $primaryMatchesMembership) {
             throw new AsabException(
                 'ROLE_ASSIGNMENT_CONFLICT',
-                'An earlier independent role assignment remains primary; the membership role was not changed.',
-                'يوجد منح مستقل أسبق يظل هو الدور الفعلي؛ لم يتم تغيير دور العضوية.',
+                'The primary role assignment does not match the requested membership role and scope; the membership was not changed.',
+                'لا يطابق المنح الأساسي دور العضوية ونطاقها المطلوبين؛ لم يتم تغيير العضوية.',
                 409,
             );
         }
