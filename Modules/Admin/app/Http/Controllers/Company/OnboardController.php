@@ -11,7 +11,6 @@ use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
-use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanyModule;
 use Modules\Admin\Models\CompanyPreferences;
@@ -20,6 +19,8 @@ use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\CompanyMembershipAccessService;
+use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\Provisioning\LegacyProvisionerRegistry;
 
 /**
@@ -30,6 +31,8 @@ class OnboardController extends AsabController
     public function __construct(
         private readonly AuthService $auth,
         private readonly LegacyProvisionerRegistry $provisioners,
+        private readonly PlanLimitService $limits,
+        private readonly CompanyMembershipAccessService $membershipAccess,
     ) {}
 
     /** Bootstrap initial structure for a freshly-created company-admin. */
@@ -94,41 +97,59 @@ class OnboardController extends AsabController
                 'password' => 'required|string|min:8', 'phone' => 'sometimes|nullable|string|max:32',
             ]);
 
-            $inv = CompanyInvitation::where('token', $data['token'])->first();
-            if (! $inv || $inv->status !== 'pending') {
-                throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
-            }
-            if ($inv->expires_at->isPast()) {
-                $inv->update(['status' => 'expired']);
-                throw new AsabException('INVITATION_EXPIRED', 'Invitation expired', 'انتهت صلاحية الدعوة', 422);
-            }
+              // Identify the company first, then acquire the shared quota lock
+              // before locking the invitation. All seat consuming paths use this
+              // lock order so concurrent acceptance cannot oversubscribe the plan.
+              $candidate = CompanyInvitation::where('token', $data['token'])->first();
+              if (! $candidate || $candidate->status !== 'pending') {
+                  throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
+              }
 
-            // Zero-trust: an email already registered to a DIFFERENT company must
-            // never be re-homed (updateOrCreate would silently overwrite its
-            // company_id + password = cross-tenant account takeover).
-            $existing = AsabUser::where('email', $inv->email)->first();
-            if ($existing && $existing->company_id !== null && $existing->company_id !== $inv->company_id) {
-                throw new AsabException('EMAIL_IN_OTHER_COMPANY', 'Email is registered to another company', 'البريد مسجل في شركة أخرى', 409);
-            }
-            // Never overwrite an established account's password on accept.
-            $preservePassword = $existing && $existing->company_id !== null;
+              $acceptance = DB::transaction(function () use ($data, $request, $candidate) {
+                  $this->limits->lockCompanyForQuota($candidate->company_id);
+                  $inv = CompanyInvitation::whereKey($candidate->getKey())
+                      ->where('token', $data['token'])
+                      ->lockForUpdate()
+                      ->first();
+                  if (! $inv || $inv->status !== 'pending') {
+                      throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
+                  }
+                if ($inv->expires_at->isPast()) {
+                    $inv->update(['status' => 'expired']);
 
-            $result = DB::transaction(function () use ($inv, $data, $preservePassword) {
+                    return ['expired' => true];
+                }
+
+                // Invitations are references, not authority: revalidate hierarchy
+                // under the company quota lock before creating or changing identity.
+                $scope = $this->membershipAccess->resolveScope(
+                    $inv->company_id,
+                    $inv->role_key,
+                    $inv->brand_id ? (string) $inv->brand_id : null,
+                    $inv->branch_id ? (string) $inv->branch_id : null,
+                );
+
+                // Zero-trust: an email already registered to a DIFFERENT company must
+                // never be re-homed (updateOrCreate would silently overwrite its
+                // company_id + password = cross-tenant account takeover).
+                $existing = AsabUser::where('email', $inv->email)->lockForUpdate()->first();
+                if ($existing && $existing->company_id !== null && $existing->company_id !== $inv->company_id) {
+                    throw new AsabException('EMAIL_IN_OTHER_COMPANY', 'Email is registered to another company', 'البريد مسجل في شركة أخرى', 409);
+                }
+                // Never overwrite an established account's password on accept.
+                $preservePassword = $existing && $existing->company_id !== null;
+                if (! $preservePassword) {
+                    $this->limits->assertCanAdd($inv->company_id, 'users');
+                  }
+
                 $user = AsabUser::updateOrCreate(['email' => $inv->email], array_merge([
                     'company_id' => $inv->company_id, 'name' => $data['name'], 'avatar' => mb_substr($data['name'], 0, 1),
                     'phone' => $data['phone'] ?? null, 'status' => 'active',
                     'default_page' => $this->defaultPageFor($inv->role_key),
                 ], $preservePassword ? [] : ['password' => Hash::make($data['password'])]));
-                $isBranch = $inv->role_key === 'branch' || (bool) $inv->branch_id;
-                AsabUserRole::updateOrCreate(['user_id' => $user->id, 'role_key' => $inv->role_key], [
-                    'scope' => $isBranch ? 'branch' : ($inv->brand_id ? 'brand' : 'all'),
-                    'brand_ids' => $isBranch ? [] : ($inv->brand_id ? [$inv->brand_id] : []),
-                    'restaurant_ids' => [],
-                    'branch_ids' => $inv->branch_id ? [$inv->branch_id] : [],
-                    'module_keys' => [],
-                ]);
+                $this->membershipAccess->addMembershipGrant($user->id, $inv->role_key, $scope);
                 CompanyUser::updateOrCreate(['company_id' => $inv->company_id, 'user_id' => $user->id], [
-                    'role_key' => $inv->role_key, 'brand_id' => $inv->brand_id, 'branch_id' => $inv->branch_id,
+                    'role_key' => $inv->role_key, 'brand_id' => $scope['brandId'], 'branch_id' => $scope['branchId'],
                     'status' => 'active', 'invited_by_id' => $inv->invited_by_id, 'accepted_at' => now(),
                 ]);
 
@@ -142,22 +163,32 @@ class OnboardController extends AsabController
                 if (! $preservePassword) {
                     $this->provisioners->for($inv->role_key)?->provision(
                         $user,
-                        ['branches' => $inv->branch_id ? [$inv->branch_id] : []],
+                        ['branches' => $scope['branchId'] ? [$scope['branchId']] : []],
                         $data['password'],
                     );
                 }
 
                 $inv->update(['status' => 'accepted', 'accepted_at' => now()]);
+                $tokens = $this->auth->isSessionFamiliesEnabled()
+                    ? $this->auth->issueSessionFamily($user, false, $request->userAgent(), $request->ip(), $request->userAgent())
+                    : $this->auth->issueTokens($user);
 
-                return $user;
+                return ['expired' => false, 'invitation' => $inv, 'user' => $user, 'tokens' => $tokens];
             });
+
+            if ($acceptance['expired']) {
+                throw new AsabException('INVITATION_EXPIRED', 'Invitation expired', 'انتهت صلاحية الدعوة', 422);
+            }
+
+            $inv = $acceptance['invitation'];
+            $result = $acceptance['user'];
 
             $member = CompanyUser::where('company_id', $inv->company_id)->where('user_id', $result->id)->first();
             if ($member) {
                 $rt->userLifecycle($inv->company_id, 'joined', $member);
             }
 
-            $tokens = $this->auth->issueTokens($result);
+            $tokens = $acceptance['tokens'];
 
             return $this->ok([
                 'user' => ['id' => $result->id, 'name' => $result->name, 'email' => $result->email],
