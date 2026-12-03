@@ -30,7 +30,7 @@ class AuthService
             throw new \Exception('Invalid credentials');
         }
 
-        if (! $owner->isActive()) {
+        if (! $owner->isActive() || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($owner)) {
             throw new \Exception('Account is inactive');
         }
 
@@ -91,7 +91,7 @@ class AuthService
             throw new \Exception('Invalid credentials');
         }
 
-        if (! $owner->isActive()) {
+        if (! $owner->isActive() || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($owner)) {
             throw new \Exception('Account is inactive');
         }
 

@@ -109,7 +109,10 @@ class MobileBranchScopeService
         }
 
         // MEM-01: stale mobile tokens and remembered roles must not retain
-        // branch access after the linked dashboard user is disabled.
+        // branch access after the linked dashboard user, company, or membership is disabled.
+        if (! app(MobileIdentityStatusGuard::class)->isAccessAllowed($owner)) {
+            return [];
+        }
         $dashboardUser = AsabUser::withoutGlobalScope('tenant')->find($userId);
         if ($dashboardUser === null || $dashboardUser->status !== 'active') {
             return [];
@@ -149,6 +152,10 @@ class MobileBranchScopeService
             ->first();
 
         if ($map === null || $map->dashboard_type !== 'asab_user' || ! $map->dashboard_id) {
+            return [];
+        }
+
+        if (! app(MobileIdentityStatusGuard::class)->isAccessAllowed($manager)) {
             return [];
         }
 

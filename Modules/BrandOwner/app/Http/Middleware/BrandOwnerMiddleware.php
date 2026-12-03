@@ -41,6 +41,13 @@ class BrandOwnerMiddleware
             ], 403);
         }
 
+        if (! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($user)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your account is inactive. Please contact administrator.',
+            ], 403);
+        }
+
         return $next($request);
     }
 }

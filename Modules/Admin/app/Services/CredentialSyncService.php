@@ -5,9 +5,13 @@ namespace Modules\Admin\Services;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\PersonalAccessToken;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Models\AdminSession;
+use Modules\Admin\Models\AsabIdentityMap;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Services\Credentials\CredentialPeerRegistry;
+use Modules\Branch\Models\Branch;
+use Modules\BranchManagers\Models\BranchManager;
 
 /**
  * Keeps one credential usable in both worlds (client requirement: "the same
@@ -75,7 +79,7 @@ class CredentialSyncService
      *
      * @return int how many linked mobile accounts were disabled
      */
-    public function disableOnMobile(AsabUser $user): int
+    public function disableOnMobile(AsabUser $user, bool $allowOpenHandoverTokenRevoke = false): int
     {
         $disabled = 0;
 
@@ -90,11 +94,78 @@ class CredentialSyncService
                 continue;
             }
 
-            $peer->disable($row);
+            $this->disablePeerRow($peer, $row, $allowOpenHandoverTokenRevoke);
             $disabled++;
         }
 
         return $disabled;
+    }
+
+    /**
+     * Revoke mobile tokens (and disable the peer row when allowed) for a
+     * specific company membership termination, preserving peers belonging to
+     * other companies.
+     */
+    public function revokeMobileForCompany(AsabUser $user, string $companyId): int
+    {
+        $revoked = 0;
+
+        foreach ($this->peers->all() as $peer) {
+            $map = AsabIdentityMap::where('entity_type', $peer->entityType())
+                ->where('dashboard_type', 'asab_user')
+                ->where('dashboard_id', $user->id)
+                ->first();
+            if ($map === null) {
+                continue;
+            }
+
+            $row = $peer->find($map->legacy_id);
+            if ($row === null) {
+                continue;
+            }
+
+            if (! $this->peerBelongsToCompany($map, $row, $user, $companyId)) {
+                continue;
+            }
+
+            $this->disablePeerRow($peer, $row, allowOpenHandoverTokenRevoke: true);
+            $revoked++;
+        }
+
+        return $revoked;
+    }
+
+    private function disablePeerRow(Credentials\CredentialPeer $peer, Model $row, bool $allowOpenHandoverTokenRevoke): void
+    {
+        try {
+            $peer->disable($row);
+        } catch (AsabException $e) {
+            if ($allowOpenHandoverTokenRevoke && $e->errorCode === 'MANAGER_HAS_OPEN_HANDOVERS') {
+                // SA-05-E / MEM-01: Stop access immediately by revoking tokens
+                // without mutating BranchManager->is_active or open handovers.
+                $row->tokens()->delete();
+
+                return;
+            }
+
+            throw $e;
+        }
+    }
+
+    private function peerBelongsToCompany(AsabIdentityMap $map, Model $row, AsabUser $user, string $companyId): bool
+    {
+        if ($map->company_id !== null) {
+            return (string) $map->company_id === $companyId;
+        }
+
+        if ($row instanceof BranchManager && $row->branch_id) {
+            $branchCompanyId = Branch::whereKey($row->branch_id)->value('asab_company_id');
+            if ($branchCompanyId !== null) {
+                return (string) $branchCompanyId === $companyId;
+            }
+        }
+
+        return $user->company_id !== null && (string) $user->company_id === $companyId;
     }
 
     /**
