@@ -31,11 +31,7 @@ class PlanLimitService
     /** @return array<string, int> live usage counts */
     public function usage(string $companyId): array
     {
-        $branches = 0;
-        try {
-            $branches = \Modules\Branch\Models\Branch::where('asab_company_id', $companyId)->count();
-        } catch (\Throwable) {
-        }
+        $branches = \Modules\Branch\Models\Branch::where('asab_company_id', $companyId)->count();
 
         return [
             'branches' => $branches,
@@ -74,11 +70,7 @@ class PlanLimitService
      */
     public function storage(string $companyId, ?Plan $plan = null): array
     {
-        $bytes = 0;
-        try {
-            $bytes = (int) \Modules\Admin\Models\Attachment::where('storage_key', 'like', $companyId.'/%')->sum('size');
-        } catch (\Throwable) {
-        }
+        $bytes = (int) \Modules\Admin\Models\Attachment::where('storage_key', 'like', $companyId.'/%')->sum('size');
         $plan ??= $this->planFor($companyId);
 
         return [
@@ -91,8 +83,16 @@ class PlanLimitService
     /** Throw QUOTA_EXCEEDED if adding one more of $resource would breach the cap. */
     public function assertCanAdd(string $companyId, string $resource): void
     {
-        $q = $this->quotas($companyId)[$resource] ?? null;
-        if (! $q || $q['max'] === null) {
+        if ($this->planFor($companyId) === null) {
+            throw new AsabException('NO_SUBSCRIPTION', 'No subscription for company', 'لا يوجد اشتراك للشركة', 404);
+        }
+
+        $quotas = $this->quotas($companyId);
+        if (! array_key_exists($resource, $quotas)) {
+            throw new \InvalidArgumentException('Unknown quota resource: '.$resource);
+        }
+        $q = $quotas[$resource];
+        if ($q['max'] === null) {
             return;
         }
         if ($q['used'] >= $q['max']) {

@@ -20,6 +20,7 @@ use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\Provisioning\LegacyProvisionerRegistry;
 
 /**
@@ -30,6 +31,7 @@ class OnboardController extends AsabController
     public function __construct(
         private readonly AuthService $auth,
         private readonly LegacyProvisionerRegistry $provisioners,
+        private readonly PlanLimitService $limits,
     ) {}
 
     /** Bootstrap initial structure for a freshly-created company-admin. */

@@ -186,6 +186,44 @@ final class CompanyQuotaConcurrencyTest extends TestCase
         $this->evidence('invitation_accept', $acceptResults, ['users' => $usersAfterInvites, 'accepted_invitations' => 0, 'pending_invitations' => 2], ['users' => $usersAfterAccept, 'accepted_invitations' => $acceptedAfter, 'pending_invitations' => $pendingAfterAccept]);
     }
 
+    public function test_missing_subscription_fails_closed_without_writing_branches_invites_or_memberships(): void
+    {
+        $invitation = CompanyInvitation::create([
+            'company_id' => $this->company->id,
+            'email' => 'no-plan-'.$this->suffix.'@example.test',
+            'role_key' => 'head',
+            'token' => Str::random(64),
+            'status' => 'pending',
+            'expires_at' => now()->addDays(7),
+            'created_at' => now(),
+        ]);
+        CompanySubscription::where('company_id', $this->company->id)->delete();
+        $bearer = $this->admin->createToken('p15 no-plan quota test')->plainTextToken;
+        $before = [
+            'branches' => Branch::withoutGlobalScopes()->where('asab_company_id', $this->company->id)->count(),
+            'users' => AsabUser::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+            'invitations' => CompanyInvitation::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+            'memberships' => CompanyUser::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+        ];
+
+        $branchResponse = $this->withToken($bearer)->postJson('/api/v1/company/me/branches', [
+            'restaurantId' => $this->restaurant->id, 'name' => 'No plan branch', 'city' => 'Test city',
+        ]);
+        $branchResponse->assertStatus(404)->assertJsonPath('error.code', 'NO_SUBSCRIPTION');
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $invitation->token, 'name' => 'No plan user', 'password' => 'P15SyntheticPass123!',
+        ])->assertStatus(404)->assertJsonPath('error.code', 'NO_SUBSCRIPTION');
+
+        $after = [
+            'branches' => Branch::withoutGlobalScopes()->where('asab_company_id', $this->company->id)->count(),
+            'users' => AsabUser::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+            'invitations' => CompanyInvitation::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+            'memberships' => CompanyUser::withoutGlobalScopes()->where('company_id', $this->company->id)->count(),
+        ];
+        $this->assertSame($before, $after);
+        $this->assertSame('pending', $invitation->fresh()->status);
+    }
+
     private function fixture(): void
     {
         $suffix = Str::uuid();
@@ -233,7 +271,10 @@ final class CompanyQuotaConcurrencyTest extends TestCase
         $deadline = microtime(true) + 20;
         while (! is_file($this->barriers.'/'.$file)) {
             if (microtime(true) > $deadline) {
-                $errors = implode("\n", array_map(fn (Process $worker) => $worker->getErrorOutput(), $this->workers));
+                $errors = implode("\n--- worker ---\n", array_map(
+                    fn (Process $worker): string => $worker->getCommandLine()."\nSTDOUT:\n".$worker->getOutput()."\nSTDERR:\n".$worker->getErrorOutput(),
+                    $this->workers,
+                ));
                 $this->fail('Timed out waiting for quota concurrency barrier '.$file.' '.$errors);
             }
             usleep(10000);
