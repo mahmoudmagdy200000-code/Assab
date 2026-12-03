@@ -4,6 +4,7 @@ namespace Modules\Admin\Http\Controllers\Accountant;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Support\PurchaseEnums;
@@ -105,20 +106,34 @@ class PurchaseReturnController extends AsabController
             $data = $request->validate(['notes' => 'sometimes|nullable|string|max:1000']);
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
-            $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-            if ($allowed !== null) {
-                $q->whereIn('branch_id', $allowed);
-            }
-            $return = $q->firstOrFail();
+            $return = DB::transaction(function () use ($request, $id, $data, $allowed) {
+                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
+                if ($allowed !== null) {
+                    $q->whereIn('branch_id', $allowed);
+                }
+                $return = $q->lockForUpdate()->firstOrFail();
 
-            $return->update([
-                'financial_status' => 'reviewed_by_accountant',
-                'reviewed_by_accountant_id' => $request->user()->id,
-                'reviewed_by_accountant_at' => now(),
-                'financial_notes' => $data['notes'] ?? $return->financial_notes,
-            ]);
+                $currentStatus = $return->financial_status ?? 'pending_review';
+                if ($currentStatus !== 'pending_review') {
+                    throw new \Modules\Admin\Exceptions\AsabException(
+                        'INVALID_FINANCIAL_STATUS',
+                        'Return order can only be reviewed when pending review.',
+                        'لا يمكن مراجعة المرتجع إلا عندما يكون قيد المراجعة المالية',
+                        409
+                    );
+                }
 
-            return $this->ok($return->fresh());
+                $return->update([
+                    'financial_status' => 'reviewed_by_accountant',
+                    'reviewed_by_accountant_id' => $request->user()->id,
+                    'reviewed_by_accountant_at' => now(),
+                    'financial_notes' => $data['notes'] ?? $return->financial_notes,
+                ]);
+
+                return $return->fresh();
+            });
+
+            return $this->ok($return);
         });
     }
 
@@ -132,29 +147,33 @@ class PurchaseReturnController extends AsabController
             $data = $request->validate(['notes' => 'sometimes|nullable|string|max:1000']);
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
-            $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-            if ($allowed !== null) {
-                $q->whereIn('branch_id', $allowed);
-            }
-            $return = $q->firstOrFail();
+            $return = DB::transaction(function () use ($request, $id, $data, $allowed) {
+                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
+                if ($allowed !== null) {
+                    $q->whereIn('branch_id', $allowed);
+                }
+                $return = $q->lockForUpdate()->firstOrFail();
 
-            if ($return->financial_status !== 'reviewed_by_accountant') {
-                throw new \Modules\Admin\Exceptions\AsabException(
-                    'FINANCIAL_REVIEW_REQUIRED',
-                    'Head accountant cannot approve return before accountant review.',
-                    'لا يمكن اعتماد المرتجع ماليًا قبل مراجعة المحاسب',
-                    409
-                );
-            }
+                if ($return->financial_status !== 'reviewed_by_accountant') {
+                    throw new \Modules\Admin\Exceptions\AsabException(
+                        'FINANCIAL_REVIEW_REQUIRED',
+                        'Head accountant cannot approve return before accountant review.',
+                        'لا يمكن اعتماد المرتجع ماليًا قبل مراجعة المحاسب',
+                        409
+                    );
+                }
 
-            $return->update([
-                'financial_status' => 'approved_by_head',
-                'approved_by_head_id' => $request->user()->id,
-                'approved_by_head_at' => now(),
-                'financial_notes' => $data['notes'] ?? $return->financial_notes,
-            ]);
+                $return->update([
+                    'financial_status' => 'approved_by_head',
+                    'approved_by_head_id' => $request->user()->id,
+                    'approved_by_head_at' => now(),
+                    'financial_notes' => $data['notes'] ?? $return->financial_notes,
+                ]);
 
-            return $this->ok($return->fresh());
+                return $return->fresh();
+            });
+
+            return $this->ok($return);
         });
     }
 
@@ -167,18 +186,32 @@ class PurchaseReturnController extends AsabController
             $data = $request->validate(['notes' => 'sometimes|nullable|string|max:1000']);
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
-            $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-            if ($allowed !== null) {
-                $q->whereIn('branch_id', $allowed);
-            }
-            $return = $q->firstOrFail();
+            $return = DB::transaction(function () use ($id, $data, $allowed) {
+                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
+                if ($allowed !== null) {
+                    $q->whereIn('branch_id', $allowed);
+                }
+                $return = $q->lockForUpdate()->firstOrFail();
 
-            $return->update([
-                'financial_status' => 'pending_review',
-                'financial_notes' => $data['notes'] ?? $return->financial_notes,
-            ]);
+                $currentStatus = $return->financial_status ?? 'pending_review';
+                if (! in_array($currentStatus, ['reviewed_by_accountant', 'approved_by_head'], true)) {
+                    throw new \Modules\Admin\Exceptions\AsabException(
+                        'INVALID_FINANCIAL_STATUS',
+                        'Return order is already pending review.',
+                        'المرتجع قيد المراجعة المالية بالفعل',
+                        409
+                    );
+                }
 
-            return $this->ok($return->fresh());
+                $return->update([
+                    'financial_status' => 'pending_review',
+                    'financial_notes' => $data['notes'] ?? $return->financial_notes,
+                ]);
+
+                return $return->fresh();
+            });
+
+            return $this->ok($return);
         });
     }
 

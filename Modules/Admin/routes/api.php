@@ -321,11 +321,11 @@ Route::prefix('v1')->group(function () {
             Route::post('operations/{id}/document', [OperationController::class, 'document'])->middleware('asab.role:accountant,head');
             // ACC-3.4 accountant edit of one purchase line (recomputes amount + 3-way match).
             Route::patch('operations/{id}/purchase-lines/{rowId}', [AccountantController::class, 'purchaseLineUpdate'])->middleware('asab.role:accountant,head');
-            // ACC-3 «المرتجعات» read surface (accountant/head).
+            // ACC-3 «المرتجعات» read surface (accountant/head) + financial approval flow.
             Route::get('purchases/returns', [PurchaseReturnController::class, 'index'])->middleware('asab.role:accountant,head');
-            Route::post('purchases/returns/{id}/review', [PurchaseReturnController::class, 'review'])->middleware('asab.role:accountant,company-admin');
-            Route::post('purchases/returns/{id}/final-approve', [PurchaseReturnController::class, 'finalApprove'])->middleware('asab.role:head,company-admin');
-            Route::post('purchases/returns/{id}/return-for-review', [PurchaseReturnController::class, 'returnForReview'])->middleware('asab.role:head,company-admin');
+            Route::post('purchases/returns/{id}/review', [PurchaseReturnController::class, 'review'])->middleware(['asab.role:accountant', 'asab.idempotency', 'asab.audit']);
+            Route::post('purchases/returns/{id}/final-approve', [PurchaseReturnController::class, 'finalApprove'])->middleware(['asab.role:head', 'asab.idempotency', 'asab.audit']);
+            Route::post('purchases/returns/{id}/return-for-review', [PurchaseReturnController::class, 'returnForReview'])->middleware(['asab.role:head', 'asab.idempotency', 'asab.audit']);
             // ACC-3 «موديول المشتريات» — the grouped board (عرض حسب المورد /
             // حسب الفرع) + its Excel export + «توثيق» in bulk.
             Route::middleware('asab.role:accountant,head')->group(function () {
@@ -992,9 +992,9 @@ Route::prefix('v1')->group(function () {
                 // Purchases returns financial approval flow (accountant review + head final-approve)
                 Route::middleware(['asab.role:accountant,head,company-admin', 'asab.idempotency'])->group(function () {
                     Route::get('purchases/returns', [PurchaseReturnController::class, 'index']);
-                    Route::post('purchases/returns/{id}/review', [PurchaseReturnController::class, 'review'])->middleware('asab.role:accountant,company-admin');
-                    Route::post('purchases/returns/{id}/final-approve', [PurchaseReturnController::class, 'finalApprove'])->middleware('asab.role:head,company-admin');
-                    Route::post('purchases/returns/{id}/return-for-review', [PurchaseReturnController::class, 'returnForReview'])->middleware('asab.role:head,company-admin');
+                    Route::post('purchases/returns/{id}/review', [PurchaseReturnController::class, 'review'])->middleware('asab.role:accountant');
+                    Route::post('purchases/returns/{id}/final-approve', [PurchaseReturnController::class, 'finalApprove'])->middleware('asab.role:head');
+                    Route::post('purchases/returns/{id}/return-for-review', [PurchaseReturnController::class, 'returnForReview'])->middleware('asab.role:head');
                 });
 
                 // Item catalog update endpoint alias on company/me (supports accountant price-block check)
