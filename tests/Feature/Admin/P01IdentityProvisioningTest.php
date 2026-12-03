@@ -288,6 +288,67 @@ class P01IdentityProvisioningTest extends TestCase
         $this->assertTrue(Hash::check('LegacyOriginal123!', $legacy->password));
     }
 
+    public function test_aud02_provisioning_service_blocks_conflicting_and_unverified_legacy_brand_owners(): void
+    {
+        $service = app(\Modules\Admin\Services\BrandOwnerProvisioningService::class);
+        $identity = app(\Modules\Admin\Services\IdentityMapService::class);
+
+        // 1. Fresh email matching a legacy mobile owner already claimed by another AsabUser -> 422
+        $otherUser = AsabUser::create([
+            'company_id' => $this->companyA->id, 'name' => 'Other Owner', 'email' => 'other-claimed@p01.test',
+            'password' => 'OtherPass123!', 'status' => 'active',
+        ]);
+        $claimedMobile = MobileBrandOwner::create([
+            'name' => 'Claimed Mobile', 'email' => 'claimed-mobile@p01.test',
+            'password' => 'ClaimedPass123!', 'is_active' => true, 'is_first_login' => false, 'status' => 'active',
+        ]);
+        $identity->linkBrandOwner($otherUser->id, $claimedMobile->id, $this->companyA->id, 'other-claimed@p01.test');
+
+        $brand1 = AsabBrand::create([
+            'company_id' => $this->companyA->id, 'name' => 'Claimed Check', 'abbr' => 'CC1',
+            'sub_status' => 'active', 'status' => 'active',
+        ]);
+        try {
+            $service->provision($brand1, 'claimed-mobile@p01.test', 'Hijack Claimed');
+            $this->fail('Expected AsabException for already-claimed legacy mobile owner.');
+        } catch (\Modules\Admin\Exceptions\AsabException $e) {
+            $this->assertSame(422, $e->status);
+            $this->assertSame('BRAND_OWNER_LOGIN_AMBIGUOUS', $e->errorCode);
+        }
+        $this->assertNull(AsabUser::firstWhere('email', 'claimed-mobile@p01.test'));
+
+        // 2. Inactive/unverified unlinked legacy mobile owner on fresh provision -> 422
+        MobileBrandOwner::create([
+            'name' => 'Dormant Legacy', 'email' => 'dormant-legacy@p01.test',
+            'password' => 'DormantPass123!', 'is_active' => false, 'is_first_login' => true, 'status' => 'active',
+        ]);
+        try {
+            $service->provision($brand1, 'dormant-legacy@p01.test', 'Dormant');
+            $this->fail('Expected AsabException for inactive unlinked legacy mobile owner.');
+        } catch (\Modules\Admin\Exceptions\AsabException $e) {
+            $this->assertSame(422, $e->status);
+            $this->assertSame('BRAND_OWNER_LOGIN_AMBIGUOUS', $e->errorCode);
+        }
+        $this->assertNull(AsabUser::firstWhere('email', 'dormant-legacy@p01.test'));
+
+        // 3. Existing unlinked dashboard user + unlinked legacy mobile owner with same email -> 422
+        AsabUser::create([
+            'company_id' => $this->companyA->id, 'name' => 'Dash Unlinked', 'email' => 'both-unlinked@p01.test',
+            'password' => 'DashPass123!', 'status' => 'active',
+        ]);
+        MobileBrandOwner::create([
+            'name' => 'Mobile Unlinked', 'email' => 'both-unlinked@p01.test',
+            'password' => 'MobPass123!', 'is_active' => true, 'is_first_login' => false, 'status' => 'active',
+        ]);
+        try {
+            $service->provision($brand1, 'both-unlinked@p01.test', 'Both');
+            $this->fail('Expected AsabException when unlinked dashboard and mobile accounts collide by email.');
+        } catch (\Modules\Admin\Exceptions\AsabException $e) {
+            $this->assertSame(422, $e->status);
+            $this->assertSame('BRAND_OWNER_LOGIN_AMBIGUOUS', $e->errorCode);
+        }
+    }
+
     public function test_aud03_csv_import_enforces_restaurant_scope_and_column_mismatch_atomically(): void
     {
         $restA = AsabRestaurant::create([

@@ -39,8 +39,8 @@ class BrandOwnerProvisioningService
         // create() would hit the index instead of finding it.
         $existing = AsabUser::withTrashed()->where('email', $email)->first();
 
-        // Multi-tenancy guard: an email already tied to another company cannot own this brand.
-        if ($existing && $existing->company_id && $existing->company_id !== $brand->company_id) {
+        // Multi-tenancy guard: an email already tied to another company or a platform user cannot own this brand.
+        if ($existing && $existing->company_id !== $brand->company_id) {
             throw new AsabException(
                 'EMAIL_CONFLICT',
                 'Email already belongs to a user in another company',
@@ -50,21 +50,13 @@ class BrandOwnerProvisioningService
         }
 
         $displayName = $name ?: ($brand->owner ?: $brand->name);
-        $mobileOwner = MobileBrandOwner::withTrashed()->where('email', $email)->first();
+        $mobileByEmail = MobileBrandOwner::withTrashed()->where('email', $email)->first();
+        $linkedLegacyId = $existing
+            ? $this->identity->legacyIdFor($existing->id, \Modules\Admin\Models\AsabIdentityMap::ENTITY_BRAND_OWNER)
+            : null;
 
-        // Fail closed when the matching legacy mobile owner is already claimed by another user
-        // or when a live dashboard user already has a different linked legacy owner.
-        if ($mobileOwner && $existing && $this->identity->legacyClaimedByOther(\Modules\Admin\Models\AsabIdentityMap::ENTITY_BRAND_OWNER, $mobileOwner->id, $existing->id)) {
-            throw new AsabException(
-                'BRAND_OWNER_LOGIN_AMBIGUOUS',
-                'This legacy brand-owner mobile login is already linked to another dashboard user.',
-                'حساب الموبايل الخاص بمالك العلامة هذا مرتبط بالفعل بمستخدم آخر في لوحة التحكم.',
-                422,
-            );
-        }
-        if ($existing) {
-            $linkedLegacyId = $this->identity->legacyIdFor($existing->id, \Modules\Admin\Models\AsabIdentityMap::ENTITY_BRAND_OWNER);
-            if ($linkedLegacyId !== null && $mobileOwner && $linkedLegacyId !== $mobileOwner->id) {
+        if ($linkedLegacyId !== null) {
+            if ($mobileByEmail && $linkedLegacyId !== $mobileByEmail->id) {
                 throw new AsabException(
                     'BRAND_OWNER_LOGIN_AMBIGUOUS',
                     'Conflicting legacy brand-owner mobile account for this email.',
@@ -72,6 +64,45 @@ class BrandOwnerProvisioningService
                     422,
                 );
             }
+            $mobileOwner = MobileBrandOwner::withTrashed()->find($linkedLegacyId);
+            if ($mobileOwner && $this->identity->legacyClaimedByOther(\Modules\Admin\Models\AsabIdentityMap::ENTITY_BRAND_OWNER, $mobileOwner->id, $existing->id)) {
+                throw new AsabException(
+                    'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                    'This legacy brand-owner mobile login is already linked to another dashboard user.',
+                    'حساب الموبايل الخاص بمالك العلامة هذا مرتبط بالفعل بمستخدم آخر في لوحة التحكم.',
+                    422,
+                );
+            }
+        } else {
+            if ($mobileByEmail) {
+                if ($this->identity->legacyClaimedByOther(\Modules\Admin\Models\AsabIdentityMap::ENTITY_BRAND_OWNER, $mobileByEmail->id, $existing?->id ?? '')) {
+                    throw new AsabException(
+                        'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                        'This legacy brand-owner mobile login is already linked to another dashboard user.',
+                        'حساب الموبايل الخاص بمالك العلامة هذا مرتبط بالفعل بمستخدم آخر في لوحة التحكم.',
+                        422,
+                    );
+                }
+                // An existing unlinked dashboard user must not silently claim an unlinked legacy mobile owner by email alone.
+                if ($existing !== null) {
+                    throw new AsabException(
+                        'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                        'An unlinked legacy brand-owner mobile account already uses this email.',
+                        'يوجد حساب مالك علامة قديم غير مربوط يستخدم هذا البريد الإلكتروني بالفعل.',
+                        422,
+                    );
+                }
+                // Only an active, non-trashed legacy mobile-first owner can be paired on fresh brand creation.
+                if ($mobileByEmail->trashed() || ! $mobileByEmail->is_active || $mobileByEmail->status !== 'active') {
+                    throw new AsabException(
+                        'BRAND_OWNER_LOGIN_AMBIGUOUS',
+                        'Inactive or unverified legacy brand-owner mobile account cannot be linked by email alone.',
+                        'لا يمكن ربط حساب مالك علامة قديم غير نشط أو غير موثق اعتماداً على البريد الإلكتروني وحده.',
+                        422,
+                    );
+                }
+            }
+            $mobileOwner = $mobileByEmail;
         }
 
         $dashboardLive = $existing && ! $existing->trashed();
