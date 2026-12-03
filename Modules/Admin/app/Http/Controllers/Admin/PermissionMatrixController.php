@@ -5,16 +5,20 @@ namespace Modules\Admin\Http\Controllers\Admin;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\PermissionMatrixEntry;
 use Modules\Admin\Models\PermissionSnapshot;
 use Modules\Admin\Services\AuditService;
 use Modules\Admin\Services\RealtimeBroadcaster;
+use Modules\Admin\Support\TenantContext;
 
 class PermissionMatrixController extends AsabController
 {
     /** Column order the frontend expects. */
     private const ROLES = ['accountant', 'head', 'branch', 'procurement', 'supplier', 'admin'];
+
+    private const PERMISSIONS = ['view', 'submit', 'review', 'approve', 'final', 'none'];
 
     private const LEGEND = [
         'view' => ['labelAr' => 'عرض', 'labelEn' => 'View'],
@@ -54,16 +58,36 @@ class PermissionMatrixController extends AsabController
     public function updateCell(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            $this->requireGlobalAdmin($request);
+
             $data = $request->validate([
                 'module' => 'required|string|max:64',
                 'roleKey' => 'required|in:'.implode(',', self::ROLES),
-                'permission' => 'required|in:view,submit,review,approve,final,none',
+                'permission' => 'required|in:'.implode(',', self::PERMISSIONS),
             ]);
 
-            $entry = PermissionMatrixEntry::updateOrCreate(
-                ['company_id' => null, 'role_key' => $data['roleKey'], 'module' => $data['module']],
-                ['permission' => $data['permission'], 'updated_by_id' => $request->user()->id],
-            );
+            $entry = DB::transaction(function () use ($data, $request) {
+                $existing = PermissionMatrixEntry::whereNull('company_id')
+                    ->where('role_key', $data['roleKey'])
+                    ->where('module', $data['module'])
+                    ->lockForUpdate()
+                    ->first();
+
+                $changed = ($existing?->permission ?? 'none') !== $data['permission'] ? 1 : 0;
+
+                $entry = PermissionMatrixEntry::updateOrCreate(
+                    ['company_id' => null, 'role_key' => $data['roleKey'], 'module' => $data['module']],
+                    ['permission' => $data['permission'], 'updated_by_id' => $request->user()->id],
+                );
+
+                $this->captureSnapshot(
+                    $request->user(),
+                    $changed,
+                    'تعديل صلاحية '.$data['module'].' ('.$data['roleKey'].')',
+                );
+
+                return $entry;
+            });
 
             return $this->ok([
                 'module' => $entry->module,
@@ -76,14 +100,17 @@ class PermissionMatrixController extends AsabController
     public function replace(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            $this->requireGlobalAdmin($request);
+
             $data = $request->validate([
-                'matrix' => 'required|array',
-                'matrix.*.module' => 'required|string',
-                'matrix.*.perms' => 'required|array',
+                'matrix' => 'required|array|min:1',
+                'matrix.*.module' => 'required|string|max:64',
+                'matrix.*.perms' => 'required|array|min:1|max:'.count(self::ROLES),
+                'matrix.*.perms.*' => 'required|string|in:'.implode(',', self::PERMISSIONS),
             ]);
 
-            $changedModules = DB::transaction(function () use ($data, $request) {
-                $current = PermissionMatrixEntry::whereNull('company_id')->get()
+            DB::transaction(function () use ($data, $request) {
+                $current = PermissionMatrixEntry::whereNull('company_id')->lockForUpdate()->get()
                     ->groupBy('module')->map(fn ($rows) => $rows->keyBy('role_key'));
                 $changed = 0;
 
@@ -103,10 +130,8 @@ class PermissionMatrixController extends AsabController
                     $changed += $moduleChanged ? 1 : 0;
                 }
 
-                return $changed;
+                $this->captureSnapshot($request->user(), $changed);
             });
-
-            $this->captureSnapshot($request->user(), $changedModules);
 
             return $this->index();
         });
@@ -116,6 +141,8 @@ class PermissionMatrixController extends AsabController
     public function history(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            $this->requireGlobalAdmin($request);
+
             $perPage = min((int) $request->query('pageSize', 20), 100);
             $p = PermissionSnapshot::orderByDesc('created_at')
                 ->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
@@ -131,19 +158,39 @@ class PermissionMatrixController extends AsabController
     }
 
     /** GET /admin/permissions/history/{snapshotId} — full matrix at that point. */
-    public function historyShow(string $snapshotId): JsonResponse
+    public function historyShow(Request $request, string $snapshotId): JsonResponse
     {
-        return $this->run(fn () => $this->ok(PermissionSnapshot::findOrFail($snapshotId)->snapshot));
+        return $this->run(function () use ($request, $snapshotId) {
+            $this->requireGlobalAdmin($request);
+
+            return $this->ok(PermissionSnapshot::findOrFail($snapshotId)->snapshot);
+        });
     }
 
     /** POST /admin/permissions/history/{snapshotId}/restore — re-apply a snapshot. */
     public function restore(Request $request, AuditService $audit, RealtimeBroadcaster $rt, string $snapshotId): JsonResponse
     {
         return $this->run(function () use ($request, $audit, $rt, $snapshotId) {
+            $this->requireGlobalAdmin($request);
+
             $snap = PermissionSnapshot::findOrFail($snapshotId);
             $rows = $snap->snapshot['matrix'] ?? [];
+            $snapshotModules = array_values(array_filter(array_map(
+                fn ($row) => is_array($row) ? ($row['module'] ?? null) : null,
+                is_array($rows) ? $rows : [],
+            )));
 
-            DB::transaction(function () use ($rows, $request) {
+            DB::transaction(function () use ($rows, $snapshotModules, $request, $snap) {
+                PermissionMatrixEntry::whereNull('company_id')->lockForUpdate()->get();
+
+                if (empty($snapshotModules)) {
+                    PermissionMatrixEntry::whereNull('company_id')->delete();
+                } else {
+                    PermissionMatrixEntry::whereNull('company_id')
+                        ->whereNotIn('module', $snapshotModules)
+                        ->delete();
+                }
+
                 foreach ($rows as $row) {
                     foreach (self::ROLES as $i => $roleKey) {
                         PermissionMatrixEntry::updateOrCreate(
@@ -152,6 +199,8 @@ class PermissionMatrixController extends AsabController
                         );
                     }
                 }
+
+                $this->captureSnapshot($request->user(), $snap->changes_count, 'استعادة نسخة سابقة');
             });
 
             $audit->record(
@@ -159,7 +208,6 @@ class PermissionMatrixController extends AsabController
                 'استعادة صلاحيات من نسخة سابقة', [], ['restoredFrom' => $snapshotId], $request,
             );
             $rt->permissionsMatrixUpdated($request->user()->company_id);
-            $this->captureSnapshot($request->user(), $snap->changes_count, 'استعادة نسخة سابقة');
 
             return $this->index();
         });
@@ -182,22 +230,58 @@ class PermissionMatrixController extends AsabController
     public function clone(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            $this->requireGlobalAdmin($request);
+
             $data = $request->validate([
                 'fromRole' => 'required|in:'.implode(',', self::ROLES),
                 'toRole' => 'required|in:'.implode(',', self::ROLES),
             ]);
 
             DB::transaction(function () use ($data, $request) {
-                $source = PermissionMatrixEntry::whereNull('company_id')->where('role_key', $data['fromRole'])->get();
+                $source = PermissionMatrixEntry::whereNull('company_id')
+                    ->where('role_key', $data['fromRole'])
+                    ->lockForUpdate()
+                    ->get();
+                $targetBefore = PermissionMatrixEntry::whereNull('company_id')
+                    ->where('role_key', $data['toRole'])
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('module');
+
+                $changed = 0;
                 foreach ($source as $entry) {
+                    $before = $targetBefore[$entry->module]->permission ?? 'none';
+                    if ($before !== $entry->permission) {
+                        $changed++;
+                    }
                     PermissionMatrixEntry::updateOrCreate(
                         ['company_id' => null, 'role_key' => $data['toRole'], 'module' => $entry->module],
                         ['permission' => $entry->permission, 'updated_by_id' => $request->user()->id],
                     );
                 }
+
+                $this->captureSnapshot(
+                    $request->user(),
+                    $changed,
+                    'نسخ صلاحيات '.$data['fromRole'].' إلى '.$data['toRole'],
+                );
             });
 
             return $this->index();
         });
+    }
+
+    private function requireGlobalAdmin(Request $request): void
+    {
+        $ctx = app(TenantContext::class);
+        $user = $request->user();
+        if (! $ctx->isGlobalAdmin() || $user?->company_id !== null) {
+            throw new AsabException(
+                'FORBIDDEN',
+                'Global admin authority is required to manage the permission matrix',
+                'يلزم صلاحية مدير النظام العام لإدارة مصفوفة الصلاحيات',
+                403,
+            );
+        }
     }
 }

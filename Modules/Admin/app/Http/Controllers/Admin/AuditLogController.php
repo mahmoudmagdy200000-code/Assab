@@ -4,6 +4,7 @@ namespace Modules\Admin\Http\Controllers\Admin;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AuditLog;
 use Modules\Admin\Services\ExportService;
@@ -18,6 +19,10 @@ class AuditLogController extends AsabController
         return $this->run(function () use ($request) {
             $perPage = min((int) $request->query('pageSize', 20), 100);
             $q = AuditLog::query();
+
+            if (($companyIds = $this->tenantCompanyIds()) !== null) {
+                $q->whereIn('company_id', $companyIds);
+            }
 
             if ($actor = $request->query('actorUserId')) {
                 $q->where('actor_user_id', $actor);
@@ -67,6 +72,15 @@ class AuditLogController extends AsabController
     {
         return $this->run(function () use ($id) {
             $l = AuditLog::findOrFail($id);
+            $companyIds = $this->tenantCompanyIds();
+            if ($companyIds !== null && ! in_array($l->company_id, $companyIds, true)) {
+                throw new AsabException(
+                    'FORBIDDEN',
+                    'You do not have permission to access this audit log',
+                    'ليس لديك صلاحية للوصول إلى سجل التدقيق',
+                    403,
+                );
+            }
             $human = self::humanize($l->action, $l->entity_type);
 
             return $this->ok([
@@ -99,6 +113,7 @@ class AuditLogController extends AsabController
             'userFilter' => $request->query('userFilter'),
             'dateFrom' => $request->query('dateFrom'),
             'dateTo' => $request->query('dateTo'),
+            'companyIds' => $this->tenantCompanyIds(),
         ]);
     }
 
