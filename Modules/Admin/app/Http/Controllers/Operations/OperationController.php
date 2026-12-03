@@ -7,6 +7,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Models\AsabAccountantRestaurantModule;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\Attachment;
 use Modules\Admin\Models\CompanyUser;
@@ -17,6 +18,7 @@ use Modules\Admin\Services\PurchasePresenterService;
 use Modules\Admin\Services\PurchaseReceivingBridge;
 use Modules\Admin\Services\SalesReconciliationService;
 use Modules\Admin\Support\OperationEnums;
+use Modules\Admin\Support\TenantContext;
 use Modules\Branch\Models\Branch;
 use Modules\Shift\Services\ShiftReportReviewService;
 
@@ -34,7 +36,7 @@ class OperationController extends AsabController
     {
         return $this->run(function () use ($request) {
             $perPage = min((int) $request->query('pageSize', 20), 100);
-            $q = $this->scopeToAssignedBranches(Operation::query());
+            $q = $this->scopeToAssignedOperations(Operation::query());
 
             foreach (['module_key' => 'moduleKey', 'status' => 'status', 'branch_id' => 'branchId', 'match' => 'match', 'origin' => 'origin'] as $col => $param) {
                 if ($val = $request->query($param)) {
@@ -104,7 +106,7 @@ class OperationController extends AsabController
     public function show(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $op = $this->scopeToAssignedBranches(
+            $op = $this->scopeToAssignedOperations(
                 Operation::with('steps')->where(fn ($q) => $q->where('id', $id)->orWhere('public_id', $id)),
             )->firstOrFail();
             $data = $this->present($op, [], $this->opDisplayMaps([$op]));
@@ -356,7 +358,7 @@ class OperationController extends AsabController
 
     private function scopedBulkIds(array $ids): array
     {
-        $rows = $this->scopeToAssignedBranches(
+        $rows = $this->scopeToAssignedOperations(
             Operation::query()->where(fn ($q) => $q->whereIn('id', $ids)->orWhereIn('public_id', $ids)),
         )->get(['id', 'public_id']);
         foreach ($ids as $id) {
@@ -487,7 +489,7 @@ class OperationController extends AsabController
     public function auditTrail(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            $op = $this->scopeToAssignedBranches(
+            $op = $this->scopeToAssignedOperations(
                 Operation::with('steps')->where(fn ($q) => $q->where('id', $id)->orWhere('public_id', $id)),
             )->firstOrFail();
             $last = $op->steps->count() - 1;
@@ -511,9 +513,67 @@ class OperationController extends AsabController
 
     private function find(string $id): Operation
     {
-        return $this->scopeToAssignedBranches(
+        return $this->scopeToAssignedOperations(
             Operation::where(fn ($q) => $q->where('id', $id)->orWhere('public_id', $id)),
         )->firstOrFail();
+    }
+
+    /**
+     * Enforce both assigned-branch scope and per-(accountant, restaurant, module)
+     * cell grants (`asab_accountant_restaurant_modules`) when present.
+     */
+    private function scopeToAssignedOperations($query)
+    {
+        $this->scopeToAssignedBranches($query);
+
+        $ctx = app(TenantContext::class);
+        $user = request()->user();
+        if ($ctx->isAdmin || $ctx->roleKey !== 'accountant' || ! $user) {
+            return $query;
+        }
+
+        $cellMap = AsabAccountantRestaurantModule::query()
+            ->where('accountant_id', $user->id)
+            ->get(['restaurant_id', 'module_keys'])
+            ->mapWithKeys(fn ($cell) => [$cell->restaurant_id => array_values(array_unique($cell->module_keys ?? []))])
+            ->all();
+
+        if ($cellMap === []) {
+            if ($ctx->moduleKeys !== []) {
+                $query->whereIn('module_key', $ctx->moduleKeys);
+            }
+
+            return $query;
+        }
+
+        $branchIds = $this->assignedBranchIds();
+        $branchesQuery = Branch::query()->select(['id', 'asab_restaurant_id']);
+        if ($branchIds !== null) {
+            $branchesQuery->whereIn('id', $branchIds);
+        } elseif ($ctx->companyIds() !== []) {
+            $branchesQuery->whereIn('asab_company_id', $ctx->companyIds());
+        } else {
+            return $query->whereRaw('1 = 0');
+        }
+
+        $branches = $branchesQuery->get();
+
+        return $query->where(function ($outer) use ($branches, $cellMap, $ctx) {
+            $hasAny = false;
+            foreach ($branches as $branch) {
+                $allowed = ($branch->asab_restaurant_id !== null && array_key_exists($branch->asab_restaurant_id, $cellMap))
+                    ? $cellMap[$branch->asab_restaurant_id]
+                    : $ctx->moduleKeys;
+
+                if ($allowed !== []) {
+                    $hasAny = true;
+                    $outer->orWhere(fn ($w) => $w->where('branch_id', $branch->id)->whereIn('module_key', $allowed));
+                }
+            }
+            if (! $hasAny) {
+                $outer->whereRaw('1 = 0');
+            }
+        });
     }
 
     /**
@@ -529,7 +589,7 @@ class OperationController extends AsabController
 
     private function summary(Request $request): array
     {
-        $base = $this->scopeToAssignedBranches(Operation::query());
+        $base = $this->scopeToAssignedOperations(Operation::query());
         if ($module = $request->query('moduleKey')) {
             $base->where('module_key', $module);
         }
