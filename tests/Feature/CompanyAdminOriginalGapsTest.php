@@ -78,7 +78,6 @@ class CompanyAdminOriginalGapsTest extends TestCase
     {
         $company = $this->companyWithSubscription();
         $memberBrand = $this->brand($company);
-        $independentBrand = $this->brand($company);
         $memberBranch = $this->branch($company, $memberBrand);
         $independentBranch = $this->branch($company, $memberBrand);
         $admin = $this->companyAdmin($company);
@@ -92,7 +91,7 @@ class CompanyAdminOriginalGapsTest extends TestCase
         ]);
         $accountant = AsabUserRole::create([
             'user_id' => $member->id, 'role_key' => 'accountant', 'scope' => 'brand',
-            'brand_ids' => [$memberBrand->id, $independentBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
+            'brand_ids' => [$memberBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
         ]);
         $branchGrant = AsabUserRole::create([
             'user_id' => $member->id, 'role_key' => 'branch', 'scope' => 'branch',
@@ -106,12 +105,84 @@ class CompanyAdminOriginalGapsTest extends TestCase
 
         $this->assertSame('branch', $membership->fresh()->role_key);
         $this->assertSame($memberBranch->id, $membership->fresh()->branch_id);
-        $this->assertSame([$independentBrand->id], $accountant->fresh()->brand_ids);
+        $this->assertNull($accountant->fresh());
+        $this->assertDatabaseMissing('asab_user_roles', ['user_id' => $member->id, 'role_key' => 'accountant']);
         $this->assertEqualsCanonicalizing([$independentBranch->id, $memberBranch->id], $branchGrant->fresh()->branch_ids);
         $this->assertNotNull(AdminSession::whereKey($memberFamily['sessionId'])->value('revoked_at'));
         Auth::forgetGuards();
         $this->withToken($memberFamily['accessToken'])->getJson('/api/v1/auth/me')->assertUnauthorized();
         $this->postJson('/api/v1/auth/refresh', ['refreshToken' => $memberFamily['refreshToken']])->assertUnauthorized();
+        $freshFamily = app(AuthService::class)->issueSessionFamily($member->fresh(), false, 'post-change', '127.0.0.1', 'role-change-authz-test');
+        Auth::forgetGuards();
+        $this->withToken($freshFamily['accessToken'])->getJson('/api/v1/branch/overview')->assertOk();
+    }
+
+    public function test_role_change_fails_closed_when_preserving_an_earlier_independent_role_would_keep_wrong_primary(): void
+    {
+        $company = $this->companyWithSubscription();
+        $memberBrand = $this->brand($company);
+        $independentBrand = $this->brand($company);
+        $memberBranch = $this->branch($company, $memberBrand);
+        $admin = $this->companyAdmin($company);
+        $member = AsabUser::create([
+            'company_id' => $company->id, 'name' => 'Conflict Member', 'email' => 'role-conflict@x.test',
+            'password' => 'synthetic-password-2026', 'status' => 'active',
+        ]);
+        $membership = CompanyUser::create([
+            'company_id' => $company->id, 'user_id' => $member->id, 'role_key' => 'accountant',
+            'brand_id' => $memberBrand->id, 'status' => 'active',
+        ]);
+        $memberGrant = AsabUserRole::create([
+            'user_id' => $member->id, 'role_key' => 'accountant', 'scope' => 'brand',
+            'brand_ids' => [$memberBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
+        ]);
+        $independentGrant = AsabUserRole::create([
+            'user_id' => $member->id, 'role_key' => 'accountant', 'scope' => 'brand',
+            'brand_ids' => [$independentBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
+        ]);
+
+        $this->actingAs($admin, 'sanctum')->patchJson("/api/v1/company/me/users/{$membership->id}", [
+            'roleKey' => 'branch', 'branchId' => $memberBranch->id,
+        ])->assertStatus(409)->assertJsonPath('error.code', 'ROLE_ASSIGNMENT_CONFLICT');
+
+        $this->assertSame('accountant', $membership->fresh()->role_key);
+        $this->assertSame([$memberBrand->id], $memberGrant->fresh()->brand_ids);
+        $this->assertSame([$independentBrand->id], $independentGrant->fresh()->brand_ids);
+        $this->assertDatabaseMissing('asab_user_roles', ['user_id' => $member->id, 'role_key' => 'branch']);
+    }
+
+    public function test_role_change_fails_closed_when_duplicate_independent_grants_overlap_membership_resource(): void
+    {
+        $company = $this->companyWithSubscription();
+        $memberBrand = $this->brand($company);
+        $memberBranch = $this->branch($company, $memberBrand);
+        $admin = $this->companyAdmin($company);
+        $member = AsabUser::create([
+            'company_id' => $company->id, 'name' => 'Duplicate Member', 'email' => 'duplicate-grant@x.test',
+            'password' => 'synthetic-password-2026', 'status' => 'active',
+        ]);
+        $membership = CompanyUser::create([
+            'company_id' => $company->id, 'user_id' => $member->id, 'role_key' => 'accountant',
+            'brand_id' => $memberBrand->id, 'status' => 'active',
+        ]);
+        // The first row may be the independent grant; no provenance distinguishes it.
+        $independentGrant = AsabUserRole::create([
+            'user_id' => $member->id, 'role_key' => 'accountant', 'scope' => 'brand',
+            'brand_ids' => [$memberBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
+        ]);
+        $membershipGrant = AsabUserRole::create([
+            'user_id' => $member->id, 'role_key' => 'accountant', 'scope' => 'brand',
+            'brand_ids' => [$memberBrand->id], 'restaurant_ids' => [], 'branch_ids' => [],
+        ]);
+
+        $this->actingAs($admin, 'sanctum')->patchJson("/api/v1/company/me/users/{$membership->id}", [
+            'roleKey' => 'branch', 'branchId' => $memberBranch->id,
+        ])->assertStatus(409)->assertJsonPath('error.code', 'ROLE_ASSIGNMENT_CONFLICT');
+
+        $this->assertSame('accountant', $membership->fresh()->role_key);
+        $this->assertSame([$memberBrand->id], $independentGrant->fresh()->brand_ids);
+        $this->assertSame([$memberBrand->id], $membershipGrant->fresh()->brand_ids);
+        $this->assertDatabaseMissing('asab_user_roles', ['user_id' => $member->id, 'role_key' => 'branch']);
     }
 
     public function test_invite_rejects_branch_owned_by_another_company_without_side_effects(): void
@@ -119,6 +190,8 @@ class CompanyAdminOriginalGapsTest extends TestCase
         $company = $this->companyWithSubscription();
         $otherCompany = $this->companyWithSubscription('Foreign Branch Co');
         $brand = $this->brand($company);
+        $siblingBrand = $this->brand($company);
+        $mismatchedBranch = $this->branch($company, $siblingBrand);
         $foreignBrand = $this->brand($otherCompany);
         $foreignBranch = $this->branch($otherCompany, $foreignBrand);
         $admin = $this->companyAdmin($company);
@@ -131,6 +204,13 @@ class CompanyAdminOriginalGapsTest extends TestCase
 
         $this->assertSame($before, [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()]);
         Mail::assertNothingOutgoing();
+
+        $this->postJson('/api/v1/company/me/users', [
+            'email' => 'same-company-mismatch@x.test', 'name' => 'Mismatched Hierarchy User',
+            'roleKey' => 'branch', 'brandId' => $brand->id, 'branchId' => $mismatchedBranch->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+        $this->assertSame($before, [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()]);
+        Mail::assertNothingOutgoing();
     }
 
     public function test_update_rejects_mismatched_brand_and_branch_without_mutation(): void
@@ -138,6 +218,8 @@ class CompanyAdminOriginalGapsTest extends TestCase
         $company = $this->companyWithSubscription();
         $otherCompany = $this->companyWithSubscription('Foreign Update Co');
         $brand = $this->brand($company);
+        $siblingBrand = $this->brand($company);
+        $mismatchedBranch = $this->branch($company, $siblingBrand);
         $foreignBrand = $this->brand($otherCompany);
         $foreignBranch = $this->branch($otherCompany, $foreignBrand);
         $admin = $this->companyAdmin($company);
@@ -149,6 +231,11 @@ class CompanyAdminOriginalGapsTest extends TestCase
             'brandId' => $brand->id, 'branchId' => $foreignBranch->id,
         ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
 
+        $this->assertSame($before, $membership->fresh()->toArray());
+
+        $this->actingAs($admin, 'sanctum')->patchJson("/api/v1/company/me/users/{$membership->id}", [
+            'brandId' => $brand->id, 'branchId' => $mismatchedBranch->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
         $this->assertSame($before, $membership->fresh()->toArray());
     }
 
@@ -172,6 +259,27 @@ class CompanyAdminOriginalGapsTest extends TestCase
         $this->assertSame('pending', $invitation->fresh()->status);
         $this->assertDatabaseMissing('asab_users', ['email' => 'stale-hierarchy@x.test']);
         $this->assertDatabaseMissing('asab_company_users', ['company_id' => $company->id, 'user_id' => AsabUser::where('email', 'stale-hierarchy@x.test')->value('id')]);
+        $this->assertSame(0, AdminSession::count());
+    }
+
+    public function test_accept_rejects_same_company_branch_under_a_different_invited_brand(): void
+    {
+        $company = $this->companyWithSubscription();
+        $brand = $this->brand($company);
+        $siblingBrand = $this->brand($company);
+        $branch = $this->branch($company, $siblingBrand);
+        $invitation = CompanyInvitation::create([
+            'company_id' => $company->id, 'email' => 'same-company-stale@x.test', 'role_key' => 'branch',
+            'brand_id' => $brand->id, 'branch_id' => $branch->id, 'token' => Str::random(64),
+            'status' => 'pending', 'expires_at' => now()->addDays(7), 'created_at' => now(),
+        ]);
+
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $invitation->token, 'name' => 'Mismatched Hierarchy User', 'password' => 'synthetic-password-2026',
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertDatabaseMissing('asab_users', ['email' => 'same-company-stale@x.test']);
         $this->assertSame(0, AdminSession::count());
     }
 

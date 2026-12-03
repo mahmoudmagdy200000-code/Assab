@@ -84,6 +84,20 @@ class CompanyMembershipAccessService
             'branchId' => $newBranchId,
         ]);
 
+        $primaryAssignment = AsabUserRole::query()
+            ->where('user_id', $membership->user_id)
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
+            ->first();
+        if ($primaryAssignment?->role_key !== $newRoleKey) {
+            throw new AsabException(
+                'ROLE_ASSIGNMENT_CONFLICT',
+                'An earlier independent role assignment remains primary; the membership role was not changed.',
+                'يوجد منح مستقل أسبق يظل هو الدور الفعلي؛ لم يتم تغيير دور العضوية.',
+                409,
+            );
+        }
+
         return true;
     }
 
@@ -97,7 +111,8 @@ class CompanyMembershipAccessService
             ->where('user_id', $userId)
             ->where('role_key', $roleKey)
             ->where('scope', $grantScope)
-            ->orderBy('id')
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
             ->lockForUpdate()
             ->get();
 
@@ -156,29 +171,45 @@ class CompanyMembershipAccessService
             ->where('user_id', $membership->user_id)
             ->where('role_key', $roleKey)
             ->where('scope', $scope)
-            ->orderBy('id')
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
             ->lockForUpdate()
             ->get();
 
-        foreach ($assignments as $assignment) {
-            $key = $scope === 'branch' ? 'branch_ids' : 'brand_ids';
-            $ids = array_values(array_filter(
-                $assignment->{$key} ?? [],
-                static fn ($id): bool => (string) $id !== $resourceId,
-            ));
-            if (count($ids) === count($assignment->{$key} ?? [])) {
-                continue;
-            }
-            $assignment->{$key} = $ids;
-            if ($ids === []
-                && ($assignment->brand_ids ?? []) === []
-                && ($assignment->restaurant_ids ?? []) === []
-                && ($assignment->branch_ids ?? []) === []
-                && ($assignment->module_keys ?? []) === []) {
-                $assignment->delete();
-            } else {
-                $assignment->save();
-            }
+        $key = $scope === 'branch' ? 'branch_ids' : 'brand_ids';
+        $matchingAssignments = $assignments->filter(static fn (AsabUserRole $row): bool => in_array(
+            $resourceId,
+            array_map('strval', $row->{$key} ?? []),
+            true,
+        ));
+        if ($matchingAssignments->count() > 1) {
+            throw new AsabException(
+                'ROLE_ASSIGNMENT_CONFLICT',
+                'Multiple independent role assignments contain the membership resource; the membership role was not changed.',
+                'تتضمن منح مستقلة متعددة مورد العضوية نفسه؛ لم يتم تغيير دور العضوية.',
+                409,
+            );
+        }
+        $assignment = $matchingAssignments->first();
+        if (! $assignment) {
+            return;
+        }
+
+        // Duplicate same-role rows can represent independent grants of the same
+        // resource. Reconcile one membership row only; never sweep every row.
+        $ids = array_values(array_filter(
+            $assignment->{$key} ?? [],
+            static fn ($id): bool => (string) $id !== $resourceId,
+        ));
+        $assignment->{$key} = $ids;
+        if ($ids === []
+            && ($assignment->brand_ids ?? []) === []
+            && ($assignment->restaurant_ids ?? []) === []
+            && ($assignment->branch_ids ?? []) === []
+            && ($assignment->module_keys ?? []) === []) {
+            $assignment->delete();
+        } else {
+            $assignment->save();
         }
     }
 
