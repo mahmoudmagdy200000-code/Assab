@@ -62,9 +62,9 @@ class CompanyController extends AsabController
      * Side-effects: auto-create the company-admin account + welcome email, and
      * (for annual billing) provision the first invoice.
      */
-    public function store(Request $request, CompanyProvisioningService $provisioning): JsonResponse
+    public function store(Request $request, CompanyProvisioningService $provisioning, CredentialMailer $mailer): JsonResponse
     {
-        return $this->run(function () use ($request, $provisioning) {
+        return $this->run(function () use ($request, $provisioning, $mailer) {
             $data = $request->validate([
                 'name' => 'required|string|max:200',
                 'logo' => 'nullable|string|max:255',
@@ -80,10 +80,18 @@ class CompanyController extends AsabController
                 'adminEmail' => 'nullable|email|max:191',
             ]);
 
-            $adminEmail = $data['contactEmail'] ?? $data['adminEmail'] ?? null;
+            $rawAdminEmail = isset($data['adminEmail']) ? trim((string) $data['adminEmail']) : '';
+            $rawContactEmail = isset($data['contactEmail']) ? trim((string) $data['contactEmail']) : '';
+            $adminEmail = $rawAdminEmail !== '' ? $rawAdminEmail : ($rawContactEmail !== '' ? $rawContactEmail : null);
             $billingCycle = $data['billingCycle'] ?? 'monthly';
 
-            [$company, $adminUser] = DB::transaction(function () use ($data, $provisioning, $adminEmail, $billingCycle) {
+            if ($adminEmail !== null && AsabUser::withTrashed()->where('email', $adminEmail)->exists()) {
+                throw ValidationException::withMessages([
+                    'adminEmail' => ['البريد الإلكتروني مسجّل مسبقاً في النظام.'],
+                ]);
+            }
+
+            [$company, $adminBundle] = DB::transaction(function () use ($data, $provisioning, $adminEmail, $rawContactEmail, $billingCycle) {
                 $catalogPlan = Plan::where('code', strtolower($data['plan']))->first();
                 if (! $catalogPlan) {
                     throw ValidationException::withMessages([
@@ -91,11 +99,17 @@ class CompanyController extends AsabController
                     ]);
                 }
 
+                if ($adminEmail !== null && AsabUser::withTrashed()->where('email', $adminEmail)->exists()) {
+                    throw ValidationException::withMessages([
+                        'adminEmail' => ['البريد الإلكتروني مسجّل مسبقاً في النظام.'],
+                    ]);
+                }
+
                 $company = AsabCompany::create([
                     'name' => $data['name'],
                     'logo' => $data['logo'] ?? null,
                     'contact_name' => $data['contactName'] ?? null,
-                    'contact_email' => $data['contactEmail'] ?? null,
+                    'contact_email' => $rawContactEmail !== '' ? $rawContactEmail : null,
                     'contact_phone' => $data['contactPhone'] ?? null,
                     'city' => $data['city'] ?? null,
                     'plan' => $data['plan'],
@@ -108,18 +122,23 @@ class CompanyController extends AsabController
                     'next_billing' => $billingCycle === 'annual' ? now()->addYear() : now()->addMonth(),
                 ]);
 
-                $adminUser = $adminEmail
-                    ? $provisioning->createAdminUser($company, $adminEmail, $data['contactName'] ?? null, $data['contactPhone'] ?? null)
+                $adminBundle = $adminEmail !== null
+                    ? $provisioning->createAdminUserWithWelcome($company, $adminEmail, $data['contactName'] ?? null, $data['contactPhone'] ?? null)
                     : null;
 
                 // Provision authoritative subscription (SUB-01 / BE-11: no invoices created)
                 $provisioning->provisionSubscription($company, $data['plan'], $billingCycle);
 
-                return [$company, $adminUser];
+                return [$company, $adminBundle];
             });
 
+            $emailSent = $adminBundle !== null
+                ? $mailer->send($adminBundle['user'], $adminBundle['notification'])
+                : null;
+
             return $this->created(array_merge($this->present($company), [
-                'adminUserId' => $adminUser?->id,
+                'adminUserId' => $adminBundle['user']->id ?? null,
+                'emailSent' => $emailSent,
             ]));
         });
     }
@@ -262,7 +281,10 @@ class CompanyController extends AsabController
             $resetAt = now();
 
             DB::transaction(function () use ($admin, $temporaryPassword, $credentials) {
-                $admin->forceFill(['password' => $temporaryPassword])->save();
+                $admin->forceFill([
+                    'password' => $temporaryPassword,
+                    'must_change_password' => true,
+                ])->save();
                 $admin->tokens()->delete();
                 $credentials->pushToMobile($admin, forceReset: true);
             });
@@ -352,15 +374,23 @@ class CompanyController extends AsabController
         });
     }
 
-    /** Resolve a company's admin user — by role first, then admin_email fallback. */
+    /**
+     * Resolve a company's eligible company-admin strictly within the company:
+     * active user, company-admin role assignment, and active CompanyUser membership.
+     */
     private function resolveCompanyAdmin(AsabCompany $company): ?AsabUser
     {
-        $user = AsabUser::where('company_id', $company->id)
+        $eligible = fn ($q) => $q->where('company_id', $company->id)
+            ->where('status', 'active')
             ->whereHas('roleAssignments', fn ($r) => $r->where('role_key', 'company-admin'))
-            ->first();
+            ->whereHas('companyMemberships', fn ($m) => $m->where('company_id', $company->id)
+                ->where('role_key', 'company-admin')
+                ->where('status', 'active'));
+
+        $user = $eligible(AsabUser::query())->first();
 
         if (! $user && $company->admin_email) {
-            $user = AsabUser::where('email', $company->admin_email)->first();
+            $user = $eligible(AsabUser::where('email', $company->admin_email))->first();
         }
 
         return $user;

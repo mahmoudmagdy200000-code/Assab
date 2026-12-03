@@ -48,6 +48,11 @@ class AsabUser extends Authenticatable
         return $this->hasMany(AsabUserRole::class, 'user_id');
     }
 
+    public function companyMemberships()
+    {
+        return $this->hasMany(CompanyUser::class, 'user_id');
+    }
+
     public function company()
     {
         return $this->belongsTo(AsabCompany::class, 'company_id');

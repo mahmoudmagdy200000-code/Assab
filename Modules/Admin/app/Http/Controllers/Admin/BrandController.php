@@ -226,7 +226,10 @@ class BrandController extends AsabController
             $resetAt = now();
 
             DB::transaction(function () use ($owner, $temporaryPassword, $credentials) {
-                $owner->forceFill(['password' => $temporaryPassword])->save();
+                $owner->forceFill([
+                    'password' => $temporaryPassword,
+                    'must_change_password' => true,
+                ])->save();
                 $owner->tokens()->delete();
                 // The mobile app authenticates against brand_owners, which this
                 // write cannot reach; without the push the emailed password
@@ -247,15 +250,27 @@ class BrandController extends AsabController
         });
     }
 
-    /** Resolve a brand's owner user — by stored owner_user_id first, then owner_email. */
+    /**
+     * Resolve a brand's eligible owner user strictly within the brand's company,
+     * requiring active user status, brand-owner role, and active company membership.
+     */
     private function resolveBrandOwner(AsabBrand $b): ?AsabUser
     {
-        if ($b->owner_user_id && ($user = AsabUser::find($b->owner_user_id))) {
-            return $user;
+        $eligible = fn ($q) => $q->where('company_id', $b->company_id)
+            ->where('status', 'active')
+            ->whereHas('roleAssignments', fn ($r) => $r->where('role_key', 'brand-owner'))
+            ->whereHas('companyMemberships', fn ($m) => $m->where('company_id', $b->company_id)
+                ->where('status', 'active'));
+
+        if ($b->owner_user_id) {
+            $user = $eligible(AsabUser::whereKey($b->owner_user_id))->first();
+            if ($user) {
+                return $user;
+            }
         }
 
         if ($b->owner_email) {
-            return AsabUser::where('email', $b->owner_email)->first();
+            return $eligible(AsabUser::where('email', $b->owner_email))->first();
         }
 
         return null;
