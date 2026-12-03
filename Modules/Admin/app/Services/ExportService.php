@@ -820,6 +820,9 @@ class ExportService
     public function auditLogs(string $format, array $filters): BinaryFileResponse
     {
         $q = AuditLog::query();
+        if (array_key_exists('companyIds', $filters) && $filters['companyIds'] !== null) {
+            $q->whereIn('company_id', $filters['companyIds']);
+        }
         if (! empty($filters['action'])) {
             $q->where('action', $filters['action']);
         }
