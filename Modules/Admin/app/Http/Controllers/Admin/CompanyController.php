@@ -18,6 +18,7 @@ use Modules\Admin\Models\Plan;
 use Modules\Admin\Notifications\SubscriptionReminderNotification;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
 use Modules\Admin\Services\AuditService;
+use Modules\Admin\Services\AuthService;
 use Modules\Admin\Services\CompanyProvisioningService;
 use Modules\Admin\Services\CredentialMailer;
 use Modules\Admin\Services\CredentialSyncService;
@@ -267,9 +268,9 @@ class CompanyController extends AsabController
      * POST /admin/companies/{id}/admin/reset-password (contract batch 1, A6).
      * Resets the company-admin's password and emails it — never returns plaintext.
      */
-    public function resetAdminPassword(Request $request, CredentialSyncService $credentials, CredentialMailer $mailer, string $id): JsonResponse
+    public function resetAdminPassword(Request $request, CredentialSyncService $credentials, CredentialMailer $mailer, AuthService $auth, string $id): JsonResponse
     {
-        return $this->run(function () use ($request, $credentials, $mailer, $id) {
+        return $this->run(function () use ($request, $credentials, $mailer, $auth, $id) {
             $data = $request->validate(['notify' => 'sometimes|boolean']);
             $company = AsabCompany::findOrFail($id);
             $admin = $this->resolveCompanyAdmin($company);
@@ -280,13 +281,14 @@ class CompanyController extends AsabController
             $temporaryPassword = TemporaryPassword::generate();
             $resetAt = now();
 
-            DB::transaction(function () use ($admin, $temporaryPassword, $credentials) {
-                $admin->forceFill([
+            DB::transaction(function () use ($admin, $temporaryPassword, $credentials, $auth) {
+                $lockedAdmin = AsabUser::whereKey($admin->id)->lockForUpdate()->firstOrFail();
+                $lockedAdmin->forceFill([
                     'password' => $temporaryPassword,
                     'must_change_password' => true,
                 ])->save();
-                $admin->tokens()->delete();
-                $credentials->pushToMobile($admin, forceReset: true);
+                $auth->invalidateAllSessionsAndTokens($lockedAdmin);
+                $credentials->pushToMobile($lockedAdmin, forceReset: true);
             });
 
             $emailSent = ($data['notify'] ?? true)

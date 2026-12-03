@@ -991,26 +991,7 @@ class AuthService
                 'must_change_password' => false,
             ])->save();
 
-            // Lock 2: Ordered Sessions
-            $sessions = AdminSession::where('user_id', $lockedUser->id)
-                ->whereNull('revoked_at')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($sessions as $session) {
-                $session->forceFill(['revoked_at' => now()])->save();
-            }
-
-            // Lock 3: Ordered Tokens
-            $tokens = $lockedUser->tokens()
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($tokens as $token) {
-                $token->delete();
-            }
+            $this->invalidateAllSessionsAndTokens($lockedUser);
 
             $this->credentials->pushToMobile($lockedUser);
         });
@@ -1108,32 +1089,26 @@ class AuthService
 
             $lockedUser->forceFill(['password' => Hash::make($newPassword)])->save();
 
-            // Lock 3: Ordered Sessions
-            $sessions = AdminSession::where('user_id', $lockedUser->id)
-                ->whereNull('revoked_at')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($sessions as $session) {
-                $session->forceFill(['revoked_at' => now()])->save();
-            }
-
-            // Lock 4: Ordered Tokens
-            $tokens = $lockedUser->tokens()
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($tokens as $t) {
-                $t->delete();
-            }
+            $this->invalidateAllSessionsAndTokens($lockedUser);
 
             // Single-use: delete ONLY this specific token record
             DB::table('password_reset_tokens')->where('token', $token)->delete();
 
             $this->credentials->pushToMobile($lockedUser);
         });
+    }
+
+    /** Caller must already hold the user row lock inside a transaction. */
+    public function invalidateAllSessionsAndTokens(AsabUser $lockedUser): void
+    {
+        AdminSession::where('user_id', $lockedUser->id)
+            ->whereNull('revoked_at')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get()
+            ->each(fn (AdminSession $session) => $session->forceFill(['revoked_at' => now()])->save());
+
+        $lockedUser->tokens()->orderBy('id', 'asc')->lockForUpdate()->get()->each->delete();
     }
 
     /** @return array list of active sessions for the user */

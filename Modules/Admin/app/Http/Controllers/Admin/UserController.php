@@ -14,10 +14,10 @@ use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
-use Modules\Admin\Models\AdminSession;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
+use Modules\Admin\Services\AuthService;
 use Modules\Admin\Services\AccountantModuleService;
 use Modules\Admin\Services\AccountantScopeService;
 use Modules\Admin\Services\CredentialMailer;
@@ -51,6 +51,7 @@ class UserController extends AsabController
         private readonly AccountantScopeService $scope,
         private readonly AccountantModuleService $modules,
         private readonly ManagerBranchSyncService $managerSync,
+        private readonly AuthService $auth,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -259,14 +260,7 @@ class UserController extends AsabController
                     'must_change_password' => true,
                 ])->save();
 
-                AdminSession::where('user_id', $lockedUser->id)
-                    ->whereNull('revoked_at')
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get()
-                    ->each(fn (AdminSession $session) => $session->forceFill(['revoked_at' => now()])->save());
-
-                $lockedUser->tokens()->orderBy('id')->lockForUpdate()->get()->each->delete();
+                $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 // No-op unless this user has a linked mobile account; when they
                 // do, the emailed password must open both worlds.
                 $this->credentials->pushToMobile($lockedUser, forceReset: true);

@@ -11,7 +11,6 @@ use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
-use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanyModule;
 use Modules\Admin\Models\CompanyPreferences;
@@ -20,6 +19,7 @@ use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\CompanyMembershipAccessService;
 use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\Provisioning\LegacyProvisionerRegistry;
 
@@ -32,6 +32,7 @@ class OnboardController extends AsabController
         private readonly AuthService $auth,
         private readonly LegacyProvisionerRegistry $provisioners,
         private readonly PlanLimitService $limits,
+        private readonly CompanyMembershipAccessService $membershipAccess,
     ) {}
 
     /** Bootstrap initial structure for a freshly-created company-admin. */
@@ -119,6 +120,15 @@ class OnboardController extends AsabController
                     return ['expired' => true];
                 }
 
+                // Invitations are references, not authority: revalidate hierarchy
+                // under the company quota lock before creating or changing identity.
+                $scope = $this->membershipAccess->resolveScope(
+                    $inv->company_id,
+                    $inv->role_key,
+                    $inv->brand_id ? (string) $inv->brand_id : null,
+                    $inv->branch_id ? (string) $inv->branch_id : null,
+                );
+
                 // Zero-trust: an email already registered to a DIFFERENT company must
                 // never be re-homed (updateOrCreate would silently overwrite its
                 // company_id + password = cross-tenant account takeover).
@@ -128,8 +138,8 @@ class OnboardController extends AsabController
                 }
                 // Never overwrite an established account's password on accept.
                 $preservePassword = $existing && $existing->company_id !== null;
-                  if (! $preservePassword) {
-                      $this->limits->assertCanAdd($inv->company_id, 'users');
+                if (! $preservePassword) {
+                    $this->limits->assertCanAdd($inv->company_id, 'users');
                   }
 
                 $user = AsabUser::updateOrCreate(['email' => $inv->email], array_merge([
@@ -137,16 +147,9 @@ class OnboardController extends AsabController
                     'phone' => $data['phone'] ?? null, 'status' => 'active',
                     'default_page' => $this->defaultPageFor($inv->role_key),
                 ], $preservePassword ? [] : ['password' => Hash::make($data['password'])]));
-                $isBranch = $inv->role_key === 'branch' || (bool) $inv->branch_id;
-                AsabUserRole::updateOrCreate(['user_id' => $user->id, 'role_key' => $inv->role_key], [
-                    'scope' => $isBranch ? 'branch' : ($inv->brand_id ? 'brand' : 'all'),
-                    'brand_ids' => $isBranch ? [] : ($inv->brand_id ? [$inv->brand_id] : []),
-                    'restaurant_ids' => [],
-                    'branch_ids' => $inv->branch_id ? [$inv->branch_id] : [],
-                    'module_keys' => [],
-                ]);
+                $this->membershipAccess->addMembershipGrant($user->id, $inv->role_key, $scope);
                 CompanyUser::updateOrCreate(['company_id' => $inv->company_id, 'user_id' => $user->id], [
-                    'role_key' => $inv->role_key, 'brand_id' => $inv->brand_id, 'branch_id' => $inv->branch_id,
+                    'role_key' => $inv->role_key, 'brand_id' => $scope['brandId'], 'branch_id' => $scope['branchId'],
                     'status' => 'active', 'invited_by_id' => $inv->invited_by_id, 'accepted_at' => now(),
                 ]);
 
@@ -160,7 +163,7 @@ class OnboardController extends AsabController
                 if (! $preservePassword) {
                     $this->provisioners->for($inv->role_key)?->provision(
                         $user,
-                        ['branches' => $inv->branch_id ? [$inv->branch_id] : []],
+                        ['branches' => $scope['branchId'] ? [$scope['branchId']] : []],
                         $data['password'],
                     );
                 }

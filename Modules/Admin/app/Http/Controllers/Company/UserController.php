@@ -12,16 +12,16 @@ use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Mail\CompanyInvitationMail;
 use Modules\Admin\Models\AdminSession;
-use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRole;
 use Modules\Admin\Models\AsabUser;
-use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Services\NotificationService;
 use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\RealtimeBroadcaster;
+use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\CompanyMembershipAccessService;
 
 /**
  * Company user management + invitations (COMPANY_DASHBOARD_API_SPEC.md §5.1.3 / §4.2).
@@ -39,6 +39,8 @@ class UserController extends AsabController
         private readonly PlanLimitService $limits,
         private readonly NotificationService $notifications,
         private readonly RealtimeBroadcaster $rt,
+        private readonly CompanyMembershipAccessService $membershipAccess,
+        private readonly AuthService $auth,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -90,17 +92,17 @@ class UserController extends AsabController
             if ($data['roleKey'] === 'accountant' && empty($data['brandId'])) {
                 throw new AsabException('INVALID_ROLE_SCOPE', 'brandId required for accountant role', 'يلزم تحديد العلامة التجارية للمحاسب', 422);
             }
-            $this->assertBrandInCompany($data['brandId'] ?? null, $companyId);
+            $scope = $this->membershipAccess->resolveScope($companyId, $data['roleKey'], $data['brandId'] ?? null, $data['branchId'] ?? null);
             if (CompanyUser::where('company_id', $companyId)->whereHas('user', fn ($u) => $u->where('email', $data['email']))->exists()) {
                 throw new AsabException('USER_ALREADY_MEMBER', 'Email already a member', 'البريد عضو بالفعل في الشركة', 409);
             }
-            $inv = DB::transaction(function () use ($companyId, $data, $request) {
+            $inv = DB::transaction(function () use ($companyId, $data, $request, $scope) {
                 $this->limits->lockCompanyForQuota($companyId);
                 $this->limits->assertCanAdd($companyId, 'users');
 
                 return CompanyInvitation::create([
                     'company_id' => $companyId, 'email' => $data['email'], 'name' => $data['name'] ?? null,
-                    'role_key' => $data['roleKey'], 'brand_id' => $data['brandId'] ?? null, 'branch_id' => $data['branchId'] ?? null,
+                    'role_key' => $data['roleKey'], 'brand_id' => $scope['brandId'], 'branch_id' => $scope['branchId'],
                     'token' => Str::random(64), 'status' => 'pending', 'invited_by_id' => $request->user()->id,
                     'expires_at' => now()->addDays(7), 'created_at' => now(),
                 ]);
@@ -144,39 +146,34 @@ class UserController extends AsabController
                 'brandId' => 'sometimes|nullable|string', 'branchId' => 'sometimes|nullable|string', 'phone' => 'sometimes|string|max:32',
             ]);
 
-            if (isset($data['roleKey']) && $data['roleKey'] === 'branch' && empty($data['branchId']) && empty($cu->branch_id)) {
-                throw new AsabException('INVALID_ROLE_SCOPE', 'branchId required for branch role', 'يلزم تحديد الفرع', 422);
-            }
             if (isset($data['roleKey']) && $cu->role_key === 'company-admin' && $data['roleKey'] !== 'company-admin' && $this->isLastAdmin($cu)) {
                 throw new AsabException('LAST_ADMIN_CANNOT_DEMOTE', 'Cannot demote the last admin', 'لا يمكن تنزيل آخر أدمن', 409);
             }
-            $this->assertBrandInCompany($data['brandId'] ?? null, $request->user()->company_id);
-
             $effectiveRole = $data['roleKey'] ?? $cu->role_key;
+            $scope = $this->membershipAccess->resolveScope(
+                $cu->company_id,
+                $effectiveRole,
+                array_key_exists('brandId', $data) ? $data['brandId'] : $cu->brand_id,
+                array_key_exists('branchId', $data) ? $data['branchId'] : $cu->branch_id,
+            );
+            $scopeChanged = $cu->role_key !== $effectiveRole || $cu->brand_id !== $scope['brandId'] || $cu->branch_id !== $scope['branchId'];
 
-            DB::transaction(function () use ($cu, $data, $effectiveRole) {
-                $cu->update(array_filter([
-                    'role_key' => $data['roleKey'] ?? null, 'brand_id' => $data['brandId'] ?? $cu->brand_id, 'branch_id' => $data['branchId'] ?? $cu->branch_id,
-                ], fn ($v) => $v !== null));
-                if (isset($data['name']) || isset($data['phone'])) {
-                    $cu->user?->update(array_filter(['name' => $data['name'] ?? null, 'phone' => $data['phone'] ?? null], fn ($v) => $v !== null));
+            DB::transaction(function () use ($cu, $data, $effectiveRole, $scope, $scopeChanged) {
+                $lockedCu = CompanyUser::whereKey($cu->id)->lockForUpdate()->firstOrFail();
+                $lockedUser = AsabUser::whereKey($lockedCu->user_id)->lockForUpdate()->firstOrFail();
+                if ($scopeChanged) {
+                    $this->membershipAccess->syncRoleAssignment($lockedCu, $effectiveRole, $scope['brandId'], $scope['branchId']);
                 }
-                // A brand reassignment must reach the effective data scope:
-                // ResolveTenant reads asab_user_roles, not company_users.
-                // Stale branch/restaurant ids are cleared too — the resolver
-                // ORs every non-empty id array regardless of scope.
-                if (! empty($data['brandId']) && $effectiveRole === 'accountant') {
-                    // updateOrCreate: a member just role-changed to accountant may
-                    // have no accountant row yet — create it so the scope lands.
-                    AsabUserRole::updateOrCreate(
-                        ['user_id' => $cu->user_id, 'role_key' => 'accountant'],
-                        [
-                            'scope' => 'brand',
-                            'brand_ids' => [$data['brandId']],
-                            'restaurant_ids' => [],
-                            'branch_ids' => [],
-                        ]
-                    );
+                $lockedCu->update([
+                    'role_key' => $effectiveRole,
+                    'brand_id' => $scope['brandId'],
+                    'branch_id' => $scope['branchId'],
+                ]);
+                if (isset($data['name']) || isset($data['phone'])) {
+                    $lockedUser->update(array_filter(['name' => $data['name'] ?? null, 'phone' => $data['phone'] ?? null], fn ($v) => $v !== null));
+                }
+                if ($scopeChanged) {
+                    $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 }
             });
             if (isset($data['roleKey'])) {
@@ -343,15 +340,6 @@ class UserController extends AsabController
     {
         return CompanyUser::where('company_id', $cu->company_id)->where('role_key', 'company-admin')
             ->where('status', 'active')->where('id', '!=', $cu->id)->doesntExist();
-    }
-
-    /** brandId feeds asab_user_roles.brand_ids (effective tenant scope) — never trust it raw. */
-    private function assertBrandInCompany(?string $brandId, string $companyId): void
-    {
-        if ($brandId !== null && $brandId !== ''
-            && AsabBrand::where('id', $brandId)->where('company_id', $companyId)->doesntExist()) {
-            throw new AsabException('INVALID_ROLE_SCOPE', 'brandId does not belong to this company', 'العلامة التجارية لا تتبع هذه الشركة', 422);
-        }
     }
 
     private function present(CompanyUser $cu, $roles): array
