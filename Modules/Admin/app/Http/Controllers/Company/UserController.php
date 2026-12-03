@@ -94,14 +94,17 @@ class UserController extends AsabController
             if (CompanyUser::where('company_id', $companyId)->whereHas('user', fn ($u) => $u->where('email', $data['email']))->exists()) {
                 throw new AsabException('USER_ALREADY_MEMBER', 'Email already a member', 'البريد عضو بالفعل في الشركة', 409);
             }
-            $this->limits->assertCanAdd($companyId, 'users');
+            $inv = DB::transaction(function () use ($companyId, $data, $request) {
+                $this->limits->lockCompanyForQuota($companyId);
+                $this->limits->assertCanAdd($companyId, 'users');
 
-            $inv = CompanyInvitation::create([
-                'company_id' => $companyId, 'email' => $data['email'], 'name' => $data['name'] ?? null,
-                'role_key' => $data['roleKey'], 'brand_id' => $data['brandId'] ?? null, 'branch_id' => $data['branchId'] ?? null,
-                'token' => Str::random(64), 'status' => 'pending', 'invited_by_id' => $request->user()->id,
-                'expires_at' => now()->addDays(7), 'created_at' => now(),
-            ]);
+                return CompanyInvitation::create([
+                    'company_id' => $companyId, 'email' => $data['email'], 'name' => $data['name'] ?? null,
+                    'role_key' => $data['roleKey'], 'brand_id' => $data['brandId'] ?? null, 'branch_id' => $data['branchId'] ?? null,
+                    'token' => Str::random(64), 'status' => 'pending', 'invited_by_id' => $request->user()->id,
+                    'expires_at' => now()->addDays(7), 'created_at' => now(),
+                ]);
+            });
             $this->sendInvitationMail($inv);
             $this->notifications->push($request->user()->id, 'user.invited', 'تم إرسال دعوة', $data['email']);
             $this->rt->userInvited($companyId, $inv);

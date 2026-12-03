@@ -20,6 +20,7 @@ use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\Provisioning\LegacyProvisionerRegistry;
 
 /**
@@ -29,6 +30,7 @@ class OnboardController extends AsabController
 {
     public function __construct(
         private readonly AuthService $auth,
+        private readonly PlanLimitService $limits,
         private readonly LegacyProvisionerRegistry $provisioners,
     ) {}
 
@@ -106,14 +108,31 @@ class OnboardController extends AsabController
             // Zero-trust: an email already registered to a DIFFERENT company must
             // never be re-homed (updateOrCreate would silently overwrite its
             // company_id + password = cross-tenant account takeover).
-            $existing = AsabUser::where('email', $inv->email)->first();
-            if ($existing && $existing->company_id !== null && $existing->company_id !== $inv->company_id) {
-                throw new AsabException('EMAIL_IN_OTHER_COMPANY', 'Email is registered to another company', 'البريد مسجل في شركة أخرى', 409);
-            }
-            // Never overwrite an established account's password on accept.
-            $preservePassword = $existing && $existing->company_id !== null;
+            $expiredAfterLock = false;
+            $result = DB::transaction(function () use ($inv, $data, &$expiredAfterLock) {
+                $this->limits->lockCompanyForQuota($inv->company_id);
+                $inv = CompanyInvitation::whereKey($inv->getKey())->lockForUpdate()->firstOrFail();
+                if ($inv->status !== 'pending') {
+                    throw new AsabException('INVALID_INVITATION', 'Invitation invalid or used', 'الدعوة غير صالحة أو مستخدمة', 422);
+                }
+                if ($inv->expires_at->isPast()) {
+                    $inv->update(['status' => 'expired']);
+                    $expiredAfterLock = true;
 
-            $result = DB::transaction(function () use ($inv, $data, $preservePassword) {
+                    return null;
+                }
+
+                $existing = AsabUser::where('email', $inv->email)->lockForUpdate()->first();
+                if ($existing && $existing->company_id !== null && $existing->company_id !== $inv->company_id) {
+                    throw new AsabException('EMAIL_IN_OTHER_COMPANY', 'Email is registered to another company', 'البريد مسجل في شركة أخرى', 409);
+                }
+                // Pending invitations are not included in usage. Recheck the
+                // existing-user count here before an acceptance creates a seat.
+                $preservePassword = $existing && $existing->company_id !== null;
+                if (! $preservePassword) {
+                    $this->limits->assertCanAdd($inv->company_id, 'users');
+                }
+
                 $user = AsabUser::updateOrCreate(['email' => $inv->email], array_merge([
                     'company_id' => $inv->company_id, 'name' => $data['name'], 'avatar' => mb_substr($data['name'], 0, 1),
                     'phone' => $data['phone'] ?? null, 'status' => 'active',
@@ -151,6 +170,9 @@ class OnboardController extends AsabController
 
                 return $user;
             });
+            if ($expiredAfterLock) {
+                throw new AsabException('INVITATION_EXPIRED', 'Invitation expired', 'انتهت صلاحية الدعوة', 422);
+            }
 
             $member = CompanyUser::where('company_id', $inv->company_id)->where('user_id', $result->id)->first();
             if ($member) {
