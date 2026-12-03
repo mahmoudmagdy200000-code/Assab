@@ -144,6 +144,25 @@ class AccountantBrandScopeTest extends TestCase
         $this->assertSame([$this->branchA->id], collect($history->json('data'))->pluck('branchId')->unique()->values()->all());
     }
 
+    public function test_assignment_to_company_b_does_not_grant_company_a_data(): void
+    {
+        $companyB = AsabCompany::create(['name' => 'Company B', 'plan' => 'Professional', 'status' => 'active']);
+        $brandB = AsabBrand::create(['company_id' => $companyB->id, 'name' => 'Brand B', 'sub_status' => 'active', 'status' => 'active']);
+        $branchB = Branch::factory()->create(['name' => 'Branch B', 'asab_brand_id' => $brandB->id, 'asab_company_id' => $companyB->id]);
+        AsabUserRole::where('user_id', $this->accountant->id)->update(['brand_ids' => [$brandB->id]]);
+        $shiftA = $this->shift($this->branchA);
+        $shiftB = Shift::create([
+            'company_id' => $companyB->id, 'branch_id' => $branchB->id, 'supervisor_name' => 'Supervisor B',
+            'started_at' => now()->subHours(2), 'status' => 'active',
+        ]);
+
+        $response = $this->asAccountant()->getJson('/api/v1/accountant/shifts/live')->assertOk();
+        $ids = collect($response->json('active'))->pluck('id')->all();
+
+        $this->assertContains($shiftB->id, $ids);
+        $this->assertNotContains($shiftA->id, $ids);
+    }
+
     public function test_scoped_accountant_cannot_close_other_brand_shift(): void
     {
         $shiftB = $this->shift($this->branchB);
@@ -311,15 +330,28 @@ class AccountantBrandScopeTest extends TestCase
         $otherBrand = AsabBrand::create(['company_id' => $other->id, 'name' => 'براند غريب', 'sub_status' => 'active', 'status' => 'active']);
         $otherBranch = Branch::factory()->create(['name' => 'فرع غريب', 'asab_brand_id' => $otherBrand->id, 'asab_company_id' => $other->id]);
         $foreign = $this->draft($otherBranch, $other->id);
+        $foreignBefore = $foreign->fresh()->toArray();
+        $foreignAssetsBefore = Asset::withoutGlobalScopes()->where('company_id', $other->id)->count();
 
         $list = $this->asHead()->getJson('/api/v1/accountant/asset-drafts');
         $list->assertStatus(200);
         $this->assertFalse(collect($list->json('data'))->pluck('id')->contains($foreign->id));
 
-        $this->asHead()->postJson("/api/v1/accountant/asset-drafts/{$foreign->draft_id}/confirm")->assertStatus(404);
-        $this->assertSame('draft', $foreign->fresh()->status);
-        $this->assertSame(0, Asset::withoutGlobalScopes()->where('company_id', $other->id)->count());
-        $this->asHead()->deleteJson("/api/v1/accountant/asset-drafts/{$foreign->draft_id}")->assertStatus(404);
+        // A head is read-only for fixed assets; assert the role denial separately
+        // so it cannot mask the scoped-accountant tenant-isolation check below.
+        $this->asHead()->postJson("/api/v1/accountant/asset-drafts/{$foreign->draft_id}/confirm")->assertStatus(403);
+        $this->assertSame($foreignBefore, $foreign->fresh()->toArray());
+        $this->assertSame($foreignAssetsBefore, Asset::withoutGlobalScopes()->where('company_id', $other->id)->count());
+
+        // An accountant can perform this action on an in-scope draft, so the
+        // foreign company resource must resolve as absent (404) at the scope gate.
+        $this->asAccountant()->postJson("/api/v1/accountant/asset-drafts/{$foreign->draft_id}/confirm")->assertStatus(404);
+        $this->assertSame($foreignBefore, $foreign->fresh()->toArray());
+        $this->assertSame($foreignAssetsBefore, Asset::withoutGlobalScopes()->where('company_id', $other->id)->count());
+
+        $this->asAccountant()->deleteJson("/api/v1/accountant/asset-drafts/{$foreign->draft_id}")->assertStatus(404);
+        $this->assertSame($foreignBefore, $foreign->fresh()->toArray());
+        $this->assertSame($foreignAssetsBefore, Asset::withoutGlobalScopes()->where('company_id', $other->id)->count());
     }
 
     // ---- Sales variance assign ----

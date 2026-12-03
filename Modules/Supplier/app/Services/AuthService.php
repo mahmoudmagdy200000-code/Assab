@@ -4,6 +4,7 @@ namespace Modules\Supplier\Services;
 
 use App\Exceptions\FirstLoginRequiredException;
 use App\Services\FirstLoginPolicy;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Modules\Supplier\Events\SupplierPasswordChanged;
@@ -103,7 +104,7 @@ class AuthService
             Log::warning('Supplier login attempt with non-existent identifier', [
                 'field' => $field,
             ]);
-            throw new \Exception('Invalid credentials');
+            throw new AuthenticationException('Invalid credentials');
         }
 
         // Check password - note: password is cast as 'hashed' in model, so $supplier->password is already hashed
@@ -111,7 +112,7 @@ class AuthService
             Log::warning('Supplier login attempt with invalid password', [
                 'supplier_id' => $supplier->id,
             ]);
-            throw new \Exception('Invalid credentials');
+            throw new AuthenticationException('Invalid credentials');
         }
 
         if (! $supplier->isActive()) {

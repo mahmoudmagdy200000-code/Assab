@@ -43,6 +43,7 @@ class CompanyProvisioningService
             'phone' => $phone,
             'password' => $oneTimePassword, // hashed by the model's 'hashed' cast
             'status' => 'active',
+            'must_change_password' => true,
             'default_page' => '/company/me/dashboard',
         ]);
 
