@@ -16,6 +16,7 @@ use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Models\CompanySettings;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Notifications\SubscriptionReminderNotification;
@@ -145,6 +146,17 @@ class CompanyController extends AsabController
 
                 // Provision authoritative subscription (SUB-01 / BE-11: no invoices created)
                 $provisioning->provisionSubscription($company, $data['plan'], $billingCycle);
+
+                CompanySettings::firstOrCreate(
+                    ['company_id' => $company->id],
+                    [
+                        'legal_name' => $company->name,
+                        'display_name' => $company->name,
+                        'primary_city' => $company->city,
+                        'email' => $company->contact_email,
+                        'phone' => $company->contact_phone,
+                    ],
+                );
 
                 return [$company, $adminBundle];
             });
