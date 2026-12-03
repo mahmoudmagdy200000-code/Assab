@@ -15,6 +15,7 @@ use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
+use Modules\Admin\Mail\CompanyInvitationMail;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
 use Modules\Branch\Models\Branch;
@@ -377,6 +378,76 @@ class CompanyAdminOriginalGapsTest extends TestCase
         $this->assertSame('pending', $invitation->fresh()->status);
         $this->assertDatabaseMissing('asab_users', ['email' => 'same-company-stale@x.test']);
         $this->assertSame(0, AdminSession::count());
+    }
+
+    public function test_invitation_resend_rotates_the_token_and_keeps_only_the_new_link_valid(): void
+    {
+        $company = $this->companyWithSubscription();
+        $admin = $this->companyAdmin($company);
+        $invitation = CompanyInvitation::create([
+            'company_id' => $company->id, 'email' => 'resend-invite@x.test', 'role_key' => 'head',
+            'token' => Str::random(64), 'status' => 'pending', 'expires_at' => now()->addDay(), 'created_at' => now(),
+        ]);
+        $oldToken = $invitation->token;
+
+        $this->actingAs($admin, 'sanctum')->postJson("/api/v1/company/invitations/{$invitation->id}/resend")
+            ->assertStatus(202);
+
+        $invitation->refresh();
+        $this->assertNotSame($oldToken, $invitation->token);
+        $this->assertTrue($invitation->expires_at->greaterThan(now()->addDays(6)));
+        $this->assertSame('pending', $invitation->status);
+        $this->assertSame(1, CompanyInvitation::where('company_id', $company->id)->where('email', $invitation->email)->count());
+        Mail::assertQueued(CompanyInvitationMail::class, fn (CompanyInvitationMail $mail): bool => str_contains($mail->acceptUrl, $invitation->token));
+
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $oldToken, 'name' => 'Old Invitation Link', 'password' => 'synthetic-password-2026',
+        ])->assertStatus(422);
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $invitation->token, 'name' => 'Resent Invitation Link', 'password' => 'synthetic-password-2026',
+        ])->assertOk();
+        $this->assertSame('accepted', $invitation->fresh()->status);
+        $this->assertSame(1, AsabUser::where('email', $invitation->email)->count());
+    }
+
+    public function test_invalid_or_empty_membership_scope_is_rejected_without_side_effects(): void
+    {
+        $company = $this->companyWithSubscription();
+        $brandA = $this->brand($company);
+        $brandB = $this->brand($company);
+        $branchB = $this->branch($company, $brandB);
+        $admin = $this->companyAdmin($company);
+        $before = [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()];
+
+        $this->actingAs($admin, 'sanctum')->postJson('/api/v1/company/me/users', [
+            'email' => 'empty-accountant-scope@x.test', 'name' => 'Empty Scope', 'roleKey' => 'accountant',
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+
+        $this->actingAs($admin, 'sanctum')->postJson('/api/v1/company/me/users', [
+            'email' => 'wrong-parent-scope@x.test', 'name' => 'Wrong Parent', 'roleKey' => 'branch',
+            'brandId' => $brandA->id, 'branchId' => $branchB->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+
+        $this->assertSame($before, [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()]);
+        Mail::assertNothingOutgoing();
+    }
+
+    public function test_login_is_denied_for_company_identity_without_active_membership_or_session_side_effects(): void
+    {
+        $company = $this->companyWithSubscription();
+        $user = AsabUser::create([
+            'company_id' => $company->id, 'name' => 'Unapproved Identity', 'email' => 'unapproved-login@x.test',
+            'password' => 'synthetic-password-2026', 'status' => 'active',
+        ]);
+        AsabUserRole::create(['user_id' => $user->id, 'role_key' => 'head', 'scope' => 'all']);
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => $user->email, 'password' => 'synthetic-password-2026',
+        ])->assertStatus(403)->assertJsonPath('error.code', 'MEMBERSHIP_INACTIVE');
+
+        $this->assertSame(0, AdminSession::where('user_id', $user->id)->count());
+        $this->assertSame(0, PersonalAccessToken::where('tokenable_id', $user->id)->count());
+        $this->assertNull($user->fresh()->last_login_at);
     }
 
     private function companyWithSubscription(string $name = 'Original Gaps Co'): AsabCompany

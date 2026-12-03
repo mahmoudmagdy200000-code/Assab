@@ -144,6 +144,25 @@ class AccountantBrandScopeTest extends TestCase
         $this->assertSame([$this->branchA->id], collect($history->json('data'))->pluck('branchId')->unique()->values()->all());
     }
 
+    public function test_assignment_to_company_b_does_not_grant_company_a_data(): void
+    {
+        $companyB = AsabCompany::create(['name' => 'Company B', 'plan' => 'Professional', 'status' => 'active']);
+        $brandB = AsabBrand::create(['company_id' => $companyB->id, 'name' => 'Brand B', 'sub_status' => 'active', 'status' => 'active']);
+        $branchB = Branch::factory()->create(['name' => 'Branch B', 'asab_brand_id' => $brandB->id, 'asab_company_id' => $companyB->id]);
+        AsabUserRole::where('user_id', $this->accountant->id)->update(['brand_ids' => [$brandB->id]]);
+        $shiftA = $this->shift($this->branchA);
+        $shiftB = Shift::create([
+            'company_id' => $companyB->id, 'branch_id' => $branchB->id, 'supervisor_name' => 'Supervisor B',
+            'started_at' => now()->subHours(2), 'status' => 'active',
+        ]);
+
+        $response = $this->asAccountant()->getJson('/api/v1/accountant/shifts/live')->assertOk();
+        $ids = collect($response->json('active'))->pluck('id')->all();
+
+        $this->assertContains($shiftB->id, $ids);
+        $this->assertNotContains($shiftA->id, $ids);
+    }
+
     public function test_scoped_accountant_cannot_close_other_brand_shift(): void
     {
         $shiftB = $this->shift($this->branchB);

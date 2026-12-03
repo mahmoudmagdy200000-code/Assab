@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\PersonalAccessToken;
 use Modules\Admin\Models\AdminSession;
@@ -154,5 +155,40 @@ class InvitationAcceptanceSessionFamilyTest extends TestCase
         $this->assertSame(0, AsabUser::count());
         $this->assertSame(0, CompanyUser::where('company_id', $company->id)->count());
         $this->assertSame(0, AdminSession::count());
+    }
+
+    public function test_accepting_for_existing_same_company_identity_preserves_its_password(): void
+    {
+        $company = AsabCompany::create(['name' => 'Existing Identity Co', 'plan' => 'Professional', 'status' => 'active']);
+        $plan = Plan::create([
+            'code' => 'existing-identity-'.Str::lower(Str::random(8)), 'name_ar' => 'Existing identity', 'name_en' => 'Existing identity',
+            'price_monthly' => 0, 'price_annual' => 0, 'max_brands' => null, 'max_restaurants' => null,
+            'max_branches' => null, 'max_users' => 10, 'storage_gb' => null, 'modules_included' => [], 'status' => 'active', 'sort_order' => 1,
+        ]);
+        CompanySubscription::create([
+            'company_id' => $company->id, 'plan_id' => $plan->id, 'status' => 'active', 'billing_cycle' => 'monthly',
+            'current_period_start' => now(), 'current_period_end' => now()->addMonth(), 'start_date' => now(), 'auto_renew' => false,
+        ]);
+        $user = AsabUser::create([
+            'company_id' => $company->id, 'name' => 'Existing User', 'email' => 'existing-same-company@x.test',
+            'password' => 'existing-password-2026', 'status' => 'active',
+        ]);
+        $existingHash = $user->password;
+        $invitation = CompanyInvitation::create([
+            'company_id' => $company->id, 'email' => $user->email, 'role_key' => 'head',
+            'token' => Str::random(64), 'status' => 'pending', 'expires_at' => now()->addDays(7), 'created_at' => now(),
+        ]);
+
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $invitation->token, 'name' => 'Invitation Name', 'password' => 'invited-password-2026',
+        ])->assertOk()->assertJsonPath('user.id', $user->id);
+
+        $this->assertSame($user->id, AsabUser::where('email', $user->email)->sole()->id);
+        $this->assertSame($existingHash, $user->fresh()->password);
+        $this->assertTrue(Hash::check('existing-password-2026', $user->fresh()->password));
+        $this->assertFalse(Hash::check('invited-password-2026', $user->fresh()->password));
+        $this->assertSame('accepted', $invitation->fresh()->status);
+        $this->assertSame(1, CompanyUser::where('company_id', $company->id)->where('user_id', $user->id)->count());
+        $this->assertSame(1, AdminSession::where('user_id', $user->id)->count());
     }
 }
