@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\PersonalAccessToken;
 use Modules\Admin\Models\AdminSession;
@@ -16,6 +17,7 @@ use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanySubscription;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Mail\CompanyInvitationMail;
+use Modules\Admin\Notifications\UserPasswordResetNotification;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Services\AuthService;
 use Modules\Branch\Models\Branch;
@@ -42,10 +44,9 @@ class CompanyAdminOriginalGapsTest extends TestCase
 
     public function test_company_admin_reset_revokes_every_old_access_and_refresh_family(): void
     {
-        $company = AsabCompany::create([
-            'name' => 'Reset Sessions Co', 'plan' => 'Professional', 'status' => 'active',
-            'admin_email' => 'reset-family@x.test',
-        ]);
+        Notification::fake();
+        $company = $this->companyWithSubscription('Reset Sessions Co');
+        $company->update(['admin_email' => 'reset-family@x.test']);
         $admin = AsabUser::create([
             'company_id' => $company->id, 'name' => 'Company Admin', 'email' => 'reset-family@x.test',
             'password' => 'synthetic-password-2026', 'status' => 'active',
@@ -59,8 +60,9 @@ class CompanyAdminOriginalGapsTest extends TestCase
         ];
 
         $this->actingAs($this->platformAdmin, 'sanctum')
-            ->postJson("/api/v1/admin/companies/{$company->id}/admin/reset-password", ['notify' => false])
-            ->assertOk();
+            ->postJson("/api/v1/admin/companies/{$company->id}/admin/reset-password")
+            ->assertOk()
+            ->assertJsonPath('emailSent', true);
 
         $sessions = AdminSession::where('user_id', $admin->id)->orderBy('id')->get();
         $this->assertCount(2, $sessions);
@@ -73,6 +75,28 @@ class CompanyAdminOriginalGapsTest extends TestCase
         }
         $this->assertTrue($sessions->every(fn (AdminSession $session) => $session->revoked_at !== null));
         $this->assertTrue((bool) $admin->fresh()->must_change_password);
+
+        $resetNotice = Notification::sent($admin, UserPasswordResetNotification::class)->first();
+        $this->assertNotNull($resetNotice);
+        $temporaryPassword = (new \ReflectionProperty(UserPasswordResetNotification::class, 'temporaryPassword'))
+            ->getValue($resetNotice);
+
+        $temporaryLogin = $this->postJson('/api/v1/auth/login', [
+            'email' => $admin->email, 'password' => $temporaryPassword,
+        ])->assertOk();
+        $temporaryAccess = $temporaryLogin->json('accessToken');
+        $this->withToken($temporaryAccess)->getJson('/api/v1/company/me/dashboard')
+            ->assertForbidden()
+            ->assertJsonPath('code', 'PASSWORD_CHANGE_REQUIRED');
+        $this->withToken($temporaryAccess)->postJson('/api/v1/auth/change-password', [
+            'currentPassword' => $temporaryPassword,
+            'newPassword' => 'Reset-Admin-Chosen-Pass-48!',
+        ])->assertNoContent();
+
+        $freshLogin = $this->postJson('/api/v1/auth/login', [
+            'email' => $admin->email, 'password' => 'Reset-Admin-Chosen-Pass-48!',
+        ])->assertOk();
+        $this->withToken($freshLogin->json('accessToken'))->getJson('/api/v1/company/me/dashboard')->assertOk();
     }
 
     public function test_member_role_change_reconciles_membership_grant_and_retains_other_scoped_grants(): void
@@ -448,6 +472,60 @@ class CompanyAdminOriginalGapsTest extends TestCase
         $this->assertSame(0, AdminSession::where('user_id', $user->id)->count());
         $this->assertSame(0, PersonalAccessToken::where('tokenable_id', $user->id)->count());
         $this->assertNull($user->fresh()->last_login_at);
+    }
+
+    public function test_inactive_brand_and_branch_scopes_are_rejected_across_invite_update_and_accept(): void
+    {
+        $company = $this->companyWithSubscription();
+        $activeBrand = $this->brand($company);
+        $inactiveBrand = $this->brand($company);
+        $inactiveBrand->update(['status' => 'inactive']);
+        $activeBranch = $this->branch($company, $activeBrand);
+        $inactiveBranch = $this->branch($company, $activeBrand);
+        $inactiveBranch->update(['is_active' => false]);
+        $admin = $this->companyAdmin($company);
+        $before = [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()];
+
+        $this->actingAs($admin, 'sanctum')->postJson('/api/v1/company/me/users', [
+            'email' => 'inactive-brand-invite@x.test', 'name' => 'Inactive Brand',
+            'roleKey' => 'accountant', 'brandId' => $inactiveBrand->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+        $this->actingAs($admin, 'sanctum')->postJson('/api/v1/company/me/users', [
+            'email' => 'inactive-branch-invite@x.test', 'name' => 'Inactive Branch',
+            'roleKey' => 'branch', 'brandId' => $activeBrand->id, 'branchId' => $inactiveBranch->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+        $this->assertSame($before, [AsabUser::count(), CompanyUser::count(), CompanyInvitation::count()]);
+        Mail::assertNothingOutgoing();
+
+        $member = AsabUser::create([
+            'company_id' => $company->id, 'name' => 'Scope Member', 'email' => 'scope-member@x.test',
+            'password' => 'synthetic-password-2026', 'status' => 'active',
+        ]);
+        $membership = CompanyUser::create([
+            'company_id' => $company->id, 'user_id' => $member->id, 'role_key' => 'branch',
+            'branch_id' => $activeBranch->id, 'status' => 'active',
+        ]);
+        AsabUserRole::create([
+            'user_id' => $member->id, 'role_key' => 'branch', 'scope' => 'branch',
+            'branch_ids' => [$activeBranch->id], 'brand_ids' => [], 'restaurant_ids' => [],
+        ]);
+        $this->actingAs($admin, 'sanctum')->patchJson("/api/v1/company/me/users/{$membership->id}", [
+            'roleKey' => 'branch', 'brandId' => $activeBrand->id, 'branchId' => $inactiveBranch->id,
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+        $this->assertSame($activeBranch->id, $membership->fresh()->branch_id);
+        $this->assertSame([$activeBranch->id], AsabUserRole::where('user_id', $member->id)->firstOrFail()->branch_ids);
+
+        $invitation = CompanyInvitation::create([
+            'company_id' => $company->id, 'email' => 'stale-inactive-branch@x.test', 'role_key' => 'branch',
+            'brand_id' => $activeBrand->id, 'branch_id' => $activeBranch->id, 'token' => Str::random(64),
+            'status' => 'pending', 'expires_at' => now()->addDays(7), 'created_at' => now(),
+        ]);
+        $activeBranch->update(['is_active' => false]);
+        $this->postJson('/api/v1/company/invitations/accept', [
+            'token' => $invitation->token, 'name' => 'Stale Scope User', 'password' => 'synthetic-password-2026',
+        ])->assertStatus(422)->assertJsonPath('error.code', 'INVALID_ROLE_SCOPE');
+        $this->assertSame('pending', $invitation->fresh()->status);
+        $this->assertDatabaseMissing('asab_users', ['email' => $invitation->email]);
     }
 
     private function companyWithSubscription(string $name = 'Original Gaps Co'): AsabCompany

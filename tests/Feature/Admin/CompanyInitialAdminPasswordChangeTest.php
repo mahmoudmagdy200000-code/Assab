@@ -2,16 +2,20 @@
 
 namespace Tests\Feature\Admin;
 
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
+use Modules\Admin\Notifications\CompanyAdminWelcomeNotification;
 use Tests\TestCase;
 
 class CompanyInitialAdminPasswordChangeTest extends TestCase
 {
+    use RefreshDatabase;
+
     private AsabUser $systemAdmin;
 
     protected function setUp(): void
@@ -65,5 +69,33 @@ class CompanyInitialAdminPasswordChangeTest extends TestCase
             ->where('user_id', $initialAdmin->id)
             ->where('status', 'active')
             ->exists());
+
+        $welcome = Notification::sent($initialAdmin, CompanyAdminWelcomeNotification::class)->first();
+        $this->assertNotNull($welcome, 'The approved welcome notification must carry the one-time credential.');
+        $password = (new \ReflectionProperty(CompanyAdminWelcomeNotification::class, 'oneTimePassword'))
+            ->getValue($welcome);
+
+        $login = $this->postJson('/api/v1/auth/login', ['email' => $email, 'password' => $password])
+            ->assertOk();
+        $temporaryAccess = $login->json('accessToken');
+        $this->assertNotEmpty($temporaryAccess);
+
+        $this->withToken($temporaryAccess)->getJson('/api/v1/company/me/dashboard')
+            ->assertForbidden()
+            ->assertJsonPath('code', 'PASSWORD_CHANGE_REQUIRED');
+
+        $this->withToken($temporaryAccess)->postJson('/api/v1/auth/change-password', [
+            'currentPassword' => $password,
+            'newPassword' => 'First-Admin-Chosen-Pass-47!',
+        ])->assertNoContent();
+
+        $this->assertFalse((bool) $initialAdmin->fresh()->must_change_password);
+
+        $freshLogin = $this->postJson('/api/v1/auth/login', [
+            'email' => $email,
+            'password' => 'First-Admin-Chosen-Pass-47!',
+        ])->assertOk();
+        $this->withToken($freshLogin->json('accessToken'))->getJson('/api/v1/company/me/dashboard')
+            ->assertOk();
     }
 }

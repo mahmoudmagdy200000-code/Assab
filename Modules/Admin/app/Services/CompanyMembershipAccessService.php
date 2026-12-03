@@ -22,14 +22,17 @@ class CompanyMembershipAccessService
         $brandId = $brandId !== null && $brandId !== '' ? $brandId : null;
         $branchId = $branchId !== null && $branchId !== '' ? $branchId : null;
 
-        if ($brandId !== null && ! AsabBrand::query()->whereKey($brandId)->where('company_id', $companyId)->exists()) {
-            $this->invalidScope('brandId does not belong to this company');
+        if ($brandId !== null) {
+            $brand = AsabBrand::query()->whereKey($brandId)->where('company_id', $companyId)->first();
+            if (! $brand || $brand->status !== 'active') {
+                $this->invalidScope('brandId is not an active brand owned by this company');
+            }
         }
 
         if ($branchId !== null) {
             $branch = Branch::query()->whereKey($branchId)->where('asab_company_id', $companyId)->first();
-            if (! $branch) {
-                $this->invalidScope('branchId does not belong to this company');
+            if (! $branch || ! (bool) ($branch->is_active ?? true)) {
+                $this->invalidScope('branchId is not an active branch owned by this company');
             }
 
             $parentBrandId = $branch->asab_brand_id ? (string) $branch->asab_brand_id : null;
@@ -37,6 +40,7 @@ class CompanyMembershipAccessService
                 $parentBelongsToCompany = AsabBrand::query()
                     ->whereKey($parentBrandId)
                     ->where('company_id', $companyId)
+                    ->where('status', 'active')
                     ->exists();
                 if (! $parentBelongsToCompany || ($brandId !== null && $brandId !== $parentBrandId)) {
                     $this->invalidScope('branchId and brandId do not describe the same company hierarchy');
