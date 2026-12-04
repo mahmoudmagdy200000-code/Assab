@@ -61,30 +61,91 @@ class OutboundWebhookUrlValidator
      */
     public function validateForDelivery(string $url): ?string
     {
+        return $this->resolveAndValidateForDelivery($url)['error'];
+    }
+
+    /**
+     * Validate URL and resolve DNS once, returning either an error or the pinned connection target.
+     *
+     * @return array{error: string|null, host: string|null, port: int|null, ip: string|null, ips: array<int, string>}
+     */
+    public function resolveAndValidateForDelivery(string $url): array
+    {
         $staticError = $this->validateForRegistration($url);
         if ($staticError !== null) {
-            return $staticError;
+            return [
+                'error' => $staticError,
+                'host' => null,
+                'port' => null,
+                'ip' => null,
+                'ips' => [],
+            ];
         }
 
         $parts = parse_url(trim($url));
         $host = $this->normalizeHost((string) ($parts['host'] ?? ''));
+        $port = isset($parts['port']) ? (int) $parts['port'] : 443;
+
+        if ($port < 1 || $port > 65535) {
+            return [
+                'error' => 'Webhook URL port is invalid.',
+                'host' => null,
+                'port' => null,
+                'ip' => null,
+                'ips' => [],
+            ];
+        }
 
         if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
-            return $this->isPublicIp($host) ? null : 'Webhook destination IP address is not allowed.';
+            if (! $this->isPublicIp($host)) {
+                return [
+                    'error' => 'Webhook destination IP address is not allowed.',
+                    'host' => null,
+                    'port' => null,
+                    'ip' => null,
+                    'ips' => [],
+                ];
+            }
+
+            return [
+                'error' => null,
+                'host' => $host,
+                'port' => $port,
+                'ip' => $host,
+                'ips' => [$host],
+            ];
         }
 
         $ips = $this->resolveHostIps($host);
         if ($ips === []) {
-            return 'Webhook destination host could not be resolved safely.';
+            return [
+                'error' => 'Webhook destination host could not be resolved safely.',
+                'host' => null,
+                'port' => null,
+                'ip' => null,
+                'ips' => [],
+            ];
         }
 
         foreach ($ips as $ip) {
             if (! $this->isPublicIp($ip)) {
-                return 'Webhook destination resolves to a prohibited network address.';
+                return [
+                    'error' => 'Webhook destination resolves to a prohibited network address.',
+                    'host' => null,
+                    'port' => null,
+                    'ip' => null,
+                    'ips' => [],
+                ];
             }
         }
 
-        return null;
+        return [
+            'error' => null,
+            'host' => $host,
+            'port' => $port,
+            'ip' => $ips[0],
+            'ips' => $ips,
+        ];
     }
 
     /** @return array<int, string> */

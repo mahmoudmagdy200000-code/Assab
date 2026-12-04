@@ -266,14 +266,16 @@ class P09ApiKeyAndWebhookSecurityTest extends TestCase
         /** @var Webhook $webhook */
         $webhook = $created['model'];
 
-        // 1. Valid public IP delivery succeeds, signs HMAC, and redacts sensitive tokens in response.
+        // 1. Valid public IP delivery succeeds, signs HMAC, pins CURLOPT_RESOLVE, and redacts sensitive tokens in response.
         $nextResponse = Http::response(
             '{"ok":true,"token":"super_secret_val","auth":"Bearer abcdef123456","leak":"whsec_secret999"}',
             200
         );
         $sentCount = 0;
-        Http::fake(function () use (&$nextResponse, &$sentCount) {
+        $capturedOptions = [];
+        Http::fake(function ($request, array $options = []) use (&$nextResponse, &$sentCount, &$capturedOptions) {
             $sentCount++;
+            $capturedOptions = $options;
 
             return $nextResponse;
         });
@@ -281,6 +283,12 @@ class P09ApiKeyAndWebhookSecurityTest extends TestCase
         $delivery = $service->deliver($webhook, 'operation.created', ['id' => 'op-1']);
         $this->assertSame(200, $delivery->status_code);
         $this->assertNull($delivery->error);
+        $this->assertTrue($capturedOptions['verify'] ?? false);
+        $this->assertFalse($capturedOptions['allow_redirects'] ?? true);
+        $this->assertSame(
+            ['hooks.example.com:443:93.184.216.34'],
+            $capturedOptions['curl'][CURLOPT_RESOLVE] ?? null
+        );
         $this->assertStringNotContainsString('super_secret_val', (string) $delivery->response);
         $this->assertStringNotContainsString('abcdef123456', (string) $delivery->response);
         $this->assertStringNotContainsString('whsec_secret999', (string) $delivery->response);
@@ -331,5 +339,53 @@ class P09ApiKeyAndWebhookSecurityTest extends TestCase
         $tokenB = $this->adminB->createToken('test-b')->plainTextToken;
         $this->withToken($tokenB)->getJson("/api/v1/company/me/webhooks/{$webhook->id}/deliveries")->assertStatus(404);
         $this->withToken($tokenB)->deleteJson("/api/v1/company/me/webhooks/{$webhook->id}")->assertStatus(404);
+    }
+
+    public function test_webhook_delivery_pins_ipv6_and_custom_port_and_blocks_mixed_private_dns(): void
+    {
+        $validator = new OutboundWebhookUrlValidator();
+        $resolvedIps = ['2606:2800:220:1:248:1893:25c8:1946'];
+        $validator->setDnsResolver(function () use (&$resolvedIps) {
+            return $resolvedIps;
+        });
+
+        $service = new WebhookService($validator);
+        $created = $service->create(
+            $this->companyA->id,
+            'https://hooks.example.com:8443/events',
+            ['operation.created'],
+            'IPv6 & custom port hook',
+            $this->adminA->id,
+        );
+        /** @var Webhook $webhook */
+        $webhook = $created['model'];
+
+        $sentCount = 0;
+        $capturedOptions = [];
+        Http::fake(function ($request, array $options = []) use (&$sentCount, &$capturedOptions) {
+            $sentCount++;
+            $capturedOptions = $options;
+
+            return Http::response('{"ok":true}', 200);
+        });
+
+        // 1. IPv6 resolved IP is bracketed in CURLOPT_RESOLVE with parsed port 8443.
+        $delivery = $service->deliver($webhook, 'operation.created', ['id' => 'op-v6']);
+        $this->assertSame(200, $delivery->status_code);
+        $this->assertNull($delivery->error);
+        $this->assertTrue($capturedOptions['verify'] ?? false);
+        $this->assertFalse($capturedOptions['allow_redirects'] ?? true);
+        $this->assertSame(
+            ['hooks.example.com:8443:[2606:2800:220:1:248:1893:25c8:1946]'],
+            $capturedOptions['curl'][CURLOPT_RESOLVE] ?? null
+        );
+        $this->assertSame(1, $sentCount);
+
+        // 2. Mixed public + private DNS resolution blocks delivery before HTTP call.
+        $resolvedIps = ['93.184.216.34', '10.0.0.5'];
+        $blockedDelivery = $service->deliver($webhook->fresh(), 'operation.created', ['id' => 'op-mixed']);
+        $this->assertNull($blockedDelivery->status_code);
+        $this->assertSame('Webhook destination resolves to a prohibited network address.', $blockedDelivery->error);
+        $this->assertSame(1, $sentCount);
     }
 }

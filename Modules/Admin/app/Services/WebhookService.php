@@ -79,8 +79,13 @@ class WebhookService
             ]);
         }
 
-        $egressError = $this->urlValidator->validateForDelivery($webhook->url);
-        if ($egressError !== null) {
+        $resolution = $this->urlValidator->resolveAndValidateForDelivery($webhook->url);
+        if (
+            $resolution['error'] !== null
+            || $resolution['host'] === null
+            || $resolution['port'] === null
+            || $resolution['ip'] === null
+        ) {
             $webhook->forceFill([
                 'last_triggered_at' => now(),
                 'failure_count' => $webhook->failure_count + 1,
@@ -92,10 +97,16 @@ class WebhookService
                 'payload' => $payload,
                 'status_code' => null,
                 'response' => null,
-                'error' => $egressError,
+                'error' => $resolution['error'] ?? 'Webhook destination could not be resolved safely.',
                 'attempted_at' => now(),
             ]);
         }
+
+        $resolveEntry = $this->formatCurlResolveEntry(
+            $resolution['host'],
+            $resolution['port'],
+            $resolution['ip'],
+        );
 
         $body = json_encode(['event' => $event, 'data' => $payload], JSON_UNESCAPED_UNICODE);
         $signature = 'sha256='.hash_hmac('sha256', $body, $webhook->secret);
@@ -105,9 +116,18 @@ class WebhookService
         $error = null;
 
         try {
+            $curlOptions = [];
+            if (defined('CURLOPT_RESOLVE')) {
+                $curlOptions[CURLOPT_RESOLVE] = [$resolveEntry];
+            }
+
             $response = Http::timeout(5)
                 ->connectTimeout(3)
-                ->withOptions(['allow_redirects' => false])
+                ->withOptions([
+                    'allow_redirects' => false,
+                    'verify' => true,
+                    'curl' => $curlOptions,
+                ])
                 ->withHeaders(['X-ASAB-Signature' => $signature, 'X-ASAB-Event' => $event])
                 ->withBody($body, 'application/json')
                 ->post($webhook->url);
@@ -137,6 +157,18 @@ class WebhookService
             'error' => $error,
             'attempted_at' => now(),
         ]);
+    }
+
+    private function formatCurlResolveEntry(string $host, int $port, string $ip): string
+    {
+        $formattedHost = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? "[{$host}]"
+            : $host;
+        $formattedIp = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? "[{$ip}]"
+            : $ip;
+
+        return "{$formattedHost}:{$port}:{$formattedIp}";
     }
 
     private function redactText(?string $text): ?string
