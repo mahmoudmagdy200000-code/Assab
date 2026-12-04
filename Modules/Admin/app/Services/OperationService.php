@@ -263,14 +263,6 @@ class OperationService
         $this->assertDecisionAuthorized($op);
         $this->assertStatus($op, Operation::STATUS_APPROVED, 'OP_NOT_APPROVED');
         $this->assertReviewActor($op, $actor, ['head']);
-        if ($op->approved_by_id !== null && (string) $op->approved_by_id === (string) $actor->id) {
-            throw new AsabException(
-                'DISTINCT_ACTOR_REQUIRED',
-                'Final approval must be performed by a different actor than stage-1 approval.',
-                'يجب أن يتم الاعتماد النهائي بواسطة مستخدم مختلف عن المراجع الأول.',
-                403,
-            );
-        }
         if ($op->module_key === 'sales' && app(OperationWorkflowClassifier::class)->classify($op) === OperationWorkflowClassifier::SAL
             && ($op->payload['pkg6Review']['phase'] ?? null) !== 'head_review') {
             throw new AsabException('REPORT_NOT_IN_HEAD_REVIEW', 'Day report is not in head review', 'التقرير ليس في مرحلة مراجعة رئيس الحسابات', 409);
