@@ -4,6 +4,7 @@ namespace Modules\Admin\Http\Controllers\Company;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\Webhook;
 use Modules\Admin\Models\WebhookDelivery;
@@ -41,6 +42,10 @@ class TenantWebhookController extends AsabController
                 'description' => 'sometimes|nullable|string|max:255',
             ]);
 
+            if ($err = $this->webhooks->urlValidator()->validateForRegistration($data['url'])) {
+                throw ValidationException::withMessages(['url' => [$err]]);
+            }
+
             $result = $this->webhooks->create(
                 $request->user()->company_id, $data['url'], $data['events'], $data['description'] ?? null, $request->user()->id,
             );
@@ -64,6 +69,10 @@ class TenantWebhookController extends AsabController
                 'events.*' => 'in:'.implode(',', self::EVENTS),
                 'isActive' => 'sometimes|boolean',
             ]);
+
+            if (isset($data['url']) && ($err = $this->webhooks->urlValidator()->validateForRegistration($data['url']))) {
+                throw ValidationException::withMessages(['url' => [$err]]);
+            }
             $webhook->update(array_filter([
                 'url' => $data['url'] ?? null,
                 'events' => $data['events'] ?? null,

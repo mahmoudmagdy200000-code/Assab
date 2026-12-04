@@ -4,6 +4,7 @@ namespace Modules\Admin\Services;
 
 use Illuminate\Support\Str;
 use Modules\Admin\Models\ApiKey;
+use Modules\Admin\Models\AsabCompany;
 
 /**
  * API keys for 3rd-party integrations (FE completion request §3.3). The full key
@@ -42,6 +43,12 @@ class ApiKeyService
         if (! $key || ! $key->isUsable()) {
             return null;
         }
+
+        $company = AsabCompany::where('id', $key->company_id)->first();
+        if (! $company || in_array($company->status, ['suspended', 'inactive', 'cancelled', 'expired'], true)) {
+            return null;
+        }
+
         $key->forceFill(['last_used_at' => now()])->saveQuietly();
 
         return $key;
