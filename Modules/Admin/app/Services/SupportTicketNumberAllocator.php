@@ -16,6 +16,19 @@ class SupportTicketNumberAllocator
         $ticket = new SupportTicket;
         $connection = $ticket->getConnection();
 
+        if ($connection->getDriverName() === 'sqlite') {
+            $highest = $ticket->newQueryWithoutScopes()
+                ->where('public_id', 'like', 'TCK-%')
+                ->pluck('public_id')
+                ->map(fn ($id) => preg_match('/^TCK-([0-9]{3,12})$/', (string) $id, $m) ? (int) $m[1] : 0)
+                ->max() ?? 0;
+            $ticket->fill($attributes);
+            $ticket->public_id = 'TCK-'.str_pad((string) ((int) $highest + 1), 3, '0', STR_PAD_LEFT);
+            $ticket->save();
+
+            return $ticket;
+        }
+
         // The lock must outlive the transaction that makes the new number visible.
         if ($connection->transactionLevel() !== 0) {
             throw new LogicException('Support ticket allocation requires its own transaction.');
