@@ -66,7 +66,11 @@ class UserController extends AsabController
                 $q->where(fn ($w) => $w->where('name', 'like', "%{$search}%")->orWhere('email', 'like', "%{$search}%"));
             }
             if ($status = $request->query('status')) {
-                $q->where('status', $status);
+                if ($status === 'archived') {
+                    $q->onlyTrashed();
+                } elseif ($status !== 'all') {
+                    $q->where('status', $status);
+                }
             }
             if ($companyId = $request->query('companyId')) {
                 $q->where('company_id', $companyId);
@@ -75,7 +79,7 @@ class UserController extends AsabController
             if ($role = $request->query('roleFilter', $request->query('role'))) {
                 $q->whereHas('roleAssignments', fn ($r) => $r->where('role_key', $role));
             }
-            if ($brand = $request->query('brand')) {
+            if ($brand = $request->query('brand', $request->query('brandFilter'))) {
                 $q->whereHas('roleAssignments', fn ($r) => $r->whereJsonContains('brand_ids', $brand));
             }
 
@@ -995,7 +999,7 @@ class UserController extends AsabController
             // {id, name} rather than the bare uuid: every consumer of this field
             // renders the head's name, and the uuid alone forced a second lookup.
             'reportsTo' => $u->reportsTo ? ['id' => $u->reportsTo->id, 'name' => $u->reportsTo->name] : null,
-            'status' => $u->status,
+            'status' => $u->trashed() ? 'archived' : $u->status,
             'lastLoginAt' => optional($u->last_login_at)->toIso8601String(),
             'createdAt' => optional($u->created_at)->toIso8601String(),
         ];

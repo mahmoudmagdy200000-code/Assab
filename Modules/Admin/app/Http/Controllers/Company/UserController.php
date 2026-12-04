@@ -12,7 +12,9 @@ use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Mail\CompanyInvitationMail;
 use Modules\Admin\Models\AdminSession;
+use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
+use Modules\Branch\Models\Branch;
 use Modules\Admin\Models\AsabRole;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\CompanyInvitation;
@@ -50,10 +52,10 @@ class UserController extends AsabController
         return $this->run(function () use ($request) {
             $companyId = $request->user()->company_id;
             $q = CompanyUser::where('company_id', $companyId)->with('user');
-            if ($role = $request->query('roleKey')) {
+            if ($role = $request->query('roleKey', $request->query('role'))) {
                 $q->where('role_key', $role);
             }
-            if ($status = $request->query('status')) {
+            if (($status = $request->query('status')) && $status !== 'all') {
                 $q->where('status', $status);
             }
             if ($brand = $request->query('brandId')) {
@@ -64,17 +66,34 @@ class UserController extends AsabController
             }
             if ($search = $request->query('search')) {
                 $q->where(fn ($w) => $w->where('role_key', 'like', "%{$search}%")
-                    ->orWhereHas('user', fn ($u) => $u->where('name', 'like', "%{$search}%")));
+                    ->orWhereHas('user', fn ($u) => $u->where('name', 'like', "%{$search}%")->orWhere('email', 'like', "%{$search}%")));
             }
-            $page = $q->orderByDesc('created_at')->paginate(min((int) $request->query('pageSize', 20), 100));
+            $page = $q->orderByDesc('created_at')->paginate(
+                min((int) $request->query('pageSize', 20), 100),
+                ['*'],
+                'page',
+                max(1, (int) $request->query('page', 1)),
+            );
 
             $roles = AsabRole::pluck('name_ar', 'key');
-            $items = collect($page->items())->map(fn (CompanyUser $cu) => $this->present($cu, $roles))->all();
+            $pageItems = collect($page->items());
+            $brandIds = $pageItems->pluck('brand_id')->filter()->unique()->all();
+            $branchIds = $pageItems->pluck('branch_id')->filter()->unique()->all();
+            $brandNames = $brandIds ? AsabBrand::whereIn('id', $brandIds)->pluck('name', 'id')->all() : [];
+            $branchNames = $branchIds ? Branch::whereIn('id', $branchIds)->pluck('name', 'id')->all() : [];
+            $items = $pageItems->map(fn (CompanyUser $cu) => $this->present($cu, $roles, $brandNames, $branchNames))->all();
 
             $activeCount = CompanyUser::where('company_id', $companyId)->where('status', 'active')->count();
+            $inactiveCount = CompanyUser::where('company_id', $companyId)->where('status', 'inactive')->count();
+            $archivedCount = CompanyUser::where('company_id', $companyId)->where('status', 'archived')->count();
             $maxUsers = $this->limits->planFor($companyId)?->max_users;
 
-            return $this->paginated($page, $items, ['activeCount' => $activeCount, 'maxUsers' => $maxUsers]);
+            return $this->paginated($page, $items, [
+                'activeCount' => $activeCount,
+                'inactiveCount' => $inactiveCount,
+                'archivedCount' => $archivedCount,
+                'maxUsers' => $maxUsers,
+            ]);
         });
     }
 
@@ -374,16 +393,25 @@ class UserController extends AsabController
             ->where('status', 'active')->where('id', '!=', $cu->id)->doesntExist();
     }
 
-    private function present(CompanyUser $cu, $roles): array
+    private function present(CompanyUser $cu, $roles, array $brandNames = [], array $branchNames = []): array
     {
         $u = $cu->user;
+        $roleLabel = $roles[$cu->role_key] ?? self::ROLE_LABELS[$cu->role_key] ?? $cu->role_key;
+        $brandName = $cu->brand_id ? ($brandNames[$cu->brand_id] ?? AsabBrand::whereKey($cu->brand_id)->value('name')) : null;
+        $branchName = $cu->branch_id ? ($branchNames[$cu->branch_id] ?? Branch::whereKey($cu->branch_id)->value('name')) : null;
 
         return [
-            'id' => $cu->id, 'userId' => $cu->user_id, 'name' => $u?->name, 'email' => $u?->email,
+            'id' => $cu->id, 'userId' => $cu->user_id, 'name' => $u?->name, 'email' => $u?->email, 'phone' => $u?->phone,
             'avatar' => $u?->avatar ?? ($u ? mb_substr($u->name, 0, 1) : null),
-            'role' => ['key' => $cu->role_key, 'nameAr' => $roles[$cu->role_key] ?? $cu->role_key, 'nameEn' => $cu->role_key],
-            'brand' => $cu->brand_id ? ['id' => $cu->brand_id] : null, 'branch' => $cu->branch_id ? ['id' => $cu->branch_id] : null,
-            'branchLabel' => $cu->branch_id ? '—' : '—', 'status' => $cu->status,
+            'roleKey' => $cu->role_key,
+            'roleLabel' => $roleLabel,
+            'role' => ['key' => $cu->role_key, 'nameAr' => $roleLabel, 'nameEn' => $cu->role_key],
+            'brand' => $cu->brand_id ? ['id' => $cu->brand_id, 'name' => $brandName] : null,
+            'branch' => $cu->branch_id ? ['id' => $cu->branch_id, 'name' => $branchName] : null,
+            'brandName' => $brandName,
+            'branchName' => $branchName,
+            'branchLabel' => $branchName ?? '—',
+            'status' => $cu->status,
             'lastSeenAt' => optional($cu->last_seen_at)->toIso8601String(),
             'lastSeenLabel' => $cu->last_seen_at ? $cu->last_seen_at->diffForHumans() : '—',
         ];
