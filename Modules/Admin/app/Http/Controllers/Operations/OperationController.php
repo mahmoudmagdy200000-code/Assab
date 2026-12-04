@@ -528,7 +528,46 @@ class OperationController extends AsabController
 
         $ctx = app(TenantContext::class);
         $user = request()->user();
-        if ($ctx->isAdmin || $ctx->roleKey !== 'accountant' || ! $user) {
+        if ($ctx->isAdmin || ! $user) {
+            return $query;
+        }
+
+        if ($ctx->roleKey === 'supplier') {
+            $query->where('module_key', 'purchases');
+            if ($ctx->moduleKeys !== []) {
+                $query->whereIn('module_key', $ctx->moduleKeys);
+            }
+
+            $suppliers = \Modules\Admin\Models\AsabSupplier::withoutGlobalScopes()
+                ->where('user_id', $user->id)
+                ->where('status', 'active')
+                ->get(['id', 'company_id']);
+
+            if ($suppliers->isEmpty()) {
+                return $query->whereRaw('1 = 0');
+            }
+
+            return $query->where(function ($outer) use ($suppliers) {
+                foreach ($suppliers as $supplier) {
+                    $outer->orWhere(function ($w) use ($supplier) {
+                        $w->where('payload->supplierId', $supplier->id);
+                        if ($supplier->company_id !== null) {
+                            $w->where('company_id', $supplier->company_id);
+                        }
+                    });
+                }
+            });
+        }
+
+        if ($ctx->roleKey === 'procurement') {
+            $query->where('module_key', 'purchases');
+        }
+
+        if ($ctx->roleKey !== 'accountant') {
+            if ($ctx->moduleKeys !== []) {
+                $query->whereIn('module_key', $ctx->moduleKeys);
+            }
+
             return $query;
         }
 
