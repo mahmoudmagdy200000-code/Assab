@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Services\AuditService;
 use Modules\Admin\Services\AuthService;
 use Modules\Notification\Enums\DeviceApp;
 use Modules\Notification\Http\Concerns\RegistersDeviceTokens;
@@ -107,6 +108,7 @@ class AuthController extends AsabController
     public function changePassword(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            AuditService::denyIfImpersonating($request);
             $data = $request->validate([
                 'currentPassword' => 'required|string',
                 'newPassword' => 'required|string|min:8',
@@ -154,8 +156,11 @@ class AuthController extends AsabController
 
     public function deleteSession(Request $request, string $id): JsonResponse
     {
-        $this->auth->revokeSession($request->user(), $id);
+        return $this->run(function () use ($request, $id) {
+            AuditService::denyIfImpersonating($request);
+            $this->auth->revokeSession($request->user(), $id);
 
-        return $this->noContent();
+            return $this->noContent();
+        });
     }
 }

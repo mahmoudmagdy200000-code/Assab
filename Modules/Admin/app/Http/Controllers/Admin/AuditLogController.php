@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AuditLog;
+use Modules\Admin\Services\AuditService;
 use Modules\Admin\Services\ExportService;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
@@ -18,30 +19,17 @@ class AuditLogController extends AsabController
     {
         return $this->run(function () use ($request) {
             $perPage = min((int) $request->query('pageSize', 20), 100);
-            $q = AuditLog::query();
-
-            if (($companyIds = $this->tenantCompanyIds()) !== null) {
-                $q->whereIn('company_id', $companyIds);
-            }
-
-            if ($actor = $request->query('actorUserId')) {
-                $q->where('actor_user_id', $actor);
-            }
-            if ($action = $request->query('action')) {
-                $q->where('action', $action);
-            }
-            if ($entity = $request->query('entityType')) {
-                $q->where('entity_type', $entity);
-            }
-            if ($from = $request->query('dateFrom')) {
-                $q->where('occurred_at', '>=', $from);
-            }
-            if ($to = $request->query('dateTo')) {
-                $q->where('occurred_at', '<=', $to);
-            }
-            if ($search = $request->query('search')) {
-                $q->where('description', 'like', "%{$search}%");
-            }
+            $q = AuditService::applyFilters(AuditLog::query(), [
+                'companyIds' => $this->tenantCompanyIds(),
+                'actorUserId' => $request->query('actorUserId'),
+                'userFilter' => $request->query('userFilter'),
+                'action' => $request->query('action'),
+                'actionType' => $request->query('actionType'),
+                'entityType' => $request->query('entityType'),
+                'dateFrom' => $request->query('dateFrom'),
+                'dateTo' => $request->query('dateTo'),
+                'search' => $request->query('search'),
+            ]);
 
             $p = $q->orderByDesc('occurred_at')->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
 
@@ -55,6 +43,8 @@ class AuditLogController extends AsabController
                     'descriptionEn' => $human['en'],
                     'actorName' => $l->actor_label,
                     'actorRole' => $l->actor_role,
+                    'impersonatedBy' => $l->after['impersonatorLabel'] ?? null,
+                    'impersonatorUserId' => $l->after['impersonatorUserId'] ?? null,
                     'entityType' => $l->entity_type,
                     'entityId' => $l->entity_id,
                     'description' => $l->description,
@@ -90,6 +80,8 @@ class AuditLogController extends AsabController
                 'descriptionEn' => $human['en'],
                 'actorName' => $l->actor_label,
                 'actorRole' => $l->actor_role,
+                'impersonatedBy' => $l->after['impersonatorLabel'] ?? null,
+                'impersonatorUserId' => $l->after['impersonatorUserId'] ?? null,
                 'entityType' => $l->entity_type,
                 'entityId' => $l->entity_id,
                 'description' => $l->description,
@@ -111,6 +103,8 @@ class AuditLogController extends AsabController
             'action' => $request->query('actionType', $request->query('action')),
             'actorUserId' => $request->query('actorUserId'),
             'userFilter' => $request->query('userFilter'),
+            'entityType' => $request->query('entityType'),
+            'search' => $request->query('search'),
             'dateFrom' => $request->query('dateFrom'),
             'dateTo' => $request->query('dateTo'),
             'companyIds' => $this->tenantCompanyIds(),
