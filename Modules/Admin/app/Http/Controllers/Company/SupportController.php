@@ -4,6 +4,7 @@ namespace Modules\Admin\Http\Controllers\Company;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\SupportChannel;
@@ -68,12 +69,24 @@ class SupportController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $ticket = $this->findOwned($request, $id);
+            $attachments = \Modules\Admin\Models\TicketAttachment::where('ticket_id', $ticket->id)
+                ->orderBy('uploaded_at')
+                ->get()
+                ->map(fn (\Modules\Admin\Models\TicketAttachment $att) => [
+                    'id' => $att->id,
+                    'filename' => $att->filename,
+                    'mimeType' => $att->mime_type,
+                    'size' => $att->size,
+                    'uploadedAt' => optional($att->uploaded_at)->toIso8601String(),
+                    'downloadUrl' => "/api/v1/company/me/support/tickets/{$ticket->id}/attachments/{$att->id}/download",
+                ])->all();
 
             return $this->ok(array_merge($this->present($ticket), [
                 'messages' => $ticket->messages->map(fn (TicketMessage $m) => [
                     'id' => $m->id, 'authorId' => $m->author_id, 'authorType' => $m->author_type,
                     'body' => $m->body, 'createdAt' => optional($m->created_at)->toIso8601String(),
                 ])->all(),
+                'attachments' => $attachments,
             ]));
         });
     }
@@ -112,16 +125,59 @@ class SupportController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $ticket = $this->findOwned($request, $id);
-            $request->validate(['file' => 'required|file|max:5120']);
+            $request->validate([
+                'file' => 'required|file|max:5120|mimes:pdf,png,jpg,jpeg,webp,txt,csv,xlsx,xls,doc,docx',
+            ]);
             $file = $request->file('file');
-            $key = $file->store('ticket-attachments', 'public');
+            $filename = basename((string) $file->getClientOriginalName());
+            $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+            $mime = strtolower((string) ($file->getClientMimeType() ?: $file->getMimeType()));
+            if (in_array($ext, ['php', 'phtml', 'phar', 'html', 'htm', 'svg', 'js', 'exe', 'sh', 'bat', 'cmd', 'ps1'], true)
+                || in_array($mime, ['text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/x-php', 'text/x-php', 'application/javascript', 'text/javascript', 'application/x-msdownload', 'application/x-sh'], true)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'file' => ['Unsupported or unsafe file type.'],
+                ]);
+            }
+
+            $key = $file->store('ticket-attachments', 'local');
             $att = \Modules\Admin\Models\TicketAttachment::create([
-                'ticket_id' => $ticket->id, 'filename' => $file->getClientOriginalName(), 'mime_type' => $file->getMimeType(),
+                'ticket_id' => $ticket->id, 'filename' => $filename, 'mime_type' => $file->getMimeType(),
                 'size' => $file->getSize(), 'storage_key' => $key, 'uploaded_by_id' => $request->user()->id, 'uploaded_at' => now(),
             ]);
 
-            return $this->created(['id' => $att->id, 'filename' => $att->filename, 'size' => $att->size]);
+            return $this->created([
+                'id' => $att->id,
+                'filename' => $att->filename,
+                'mimeType' => $att->mime_type,
+                'size' => $att->size,
+                'downloadUrl' => "/api/v1/company/me/support/tickets/{$ticket->id}/attachments/{$att->id}/download",
+            ]);
         });
+    }
+
+    public function downloadAttachment(Request $request, string $id, string $attachmentId)
+    {
+        try {
+            $ticket = $this->findOwned($request, $id);
+        } catch (AsabException $e) {
+            return $this->fail($e->errorCode, $e->getMessage(), $e->messageAr, $e->details, $e->status);
+        }
+
+        $att = \Modules\Admin\Models\TicketAttachment::where('ticket_id', $ticket->id)->findOrFail($attachmentId);
+
+        $disk = Storage::disk('local')->exists($att->storage_key)
+            ? 'local'
+            : (Storage::disk('public')->exists($att->storage_key) ? 'public' : null);
+
+        if ($disk === null) {
+            abort(404, 'Attachment not found');
+        }
+
+        return Storage::disk($disk)->response(
+            $att->storage_key,
+            basename((string) $att->filename),
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
+        );
     }
 
     private function findOwned(Request $request, string $id): SupportTicket

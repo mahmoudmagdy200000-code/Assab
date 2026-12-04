@@ -51,12 +51,12 @@ class GenerateDataExportJob implements ShouldQueue
             ];
 
             $key = 'data-exports/'.$job->id.'.json';
-            Storage::disk('public')->put($key, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+            Storage::disk('local')->put($key, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
 
             $job->update([
                 'status' => 'ready',
                 'storage_key' => $key,
-                'download_url' => PublicUrl::for($key),
+                'download_url' => "/api/v1/users/me/data-export/{$job->id}/download",
                 'expires_at' => now()->addDays(7),
             ]);
         } catch (\Throwable $e) {
