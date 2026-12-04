@@ -34,7 +34,7 @@ class SupplierMiddleware
         }
 
         // Check account status
-        if (! $user->is_active) {
+        if (! $user->is_active || ! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($user)) {
             return response()->json([
                 'success' => false,
                 'message' => 'Your account is inactive. Please contact administrator.',

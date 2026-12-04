@@ -39,7 +39,12 @@ class GenerateCompanyExportJob implements ShouldQueue
 
         $tmp = match ($this->type) {
             'billing-invoices' => $exports->billingInvoicesToFile(
-                $this->companyId, $this->params['from'] ?? null, $this->params['to'] ?? null, $format
+                $this->companyId,
+                $this->params['from'] ?? null,
+                $this->params['to'] ?? null,
+                $format,
+                $this->params['status'] ?? null,
+                isset($this->params['year']) ? (int) $this->params['year'] : null,
             ),
             default => throw new \InvalidArgumentException("Unknown export type: {$this->type}"),
         };

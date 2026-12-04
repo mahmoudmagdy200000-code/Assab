@@ -27,10 +27,12 @@ class CompanyProvisioningService
     ) {}
 
     /**
-     * Create the company-admin user + role and email a one-time password.
-     * Returns the created user (or null if no contact email was supplied).
+     * Create the company-admin user + role + active membership and build
+     * the welcome notification WITHOUT dispatching mail inside DB transactions.
+     *
+     * @return array{user: AsabUser, notification: CompanyAdminWelcomeNotification}
      */
-    public function createAdminUser(AsabCompany $company, string $email, ?string $name, ?string $phone): AsabUser
+    public function createAdminUserWithWelcome(AsabCompany $company, string $email, ?string $name, ?string $phone): array
     {
         $oneTimePassword = TemporaryPassword::generate();
 
@@ -41,6 +43,7 @@ class CompanyProvisioningService
             'phone' => $phone,
             'password' => $oneTimePassword, // hashed by the model's 'hashed' cast
             'status' => 'active',
+            'must_change_password' => true,
             'default_page' => '/company/me/dashboard',
         ]);
 
@@ -55,14 +58,18 @@ class CompanyProvisioningService
             ['role_key' => 'company-admin', 'status' => 'active']
         );
 
-        // Best-effort delivery: a mail-transport outage must not fail company creation.
-        try {
-            $user->notify(new CompanyAdminWelcomeNotification($company->name, $oneTimePassword));
-        } catch (\Throwable $e) {
-            Log::warning('Company-admin welcome email failed: '.$e->getMessage());
-        }
+        return [
+            'user' => $user,
+            'notification' => new CompanyAdminWelcomeNotification($company->name, $oneTimePassword),
+        ];
+    }
 
-        return $user;
+    /**
+     * Backwards-compatible wrapper returning only the created user.
+     */
+    public function createAdminUser(AsabCompany $company, string $email, ?string $name, ?string $phone): AsabUser
+    {
+        return $this->createAdminUserWithWelcome($company, $email, $name, $phone)['user'];
     }
 
     /**
@@ -92,9 +99,9 @@ class CompanyProvisioningService
             ],
         );
 
-        // Also sync AsabSubscription so both stores remain authoritative and consistent
+        // Also sync company-level AsabSubscription without matching brand/restaurant rows
         \Modules\Admin\Models\AsabSubscription::firstOrCreate(
-            ['company_id' => $company->id],
+            ['company_id' => $company->id, 'brand_id' => null, 'restaurant_id' => null],
             [
                 'plan' => $plan->name_ar ?? $planLabel,
                 'status' => 'active',

@@ -128,10 +128,12 @@ class BrandController extends AsabController
         });
     }
 
-    public function destroy(string $id): JsonResponse
+    public function destroy(string $id, \Modules\Admin\Services\HierarchyIntegrityService $hierarchy): JsonResponse
     {
-        return $this->run(function () use ($id) {
-            AsabBrand::findOrFail($id)->delete();
+        return $this->run(function () use ($id, $hierarchy) {
+            $brand = AsabBrand::findOrFail($id);
+            $hierarchy->assertBrandDeletable($brand->id);
+            $brand->delete();
 
             return $this->noContent();
         });
@@ -226,7 +228,10 @@ class BrandController extends AsabController
             $resetAt = now();
 
             DB::transaction(function () use ($owner, $temporaryPassword, $credentials) {
-                $owner->forceFill(['password' => $temporaryPassword])->save();
+                $owner->forceFill([
+                    'password' => $temporaryPassword,
+                    'must_change_password' => true,
+                ])->save();
                 $owner->tokens()->delete();
                 // The mobile app authenticates against brand_owners, which this
                 // write cannot reach; without the push the emailed password
@@ -247,15 +252,33 @@ class BrandController extends AsabController
         });
     }
 
-    /** Resolve a brand's owner user — by stored owner_user_id first, then owner_email. */
+    /**
+     * Resolve a brand's eligible owner user strictly within the brand's company,
+     * verifying brand ownership, brand scope, brand-owner role, active status,
+     * and active company membership.
+     */
     private function resolveBrandOwner(AsabBrand $b): ?AsabUser
     {
-        if ($b->owner_user_id && ($user = AsabUser::find($b->owner_user_id))) {
-            return $user;
+        $eligible = fn ($q) => $q->where('company_id', $b->company_id)
+            ->where('status', 'active')
+            ->whereHas('roleAssignments', function ($r) use ($b) {
+                $r->where('role_key', 'brand-owner')
+                    ->where(function ($scopeQuery) use ($b) {
+                        $scopeQuery->where('scope', 'all')
+                            ->orWhereJsonContains('brand_ids', $b->id);
+                    });
+            })
+            ->whereHas('companyMemberships', fn ($m) => $m->where('company_id', $b->company_id)
+                ->where('status', 'active'));
+
+        // Explicit owner_user_id takes sole authority; do NOT fall back to email
+        // if the bound owner user is inactive, lacks brand scope, or left.
+        if ($b->owner_user_id) {
+            return $eligible(AsabUser::whereKey($b->owner_user_id))->first();
         }
 
         if ($b->owner_email) {
-            return AsabUser::where('email', $b->owner_email)->first();
+            return $eligible(AsabUser::where('email', $b->owner_email))->first();
         }
 
         return null;

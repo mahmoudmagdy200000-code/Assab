@@ -15,6 +15,7 @@ use Modules\Admin\Models\AsabSubscription;
  */
 class AsabSubscriptionService
 {
+    public function __construct(private readonly SubscriptionSourceResolver $resolver) {}
     /**
      * Renewal date math, shared by subscription renew and brand-level renew/activate
      * (Admin dashboard contract batch 1, A1/A2) so the "extend from later of now /
@@ -50,15 +51,62 @@ class AsabSubscriptionService
     public function renew(AsabSubscription $sub, int $months = 12): AsabSubscription
     {
         return DB::transaction(function () use ($sub, $months) {
-            $renewal = $this->computeRenewal($sub->expires_at, $months);
-            $sub->update([
+            $locked = AsabSubscription::whereNull('deleted_at')->where('id', $sub->id)->lockForUpdate()->firstOrFail();
+            if (in_array($locked->status, ['expired', 'cancelled', 'suspended'], true)) {
+                $this->assertNoDuplicateActiveForScope(
+                    $locked->company_id,
+                    $locked->brand_id,
+                    $locked->restaurant_id,
+                    $locked->id,
+                );
+            }
+            $canonical = $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($locked);
+            $renewal = $this->computeRenewal($locked->expires_at, $months);
+            $locked->update([
                 'status' => 'active',
                 'expires_at' => $renewal['expires'],
                 'days_left' => $renewal['daysLeft'],
             ]);
+            $fresh = $locked->fresh();
+            $this->resolver->applyTargetedCompanySync($canonical, $fresh, 'renew');
 
-            return $sub->fresh();
+            return $fresh;
         });
+    }
+
+    /** Unified duplicate-active check strictly isolated to company, brand, or restaurant scope. */
+    public function assertNoDuplicateActiveForScope(
+        ?string $companyId,
+        ?string $brandId,
+        ?string $restaurantId,
+        ?string $ignoreId = null,
+    ): void {
+        $q = AsabSubscription::withoutGlobalScopes()
+            ->whereNull('deleted_at')
+            ->whereIn('status', ['active', 'warning', 'danger']);
+
+        if ($ignoreId !== null) {
+            $q->where('id', '!=', $ignoreId);
+        }
+
+        if ($restaurantId !== null) {
+            $q->where('restaurant_id', $restaurantId);
+        } elseif ($brandId !== null) {
+            $q->where('brand_id', $brandId)->whereNull('restaurant_id');
+        } elseif ($companyId !== null) {
+            $q->where('company_id', $companyId)->whereNull('brand_id')->whereNull('restaurant_id');
+        } else {
+            return;
+        }
+
+        if ($q->lockForUpdate()->exists()) {
+            throw new \Modules\Admin\Exceptions\AsabException(
+                'ACTIVE_SUBSCRIPTION_EXISTS',
+                'An active subscription already exists for this scope.',
+                'يوجد اشتراك نشط بالفعل في هذا النطاق',
+                409,
+            );
+        }
     }
 
     /** Resolve the active subscription owned by a restaurant (newest expiry wins). */

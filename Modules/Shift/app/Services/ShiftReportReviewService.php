@@ -574,6 +574,26 @@ class ShiftReportReviewService
             ->where('status', Operation::STATUS_FINAL)->orderBy('id')->lockForUpdate()->get()->isNotEmpty()) {
             throw new ConflictHttpException('REPORT_FINAL_APPROVED');
         }
+        if (Operation::where('module_key', 'shifts')->where('payload->pkg6Review->day_id', $day->id)
+            ->where('status', Operation::STATUS_FINAL)->orderBy('id')->lockForUpdate()->get()->isNotEmpty()) {
+            throw new ConflictHttpException('REPORT_FINAL_APPROVED');
+        }
+        $memberShiftIds = DB::table('shift_liability_daily_locks')
+            ->where('branch_manager_shift_id', $day->id)
+            ->whereNull('released_at')
+            ->whereNull('superseded_at')
+            ->pluck('cashier_shift_id');
+        if ($memberShiftIds->isNotEmpty()) {
+            $adminIds = DB::table('asab_shifts')->whereIn('legacy_shift_id', $memberShiftIds)->where('role', 'cashier')->pluck('id');
+            if (Operation::query()->where('module_key', 'shifts')->whereNull('corrective_ref_id')
+                ->where('status', Operation::STATUS_FINAL)
+                ->where(function ($query) use ($adminIds, $memberShiftIds) {
+                    $query->whereIn('payload->shiftId', $adminIds)->orWhereIn('source_id', $adminIds)
+                        ->orWhereIn('payload->legacyShiftId', $memberShiftIds);
+                })->orderBy('id')->lockForUpdate()->get()->isNotEmpty()) {
+                throw new ConflictHttpException('REPORT_FINAL_APPROVED');
+            }
+        }
     }
 
     private function returnMembership(CashierShift $source, Operation $operation): array

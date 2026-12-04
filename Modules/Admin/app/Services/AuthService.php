@@ -991,26 +991,7 @@ class AuthService
                 'must_change_password' => false,
             ])->save();
 
-            // Lock 2: Ordered Sessions
-            $sessions = AdminSession::where('user_id', $lockedUser->id)
-                ->whereNull('revoked_at')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($sessions as $session) {
-                $session->forceFill(['revoked_at' => now()])->save();
-            }
-
-            // Lock 3: Ordered Tokens
-            $tokens = $lockedUser->tokens()
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($tokens as $token) {
-                $token->delete();
-            }
+            $this->invalidateAllSessionsAndTokens($lockedUser);
 
             $this->credentials->pushToMobile($lockedUser);
         });
@@ -1108,26 +1089,7 @@ class AuthService
 
             $lockedUser->forceFill(['password' => Hash::make($newPassword)])->save();
 
-            // Lock 3: Ordered Sessions
-            $sessions = AdminSession::where('user_id', $lockedUser->id)
-                ->whereNull('revoked_at')
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($sessions as $session) {
-                $session->forceFill(['revoked_at' => now()])->save();
-            }
-
-            // Lock 4: Ordered Tokens
-            $tokens = $lockedUser->tokens()
-                ->orderBy('id', 'asc')
-                ->lockForUpdate()
-                ->get();
-
-            foreach ($tokens as $t) {
-                $t->delete();
-            }
+            $this->invalidateAllSessionsAndTokens($lockedUser);
 
             // Single-use: delete ONLY this specific token record
             DB::table('password_reset_tokens')->where('token', $token)->delete();
@@ -1136,15 +1098,82 @@ class AuthService
         });
     }
 
-    /** @return array list of active sessions for the user */
+    /** Caller must already hold the user row lock inside a transaction. */
+    public function invalidateAllSessionsAndTokens(AsabUser $lockedUser): void
+    {
+        AdminSession::where('user_id', $lockedUser->id)
+            ->whereNull('revoked_at')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get()
+            ->each(fn (AdminSession $session) => $session->forceFill(['revoked_at' => now()])->save());
+
+        $lockedUser->tokens()->orderBy('id', 'asc')->lockForUpdate()->get()->each->delete();
+    }
+
+    /** @return array list of active logical sessions for the user */
     public function sessions(AsabUser $user): array
     {
-        return $user->tokens()->orderByDesc('created_at')->get()->map(fn ($t) => [
-            'id' => (string) $t->id,
-            'name' => $t->name,
-            'lastUsedAt' => optional($t->last_used_at)->toIso8601String(),
-            'createdAt' => optional($t->created_at)->toIso8601String(),
-        ])->all();
+        $currentToken = $user->currentAccessToken();
+        $currentSessionId = $currentToken?->session_id;
+        $currentTokenId = $currentToken?->id;
+        $now = now();
+
+        $rows = [];
+
+        // 1. Logical session families (1 row per device login, never 2 for access+refresh).
+        $families = AdminSession::where('user_id', $user->id)
+            ->whereNull('revoked_at')
+            ->where(function ($q) use ($now) {
+                $q->whereNull('expires_at')->orWhere('expires_at', '>', $now);
+            })
+            ->orderByDesc('last_active_at')
+            ->orderByDesc('created_at')
+            ->get();
+
+        foreach ($families as $session) {
+            $deviceLabel = $session->device_name
+                ?: ($session->user_agent ? Str::limit($session->user_agent, 60) : 'Web / API Session');
+
+            $rows[] = [
+                'id' => (string) $session->id,
+                'device' => $deviceLabel,
+                'name' => $deviceLabel,
+                'ip' => $session->ip_address ?? '',
+                'lastUsedAt' => optional($session->last_active_at ?? $session->created_at)->toIso8601String(),
+                'createdAt' => optional($session->created_at)->toIso8601String(),
+                'expiresAt' => optional($session->expires_at)->toIso8601String(),
+                'current' => $currentSessionId !== null && (string) $session->id === (string) $currentSessionId,
+            ];
+        }
+
+        // 2. Legacy standalone tokens without a session_id (exclude refresh, impersonation, and expired).
+        $legacyTokens = $user->tokens()
+            ->whereNull('session_id')
+            ->whereNotIn('name', ['refresh', 'impersonation'])
+            ->where(function ($q) use ($now) {
+                $q->whereNull('expires_at')->orWhere('expires_at', '>', $now);
+            })
+            ->orderByDesc('created_at')
+            ->get();
+
+        foreach ($legacyTokens as $t) {
+            if (in_array('admin:refresh', $t->abilities ?? [], true)) {
+                continue;
+            }
+            $rows[] = [
+                'id' => (string) $t->id,
+                'device' => $t->name ?: 'Session',
+                'name' => $t->name ?: 'Session',
+                'ip' => '',
+                'lastUsedAt' => optional($t->last_used_at ?? $t->created_at)->toIso8601String(),
+                'createdAt' => optional($t->created_at)->toIso8601String(),
+                'expiresAt' => optional($t->expires_at)->toIso8601String(),
+                'current' => $currentSessionId === null && $currentTokenId !== null && (string) $t->id === (string) $currentTokenId,
+            ];
+        }
+
+        return $rows;
     }
 
     public function revokeSession(AsabUser $user, string $id): void

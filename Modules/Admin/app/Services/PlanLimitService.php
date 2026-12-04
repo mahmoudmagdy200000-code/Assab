@@ -4,6 +4,7 @@ namespace Modules\Admin\Services;
 
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\CompanySubscription;
@@ -17,23 +18,20 @@ use Modules\Admin\Models\SubscriptionQuotaUsage;
  */
 class PlanLimitService
 {
-    public function __construct(private readonly RealtimeBroadcaster $rt) {}
+    public function __construct(
+        private readonly RealtimeBroadcaster $rt,
+        private readonly SubscriptionSourceResolver $resolver,
+    ) {}
 
     public function planFor(string $companyId): ?Plan
     {
-        return optional(
-            CompanySubscription::withoutGlobalScopes()->where('company_id', $companyId)->first()
-        )?->plan;
+        return $this->resolver->resolvePlanOrFailClosed($companyId);
     }
 
     /** @return array<string, int> live usage counts */
     public function usage(string $companyId): array
     {
-        $branches = 0;
-        try {
-            $branches = \Modules\Branch\Models\Branch::where('asab_company_id', $companyId)->count();
-        } catch (\Throwable) {
-        }
+        $branches = \Modules\Branch\Models\Branch::where('asab_company_id', $companyId)->count();
 
         return [
             'branches' => $branches,
@@ -72,11 +70,7 @@ class PlanLimitService
      */
     public function storage(string $companyId, ?Plan $plan = null): array
     {
-        $bytes = 0;
-        try {
-            $bytes = (int) \Modules\Admin\Models\Attachment::where('storage_key', 'like', $companyId.'/%')->sum('size');
-        } catch (\Throwable) {
-        }
+        $bytes = (int) \Modules\Admin\Models\Attachment::where('storage_key', 'like', $companyId.'/%')->sum('size');
         $plan ??= $this->planFor($companyId);
 
         return [
@@ -89,8 +83,16 @@ class PlanLimitService
     /** Throw QUOTA_EXCEEDED if adding one more of $resource would breach the cap. */
     public function assertCanAdd(string $companyId, string $resource): void
     {
-        $q = $this->quotas($companyId)[$resource] ?? null;
-        if (! $q || $q['max'] === null) {
+        if ($this->planFor($companyId) === null) {
+            throw new AsabException('NO_SUBSCRIPTION', 'No subscription for company', 'لا يوجد اشتراك للشركة', 404);
+        }
+
+        $quotas = $this->quotas($companyId);
+        if (! array_key_exists($resource, $quotas)) {
+            throw new \InvalidArgumentException('Unknown quota resource: '.$resource);
+        }
+        $q = $quotas[$resource];
+        if ($q['max'] === null) {
             return;
         }
         if ($q['used'] >= $q['max']) {
@@ -108,6 +110,19 @@ class PlanLimitService
         if (($q['used'] + 1) / $q['max'] >= 0.8) {
             $this->rt->quotaWarning($companyId, $resource, $q['used'] + 1, $q['max']);
         }
+    }
+
+    /**
+     * Serialize quota-consuming writes for a company. Call only inside the
+     * transaction that performs the corresponding write so usage and mutation
+     * are checked against the same company-level lock on MySQL.
+     */
+    public function lockCompanyForQuota(string $companyId): void
+    {
+        AsabCompany::withoutGlobalScopes()
+            ->whereKey($companyId)
+            ->lockForUpdate()
+            ->firstOrFail();
     }
 
     /**

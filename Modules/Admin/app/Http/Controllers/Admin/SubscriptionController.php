@@ -6,15 +6,20 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabBrandPackage;
 use Modules\Admin\Models\AsabSubscription;
 use Modules\Admin\Services\AsabSubscriptionService;
+use Modules\Admin\Services\SubscriptionSourceResolver;
 
 class SubscriptionController extends AsabController
 {
-    public function __construct(private readonly AsabSubscriptionService $subs) {}
+    public function __construct(
+        private readonly AsabSubscriptionService $subs,
+        private readonly SubscriptionSourceResolver $resolver,
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -69,24 +74,28 @@ class SubscriptionController extends AsabController
                 'modules.*' => 'string',
             ]);
 
-            $brand = AsabBrand::findOrFail($data['brandId']);
-            $package = AsabBrandPackage::catalogEntry($data['plan']);
-            $plan = $package['name'];
-            $price = $data['monthlyPrice'] ?? $package['price'];
-            $start = isset($data['startDate']) ? Carbon::parse($data['startDate']) : now();
-            $expires = $start->copy()->addMonths((int) $data['months']);
+            $sub = DB::transaction(function () use ($data) {
+                $brand = AsabBrand::where('id', $data['brandId'])->lockForUpdate()->firstOrFail();
+                $this->subs->assertNoDuplicateActiveForScope($brand->company_id, $brand->id, null);
 
-            $sub = DB::transaction(fn () => AsabSubscription::create([
-                'company_id' => $brand->company_id,
-                'brand_id' => $brand->id,
-                'plan' => $plan,
-                'status' => 'active',
-                'expires_at' => $expires,
-                'days_left' => (int) now()->diffInDays($expires),
-                'monthly_price' => $price,
-                'reminder_enabled' => $data['reminderEnabled'] ?? true,
-                'modules' => $data['modules'] ?? [],
-            ]));
+                $package = AsabBrandPackage::catalogEntry($data['plan']);
+                $plan = $package['name'];
+                $price = $data['monthlyPrice'] ?? $package['price'];
+                $start = isset($data['startDate']) ? Carbon::parse($data['startDate']) : now();
+                $expires = $start->copy()->addMonths((int) $data['months']);
+
+                return AsabSubscription::create([
+                    'company_id' => $brand->company_id,
+                    'brand_id' => $brand->id,
+                    'plan' => $plan,
+                    'status' => 'active',
+                    'expires_at' => $expires,
+                    'days_left' => (int) now()->diffInDays($expires),
+                    'monthly_price' => $price,
+                    'reminder_enabled' => $data['reminderEnabled'] ?? true,
+                    'modules' => $data['modules'] ?? [],
+                ]);
+            });
 
             return $this->created($this->present($sub));
         });
@@ -97,10 +106,18 @@ class SubscriptionController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $data = $request->validate(['modules' => 'required|array', 'modules.*' => 'string']);
-            $sub = AsabSubscription::findOrFail($id);
-            DB::transaction(fn () => $sub->update(['modules' => $data['modules']]));
+            $fresh = DB::transaction(function () use ($id, $data) {
+                $sub = AsabSubscription::whereNull('deleted_at')->where('id', $id)->lockForUpdate()->firstOrFail();
+                $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($sub);
+                $sub->update(['modules' => $data['modules']]);
+                if ($sub->brand_id === null && $sub->restaurant_id === null && $sub->company_id) {
+                    $this->resolver->syncCompanyModules($sub->company_id, $data['modules']);
+                }
 
-            return $this->ok($this->present($sub->fresh()));
+                return $sub->fresh();
+            });
+
+            return $this->ok($this->subs->present($fresh));
         });
     }
 
@@ -110,7 +127,7 @@ class SubscriptionController extends AsabController
             $sub = AsabSubscription::findOrFail($id);
             $fresh = $this->subs->renew($sub, (int) $request->input('months', 12));
 
-            return $this->ok($this->present($fresh));
+            return $this->ok($this->subs->present($fresh));
         });
     }
 
@@ -121,13 +138,35 @@ class SubscriptionController extends AsabController
             // the code is validated against asab_brand_packages (non-breaking).
             $request->merge(['plan' => AsabBrandPackage::resolveCode((string) $request->input('plan', ''))]);
             $data = $request->validate(['plan' => ['required', 'string', AsabBrandPackage::codeRule()]]);
-            $sub = AsabSubscription::findOrFail($id);
-            $package = AsabBrandPackage::catalogEntry($data['plan']);
-            $plan = $package['name'];
-            $price = $package['price'] ?? $sub->monthly_price;
-            DB::transaction(fn () => $sub->update(['plan' => $plan, 'monthly_price' => $price]));
+            $fresh = DB::transaction(function () use ($id, $data) {
+                $sub = AsabSubscription::whereNull('deleted_at')->where('id', $id)->lockForUpdate()->firstOrFail();
+                $canonical = $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($sub);
+                $package = AsabBrandPackage::catalogEntry($data['plan']);
+                $plan = $package['name'];
+                $price = $package['price'] ?? $sub->monthly_price;
 
-            return $this->ok($this->present($sub->fresh()));
+                $mappedPlan = null;
+                if ($sub->brand_id === null && $sub->restaurant_id === null && $sub->company_id) {
+                    $mappedPlan = $this->resolver->resolveExactPlanForLabel($data['plan'])
+                        ?? $this->resolver->resolveExactPlanForLabel($plan);
+                    if ($mappedPlan === null) {
+                        throw new AsabException(
+                            'CATALOG_PLAN_UNMAPPED',
+                            'Target plan is not mapped in the company plan catalog.',
+                            'الخطة غير مطابقة في كتالوج خطط الشركات',
+                            422,
+                        );
+                    }
+                }
+
+                $sub->update(['plan' => $plan, 'monthly_price' => $price]);
+                $fresh = $sub->fresh();
+                $this->resolver->applyTargetedCompanySync($canonical, $fresh, 'plan', $mappedPlan);
+
+                return $fresh;
+            });
+
+            return $this->ok($this->subs->present($fresh));
         });
     }
 
@@ -138,7 +177,7 @@ class SubscriptionController extends AsabController
             $sub = AsabSubscription::findOrFail($id);
             $sub->update(['reminder_enabled' => $data['enabled']]);
 
-            return $this->ok($this->present($sub->fresh()));
+            return $this->ok($this->subs->present($sub->fresh()));
         });
     }
 
@@ -155,10 +194,25 @@ class SubscriptionController extends AsabController
     private function setStatus(string $id, string $status): JsonResponse
     {
         return $this->run(function () use ($id, $status) {
-            $sub = AsabSubscription::findOrFail($id);
-            $sub->update(['status' => $status]);
+            $fresh = DB::transaction(function () use ($id, $status) {
+                $sub = AsabSubscription::whereNull('deleted_at')->where('id', $id)->lockForUpdate()->firstOrFail();
+                if ($status === 'active') {
+                    $this->subs->assertNoDuplicateActiveForScope(
+                        $sub->company_id,
+                        $sub->brand_id,
+                        $sub->restaurant_id,
+                        $sub->id,
+                    );
+                }
+                $canonical = $this->resolver->assertNoConflictBeforeCompanyLegacyMutation($sub);
+                $sub->update(['status' => $status]);
+                $fresh = $sub->fresh();
+                $this->resolver->applyTargetedCompanySync($canonical, $fresh, 'status');
 
-            return $this->ok($this->present($sub->fresh()));
+                return $fresh;
+            });
+
+            return $this->ok($this->subs->present($fresh));
         });
     }
 

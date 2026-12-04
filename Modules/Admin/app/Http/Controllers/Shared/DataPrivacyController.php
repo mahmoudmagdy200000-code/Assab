@@ -4,6 +4,7 @@ namespace Modules\Admin\Http\Controllers\Shared;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Jobs\GenerateDataExportJob;
@@ -44,10 +45,34 @@ class DataPrivacyController extends AsabController
             return $this->ok([
                 'jobId' => $job->id,
                 'status' => $job->status,
-                'downloadUrl' => $job->status === 'ready' ? $job->download_url : null,
+                'downloadUrl' => $job->status === 'ready' ? "/api/v1/users/me/data-export/{$job->id}/download" : null,
                 'expiresAt' => optional($job->expires_at)->toIso8601String(),
             ]);
         });
+    }
+
+    /** GET /users/me/data-export/{jobId}/download */
+    public function downloadExport(Request $request, string $jobId)
+    {
+        $job = DataExportJob::where('user_id', $request->user()->id)->findOrFail($jobId);
+        if ($job->status !== 'ready' || ($job->expires_at && $job->expires_at->isPast())) {
+            abort(404, 'Export not available');
+        }
+
+        $key = (string) $job->storage_key;
+        $disk = $key !== '' && Storage::disk('local')->exists($key)
+            ? 'local'
+            : ($key !== '' && Storage::disk('public')->exists($key) ? 'public' : null);
+
+        if ($disk === null) {
+            abort(404, 'Export file not found');
+        }
+
+        return Storage::disk($disk)->response(
+            $key,
+            "data-export-{$job->id}.json",
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
+        );
     }
 
     /** POST /users/me/account-deletion-request */

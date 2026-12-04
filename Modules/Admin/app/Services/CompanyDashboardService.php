@@ -20,10 +20,12 @@ class CompanyDashboardService
     public function brandBreakdown(string $companyId, string $from, string $to): array
     {
         $sums = $this->branchSums($companyId, $from, $to);
-        $branches = Branch::where('asab_company_id', $companyId)->get(['id', 'asab_brand_id', 'asab_monthly_target']);
+        $branches = Branch::where('asab_company_id', $companyId)->get(['id', 'asab_brand_id', 'asab_monthly_target', 'status', 'asab_review_status']);
         $branchesByBrand = $branches->groupBy('asab_brand_id');
 
         $totalBranches = $branches->count();
+        $activeBranchesCount = $branches->filter(fn ($br) => ($br->status ?? 'active') === 'active'
+            && ($br->asab_review_status ?? 'approved') === 'approved')->count();
         $branchesAboveTarget = 0;
         $branchesWithActivity = 0;
 
@@ -67,6 +69,7 @@ class CompanyDashboardService
             'branchCompletionRate' => $totalBranches > 0 ? (int) round($branchesWithActivity / $totalBranches * 100) : 0,
             'branchesAboveTarget' => $branchesAboveTarget,
             'totalBranchesCount' => $totalBranches,
+            'activeBranchesCount' => $activeBranchesCount,
         ];
     }
 
@@ -85,6 +88,9 @@ class CompanyDashboardService
             'netProfitHalalas' => $net,
             'salesDeltaVsLastMonthPct' => $this->delta($sales, $prevSales),
             'profitDeltaVsLastMonthPct' => $this->delta($net, $prevNet),
+            'hasPriorSalesBaseline' => $prevSales !== 0,
+            'hasPriorProfitBaseline' => $prevNet !== 0,
+            'priorPeriodBasis' => 'equal_day_window',
             'branchCompletionRate' => $breakdown['branchCompletionRate'],
             'branchesAboveTarget' => $breakdown['branchesAboveTarget'],
         ];
@@ -97,6 +103,10 @@ class CompanyDashboardService
             'brandsCount' => AsabBrand::where('company_id', $companyId)->count(),
             'restaurantsCount' => AsabRestaurant::where('company_id', $companyId)->count(),
             'branchesCount' => Branch::where('asab_company_id', $companyId)->count(),
+            'activeBranchesCount' => Branch::where('asab_company_id', $companyId)
+                ->where(fn ($q) => $q->whereNull('status')->orWhere('status', 'active'))
+                ->where(fn ($q) => $q->whereNull('asab_review_status')->orWhere('asab_review_status', 'approved'))
+                ->count(),
             'usersCount' => AsabUser::where('company_id', $companyId)->count(),
         ];
     }

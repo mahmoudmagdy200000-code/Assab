@@ -761,6 +761,9 @@ class BranchManagerShiftController extends BaseController
                 app(ShiftTransferReceiptService::class)->lockManagerCashOwner((string) $managerShift->branch_manager_id);
                 $this->shiftService->lockCashierFinancialOwners($managerShift);
                 $managerShift = BranchManagerShift::query()->whereKey($managerShift->id)->lockForUpdate()->firstOrFail();
+                if ($managerShift->daily_report_submitted) {
+                    throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException('DAILY_REPORT_ALREADY_SUBMITTED');
+                }
                 if ($managerShift->status !== 'completed') {
                     DB::rollBack();
 

@@ -5,6 +5,7 @@ namespace Modules\Admin\Http\Controllers\Company;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\CompanyPreferences;
 use Modules\Admin\Models\CompanySettings;
 
@@ -16,7 +17,21 @@ class SettingsController extends AsabController
     public function show(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
-            $s = CompanySettings::firstOrCreate(['company_id' => $request->user()->company_id], ['legal_name' => '']);
+            $companyId = $request->user()->company_id;
+            $s = CompanySettings::where('company_id', $companyId)->first();
+            if (! $s) {
+                $company = AsabCompany::find($companyId);
+                $s = CompanySettings::firstOrCreate(
+                    ['company_id' => $companyId],
+                    [
+                        'legal_name' => $company?->name ?? '',
+                        'display_name' => $company?->name,
+                        'primary_city' => $company?->city,
+                        'email' => $company?->contact_email,
+                        'phone' => $company?->contact_phone,
+                    ],
+                );
+            }
 
             return $this->ok($this->present($s));
         });
@@ -83,7 +98,13 @@ class SettingsController extends AsabController
             $request->validate(['file' => 'required|file|image|max:2048']);
             $path = $request->file('file')->store('company-logos', 'public');
             $url = '/storage/'.$path;
-            CompanySettings::where('company_id', $request->user()->company_id)->update(['logo_url' => $url, 'updated_at' => now()]);
+            $companyId = $request->user()->company_id;
+            $company = AsabCompany::find($companyId);
+            $s = CompanySettings::firstOrCreate(
+                ['company_id' => $companyId],
+                ['legal_name' => $company?->name ?? ''],
+            );
+            $s->update(['logo_url' => $url, 'updated_at' => now()]);
 
             return $this->ok(['logoUrl' => $url]);
         });

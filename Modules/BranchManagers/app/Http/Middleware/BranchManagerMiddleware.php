@@ -48,6 +48,14 @@ class BranchManagerMiddleware
             ], 403);
         }
 
+        // تحقق من حالة العضوية والشركة المرتبطة
+        if (! app(\Modules\Admin\Services\MobileIdentityStatusGuard::class)->isAccessAllowed($user)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your account is inactive. Please contact administrator.',
+            ], 403);
+        }
+
         // ✅ تحقق من ارتباط Branch Manager بفرع
         if (! $user->branch_id) {
             return response()->json([

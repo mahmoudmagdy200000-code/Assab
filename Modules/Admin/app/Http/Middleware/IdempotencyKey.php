@@ -11,6 +11,9 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Modules\Admin\Exceptions\IdempotencyRollbackResponse;
+use Modules\Admin\Exceptions\SupportTicketNumberLockTimeout;
+use Modules\Admin\Http\Controllers\Company\SubscriptionController;
+use Modules\Admin\Http\Controllers\Company\SupportController;
 use Modules\Admin\Models\IdempotencyKey as LegacyIdempotencyKey;
 use Modules\Admin\Services\CanonicalRequestPayload;
 use Modules\Admin\Services\CommandIdempotencyContext;
@@ -255,15 +258,19 @@ class IdempotencyKey
             return $this->runInCommandTransaction($request, $next, $identityHash, $legacyEnvelope);
         }
 
+        $isSupportTicketCommand = in_array($actionName, [
+            SupportController::class.'@store',
+            SubscriptionController::class.'@contactSales',
+        ], true);
+
         // The reservation transaction is committed before invoking the command.
         $context = new CommandIdempotencyContext($identityHash);
         app()->instance(CommandIdempotencyContext::class, $context);
         try {
             $response = $next($request);
         } catch (Throwable $exception) {
-            if ($atomic) {
-                // Writer completion is atomic: a reservation still processing
-                // here means nothing was committed, so the key may be retried.
+            if ($atomic || ($isSupportTicketCommand && $exception instanceof SupportTicketNumberLockTimeout)) {
+                // A writer failure or a confirmed pre-write timeout can be retried.
                 $this->releaseFailedReservation($identityHash);
             }
 
@@ -278,7 +285,10 @@ class IdempotencyKey
         }
 
         if (! $this->isReplayable($response)) {
-            if ($atomic || $response->getStatusCode() < 500) {
+            // The routing pipeline can render the timeout before it reaches this middleware.
+            $ticketLockTimedOut = $isSupportTicketCommand
+                && ($response->exception ?? null) instanceof SupportTicketNumberLockTimeout;
+            if ($atomic || $ticketLockTimedOut || $response->getStatusCode() < 500) {
                 $this->releaseFailedReservation($identityHash);
             }
 

@@ -76,6 +76,7 @@ class AdminServiceProvider extends ServiceProvider
         $this->app->tag([
             \Modules\Admin\Services\Provisioning\SupplierUserProvisioner::class,
             \Modules\Admin\Services\Provisioning\BranchManagerProvisioner::class,
+            \Modules\Admin\Services\Provisioning\BrandOwnerProvisioner::class,
         ], 'asab.legacy-provisioners');
 
         $this->app->singleton(

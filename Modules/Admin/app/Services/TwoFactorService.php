@@ -2,6 +2,7 @@
 
 namespace Modules\Admin\Services;
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -122,17 +123,25 @@ class TwoFactorService
 
     private function consumeBackupCode(AsabUser $user, string $code): bool
     {
-        $codes = $user->two_factor_backup_codes ?? [];
-        foreach ($codes as $i => $hashed) {
-            if (Hash::check($code, $hashed)) {
-                unset($codes[$i]);
-                $user->forceFill(['two_factor_backup_codes' => array_values($codes)])->save();
-
-                return true;
+        return DB::transaction(function () use ($user, $code): bool {
+            $locked = AsabUser::where('id', $user->id)->lockForUpdate()->first();
+            if (! $locked) {
+                return false;
             }
-        }
 
-        return false;
+            $codes = $locked->two_factor_backup_codes ?? [];
+            foreach ($codes as $i => $hashed) {
+                if (Hash::check($code, $hashed)) {
+                    unset($codes[$i]);
+                    $locked->forceFill(['two_factor_backup_codes' => array_values($codes)])->save();
+                    $user->forceFill(['two_factor_backup_codes' => array_values($codes)]);
+
+                    return true;
+                }
+            }
+
+            return false;
+        });
     }
 
     /** @return string[] */

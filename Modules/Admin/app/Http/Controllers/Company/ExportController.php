@@ -198,7 +198,11 @@ class ExportController extends AsabController
         foreach (['xlsx', 'csv'] as $ext) {
             $path = "exports/{$companyId}/{$jobId}.{$ext}";
             if (Storage::disk('local')->exists($path)) {
-                return Storage::disk('local')->download($path, "export-{$jobId}.{$ext}");
+                return Storage::disk('local')->download(
+                    $path,
+                    "export-{$jobId}.{$ext}",
+                    ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
+                );
             }
         }
 

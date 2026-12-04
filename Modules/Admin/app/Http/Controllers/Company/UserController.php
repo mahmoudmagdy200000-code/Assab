@@ -14,14 +14,17 @@ use Modules\Admin\Mail\CompanyInvitationMail;
 use Modules\Admin\Models\AdminSession;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
+use Modules\Branch\Models\Branch;
 use Modules\Admin\Models\AsabRole;
 use Modules\Admin\Models\AsabUser;
-use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyInvitation;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Services\NotificationService;
 use Modules\Admin\Services\PlanLimitService;
 use Modules\Admin\Services\RealtimeBroadcaster;
+use Modules\Admin\Services\AuthService;
+use Modules\Admin\Services\CompanyMembershipAccessService;
+use Modules\Admin\Services\CredentialSyncService;
 
 /**
  * Company user management + invitations (COMPANY_DASHBOARD_API_SPEC.md §5.1.3 / §4.2).
@@ -39,6 +42,9 @@ class UserController extends AsabController
         private readonly PlanLimitService $limits,
         private readonly NotificationService $notifications,
         private readonly RealtimeBroadcaster $rt,
+        private readonly CompanyMembershipAccessService $membershipAccess,
+        private readonly AuthService $auth,
+        private readonly CredentialSyncService $credentials,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -46,10 +52,10 @@ class UserController extends AsabController
         return $this->run(function () use ($request) {
             $companyId = $request->user()->company_id;
             $q = CompanyUser::where('company_id', $companyId)->with('user');
-            if ($role = $request->query('roleKey')) {
+            if ($role = $request->query('roleKey', $request->query('role'))) {
                 $q->where('role_key', $role);
             }
-            if ($status = $request->query('status')) {
+            if (($status = $request->query('status')) && $status !== 'all') {
                 $q->where('status', $status);
             }
             if ($brand = $request->query('brandId')) {
@@ -60,17 +66,34 @@ class UserController extends AsabController
             }
             if ($search = $request->query('search')) {
                 $q->where(fn ($w) => $w->where('role_key', 'like', "%{$search}%")
-                    ->orWhereHas('user', fn ($u) => $u->where('name', 'like', "%{$search}%")));
+                    ->orWhereHas('user', fn ($u) => $u->where('name', 'like', "%{$search}%")->orWhere('email', 'like', "%{$search}%")));
             }
-            $page = $q->orderByDesc('created_at')->paginate(min((int) $request->query('pageSize', 20), 100));
+            $page = $q->orderByDesc('created_at')->paginate(
+                min((int) $request->query('pageSize', 20), 100),
+                ['*'],
+                'page',
+                max(1, (int) $request->query('page', 1)),
+            );
 
             $roles = AsabRole::pluck('name_ar', 'key');
-            $items = collect($page->items())->map(fn (CompanyUser $cu) => $this->present($cu, $roles))->all();
+            $pageItems = collect($page->items());
+            $brandIds = $pageItems->pluck('brand_id')->filter()->unique()->all();
+            $branchIds = $pageItems->pluck('branch_id')->filter()->unique()->all();
+            $brandNames = $brandIds ? AsabBrand::whereIn('id', $brandIds)->pluck('name', 'id')->all() : [];
+            $branchNames = $branchIds ? Branch::whereIn('id', $branchIds)->pluck('name', 'id')->all() : [];
+            $items = $pageItems->map(fn (CompanyUser $cu) => $this->present($cu, $roles, $brandNames, $branchNames))->all();
 
             $activeCount = CompanyUser::where('company_id', $companyId)->where('status', 'active')->count();
+            $inactiveCount = CompanyUser::where('company_id', $companyId)->where('status', 'inactive')->count();
+            $archivedCount = CompanyUser::where('company_id', $companyId)->where('status', 'archived')->count();
             $maxUsers = $this->limits->planFor($companyId)?->max_users;
 
-            return $this->paginated($page, $items, ['activeCount' => $activeCount, 'maxUsers' => $maxUsers]);
+            return $this->paginated($page, $items, [
+                'activeCount' => $activeCount,
+                'inactiveCount' => $inactiveCount,
+                'archivedCount' => $archivedCount,
+                'maxUsers' => $maxUsers,
+            ]);
         });
     }
 
@@ -90,18 +113,21 @@ class UserController extends AsabController
             if ($data['roleKey'] === 'accountant' && empty($data['brandId'])) {
                 throw new AsabException('INVALID_ROLE_SCOPE', 'brandId required for accountant role', 'يلزم تحديد العلامة التجارية للمحاسب', 422);
             }
-            $this->assertBrandInCompany($data['brandId'] ?? null, $companyId);
+            $scope = $this->membershipAccess->resolveScope($companyId, $data['roleKey'], $data['brandId'] ?? null, $data['branchId'] ?? null);
             if (CompanyUser::where('company_id', $companyId)->whereHas('user', fn ($u) => $u->where('email', $data['email']))->exists()) {
                 throw new AsabException('USER_ALREADY_MEMBER', 'Email already a member', 'البريد عضو بالفعل في الشركة', 409);
             }
-            $this->limits->assertCanAdd($companyId, 'users');
+            $inv = DB::transaction(function () use ($companyId, $data, $request, $scope) {
+                $this->limits->lockCompanyForQuota($companyId);
+                $this->limits->assertCanAdd($companyId, 'users');
 
-            $inv = CompanyInvitation::create([
-                'company_id' => $companyId, 'email' => $data['email'], 'name' => $data['name'] ?? null,
-                'role_key' => $data['roleKey'], 'brand_id' => $data['brandId'] ?? null, 'branch_id' => $data['branchId'] ?? null,
-                'token' => Str::random(64), 'status' => 'pending', 'invited_by_id' => $request->user()->id,
-                'expires_at' => now()->addDays(7), 'created_at' => now(),
-            ]);
+                return CompanyInvitation::create([
+                    'company_id' => $companyId, 'email' => $data['email'], 'name' => $data['name'] ?? null,
+                    'role_key' => $data['roleKey'], 'brand_id' => $scope['brandId'], 'branch_id' => $scope['branchId'],
+                    'token' => Str::random(64), 'status' => 'pending', 'invited_by_id' => $request->user()->id,
+                    'expires_at' => now()->addDays(7), 'created_at' => now(),
+                ]);
+            });
             $this->sendInvitationMail($inv);
             $this->notifications->push($request->user()->id, 'user.invited', 'تم إرسال دعوة', $data['email']);
             $this->rt->userInvited($companyId, $inv);
@@ -135,49 +161,48 @@ class UserController extends AsabController
     public function update(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->with('user')->findOrFail($id);
+            $companyId = $request->user()->company_id;
             $data = $request->validate([
                 'name' => 'sometimes|string|max:200', 'roleKey' => 'sometimes|in:head,accountant,branch,procurement,company-admin',
                 'brandId' => 'sometimes|nullable|string', 'branchId' => 'sometimes|nullable|string', 'phone' => 'sometimes|string|max:32',
             ]);
 
-            if (isset($data['roleKey']) && $data['roleKey'] === 'branch' && empty($data['branchId']) && empty($cu->branch_id)) {
-                throw new AsabException('INVALID_ROLE_SCOPE', 'branchId required for branch role', 'يلزم تحديد الفرع', 422);
-            }
-            if (isset($data['roleKey']) && $cu->role_key === 'company-admin' && $data['roleKey'] !== 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ADMIN_CANNOT_DEMOTE', 'Cannot demote the last admin', 'لا يمكن تنزيل آخر أدمن', 409);
-            }
-            $this->assertBrandInCompany($data['brandId'] ?? null, $request->user()->company_id);
+            $cu = DB::transaction(function () use ($companyId, $id, $data) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $lockedCu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if (isset($data['roleKey']) && $lockedCu->role_key === 'company-admin' && $data['roleKey'] !== 'company-admin' && $this->isLastAdmin($lockedCu)) {
+                    throw new AsabException('LAST_ADMIN_CANNOT_DEMOTE', 'Cannot demote the last admin', 'لا يمكن تنزيل آخر أدمن', 409);
+                }
 
-            $effectiveRole = $data['roleKey'] ?? $cu->role_key;
+                $effectiveRole = $data['roleKey'] ?? $lockedCu->role_key;
+                $scope = $this->membershipAccess->resolveScope(
+                    $lockedCu->company_id,
+                    $effectiveRole,
+                    array_key_exists('brandId', $data) ? $data['brandId'] : $lockedCu->brand_id,
+                    array_key_exists('branchId', $data) ? $data['branchId'] : $lockedCu->branch_id,
+                );
+                $scopeChanged = $lockedCu->role_key !== $effectiveRole || $lockedCu->brand_id !== $scope['brandId'] || $lockedCu->branch_id !== $scope['branchId'];
 
-            DB::transaction(function () use ($cu, $data, $effectiveRole) {
-                $cu->update(array_filter([
-                    'role_key' => $data['roleKey'] ?? null, 'brand_id' => $data['brandId'] ?? $cu->brand_id, 'branch_id' => $data['branchId'] ?? $cu->branch_id,
-                ], fn ($v) => $v !== null));
+                $lockedUser = AsabUser::whereKey($lockedCu->user_id)->lockForUpdate()->firstOrFail();
+                if ($scopeChanged) {
+                    $this->membershipAccess->syncRoleAssignment($lockedCu, $effectiveRole, $scope['brandId'], $scope['branchId']);
+                }
+                $lockedCu->update([
+                    'role_key' => $effectiveRole,
+                    'brand_id' => $scope['brandId'],
+                    'branch_id' => $scope['branchId'],
+                ]);
                 if (isset($data['name']) || isset($data['phone'])) {
-                    $cu->user?->update(array_filter(['name' => $data['name'] ?? null, 'phone' => $data['phone'] ?? null], fn ($v) => $v !== null));
+                    $lockedUser->update(array_filter(['name' => $data['name'] ?? null, 'phone' => $data['phone'] ?? null], fn ($v) => $v !== null));
                 }
-                // A brand reassignment must reach the effective data scope:
-                // ResolveTenant reads asab_user_roles, not company_users.
-                // Stale branch/restaurant ids are cleared too — the resolver
-                // ORs every non-empty id array regardless of scope.
-                if (! empty($data['brandId']) && $effectiveRole === 'accountant') {
-                    // updateOrCreate: a member just role-changed to accountant may
-                    // have no accountant row yet — create it so the scope lands.
-                    AsabUserRole::updateOrCreate(
-                        ['user_id' => $cu->user_id, 'role_key' => 'accountant'],
-                        [
-                            'scope' => 'brand',
-                            'brand_ids' => [$data['brandId']],
-                            'restaurant_ids' => [],
-                            'branch_ids' => [],
-                        ]
-                    );
+                if ($scopeChanged) {
+                    $this->auth->invalidateAllSessionsAndTokens($lockedUser);
                 }
+
+                return $lockedCu;
             });
             if (isset($data['roleKey'])) {
-                $this->rt->userLifecycle($request->user()->company_id, 'role_changed', $cu->fresh());
+                $this->rt->userLifecycle($companyId, 'role_changed', $cu->fresh());
             }
 
             return $this->ok($this->present($cu->fresh('user'), AsabRole::pluck('name_ar', 'key')));
@@ -187,21 +212,32 @@ class UserController extends AsabController
     public function toggleStatus(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->findOrFail($id);
-            if ($cu->user_id === $request->user()->id) {
-                throw new AsabException('CANNOT_DISABLE_SELF', 'Cannot disable yourself', 'لا يمكنك إيقاف حسابك', 409);
-            }
-            if ($cu->status === 'archived') {
-                throw new AsabException('CANNOT_TOGGLE_ARCHIVED', 'Cannot toggle status of archived member', 'لا يمكن تعديل حالة عضو مؤرشف بواسطة التبديل السريع', 409);
-            }
-            if ($cu->status === 'active' && $cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot disable the last admin', 'لا يمكن إيقاف آخر أدمن نشط', 409);
-            }
-            $new = $cu->status === 'active' ? 'inactive' : 'active';
-            $cu->update(['status' => $new]);
+            $companyId = $request->user()->company_id;
+            [$cu, $new] = DB::transaction(function () use ($request, $companyId, $id) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $cu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($cu->user_id === $request->user()->id) {
+                    throw new AsabException('CANNOT_DISABLE_SELF', 'Cannot disable yourself', 'لا يمكنك إيقاف حسابك', 409);
+                }
+                if ($cu->status === 'archived') {
+                    throw new AsabException('CANNOT_TOGGLE_ARCHIVED', 'Cannot toggle status of archived member', 'لا يمكن تعديل حالة عضو مؤرشف بواسطة التبديل السريع', 409);
+                }
+                if ($cu->status === 'active' && $cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
+                    throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot disable the last admin', 'لا يمكن إيقاف آخر أدمن نشط', 409);
+                }
+                $new = $cu->status === 'active' ? 'inactive' : 'active';
+                $cu->update(['status' => $new]);
+                if ($new === 'inactive') {
+                    $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
+                    if ($user = AsabUser::whereKey($cu->user_id)->first()) {
+                        $this->credentials->revokeMobileForCompany($user, $cu->company_id);
+                    }
+                }
+
+                return [$cu, $new];
+            });
             if ($new === 'inactive') {
-                $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
-                $this->rt->userLifecycle($request->user()->company_id, 'suspended', $cu->fresh());
+                $this->rt->userLifecycle($companyId, 'suspended', $cu->fresh());
             }
 
             return $this->ok(['id' => $cu->id, 'status' => $new]);
@@ -211,13 +247,22 @@ class UserController extends AsabController
     public function destroy(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $cu = CompanyUser::where('company_id', $request->user()->company_id)->findOrFail($id);
-            if ($cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
-                throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot remove the last admin', 'لا يمكن حذف آخر أدمن', 409);
-            }
-            $cu->update(['status' => 'archived']);
-            $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
-            $this->rt->userLifecycle($request->user()->company_id, 'archived', $cu->fresh());
+            $companyId = $request->user()->company_id;
+            $cu = DB::transaction(function () use ($companyId, $id) {
+                AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                $cu = CompanyUser::where('company_id', $companyId)->whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($cu->role_key === 'company-admin' && $this->isLastAdmin($cu)) {
+                    throw new AsabException('LAST_ACTIVE_ADMIN', 'Cannot remove the last admin', 'لا يمكن حذف آخر أدمن', 409);
+                }
+                $cu->update(['status' => 'archived']);
+                $this->revokeCompanyUserSessions($cu->user_id, $cu->company_id);
+                if ($user = AsabUser::whereKey($cu->user_id)->first()) {
+                    $this->credentials->revokeMobileForCompany($user, $cu->company_id);
+                }
+
+                return $cu;
+            });
+            $this->rt->userLifecycle($companyId, 'archived', $cu->fresh());
 
             return $this->noContent();
         });
@@ -280,15 +325,21 @@ class UserController extends AsabController
             }
 
             // Pre-Implementation Correction 2:
-            // Delete Legacy tokens (session_id = null) for this user to prevent replay.
-            // Uses both morph relation and direct tokenable_id to support any model morph mapping.
-            $user->tokens()->whereNull('session_id')->lockForUpdate()->get()->each->delete();
+            // Delete Legacy tokens (session_id = null) only when the user has
+            // no active membership in another company, so other companies stay intact.
+            $hasOtherActiveCompany = CompanyUser::where('user_id', $userId)
+                ->where('company_id', '!=', $companyId)
+                ->where('status', 'active')
+                ->exists();
+            if (! $hasOtherActiveCompany) {
+                $user->tokens()->whereNull('session_id')->lockForUpdate()->get()->each->delete();
 
-            PersonalAccessToken::where('tokenable_id', $userId)
-                ->whereNull('session_id')
-                ->lockForUpdate()
-                ->get()
-                ->each->delete();
+                PersonalAccessToken::where('tokenable_id', $userId)
+                    ->whereNull('session_id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->each->delete();
+            }
         });
     }
 
@@ -342,25 +393,25 @@ class UserController extends AsabController
             ->where('status', 'active')->where('id', '!=', $cu->id)->doesntExist();
     }
 
-    /** brandId feeds asab_user_roles.brand_ids (effective tenant scope) — never trust it raw. */
-    private function assertBrandInCompany(?string $brandId, string $companyId): void
-    {
-        if ($brandId !== null && $brandId !== ''
-            && AsabBrand::where('id', $brandId)->where('company_id', $companyId)->doesntExist()) {
-            throw new AsabException('INVALID_ROLE_SCOPE', 'brandId does not belong to this company', 'العلامة التجارية لا تتبع هذه الشركة', 422);
-        }
-    }
-
-    private function present(CompanyUser $cu, $roles): array
+    private function present(CompanyUser $cu, $roles, array $brandNames = [], array $branchNames = []): array
     {
         $u = $cu->user;
+        $roleLabel = $roles[$cu->role_key] ?? self::ROLE_LABELS[$cu->role_key] ?? $cu->role_key;
+        $brandName = $cu->brand_id ? ($brandNames[$cu->brand_id] ?? AsabBrand::whereKey($cu->brand_id)->value('name')) : null;
+        $branchName = $cu->branch_id ? ($branchNames[$cu->branch_id] ?? Branch::whereKey($cu->branch_id)->value('name')) : null;
 
         return [
-            'id' => $cu->id, 'userId' => $cu->user_id, 'name' => $u?->name, 'email' => $u?->email,
+            'id' => $cu->id, 'userId' => $cu->user_id, 'name' => $u?->name, 'email' => $u?->email, 'phone' => $u?->phone,
             'avatar' => $u?->avatar ?? ($u ? mb_substr($u->name, 0, 1) : null),
-            'role' => ['key' => $cu->role_key, 'nameAr' => $roles[$cu->role_key] ?? $cu->role_key, 'nameEn' => $cu->role_key],
-            'brand' => $cu->brand_id ? ['id' => $cu->brand_id] : null, 'branch' => $cu->branch_id ? ['id' => $cu->branch_id] : null,
-            'branchLabel' => $cu->branch_id ? '—' : '—', 'status' => $cu->status,
+            'roleKey' => $cu->role_key,
+            'roleLabel' => $roleLabel,
+            'role' => ['key' => $cu->role_key, 'nameAr' => $roleLabel, 'nameEn' => $cu->role_key],
+            'brand' => $cu->brand_id ? ['id' => $cu->brand_id, 'name' => $brandName] : null,
+            'branch' => $cu->branch_id ? ['id' => $cu->branch_id, 'name' => $branchName] : null,
+            'brandName' => $brandName,
+            'branchName' => $branchName,
+            'branchLabel' => $branchName ?? '—',
+            'status' => $cu->status,
             'lastSeenAt' => optional($cu->last_seen_at)->toIso8601String(),
             'lastSeenLabel' => $cu->last_seen_at ? $cu->last_seen_at->diffForHumans() : '—',
         ];

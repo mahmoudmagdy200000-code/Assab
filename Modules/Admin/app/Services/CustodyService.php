@@ -167,7 +167,8 @@ class CustodyService
      */
     public function assertNotOverdrawn(CashCustody $custody, int $debitAmount): void
     {
-        $remaining = (int) $custody->amount - (int) $custody->used;
+        $locked = CashCustody::query()->whereKey($custody->id)->lockForUpdate()->first() ?? $custody;
+        $remaining = (int) $locked->amount - (int) $locked->used;
         if ($debitAmount > $remaining) {
             throw new \Modules\Admin\Exceptions\AsabException(
                 'CUSTODY_OVERDRAWN',
