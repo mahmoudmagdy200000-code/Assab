@@ -194,11 +194,15 @@ class AssetController extends AsabController
     private function assertCanWriteAssets(): void
     {
         $ctx = app(\Modules\Admin\Support\TenantContext::class);
-        if ($ctx->roleKey === 'head' && ! $ctx->isAdmin) {
+        if (! $ctx->isAdmin && $ctx->roleKey !== 'accountant') {
             throw new AsabException(
                 'ROLE_FORBIDDEN',
-                'Head accountant has read-only access to fixed assets.',
-                'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.',
+                $ctx->roleKey === 'head'
+                    ? 'Head accountant has read-only access to fixed assets.'
+                    : 'Only an authorized accountant may modify fixed assets.',
+                $ctx->roleKey === 'head'
+                    ? 'رئيس الحسابات يملك صلاحية قراءة فقط على الأصول الثابتة.'
+                    : 'غير مصرح بتعديل الأصول الثابتة.',
                 403,
             );
         }

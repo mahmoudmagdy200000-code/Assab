@@ -37,6 +37,7 @@ class OperationService
             $op = $this->lockOperation($op);
             $this->assertDecisionAuthorized($op);
             $this->assertStatus($op, Operation::STATUS_PENDING);
+            $this->assertReviewActor($op, $actor, ['accountant']);
 
             if ($op->module_key === 'purchases') {
                 $docType = $op->payload['documentType'] ?? null;
@@ -261,6 +262,15 @@ class OperationService
     {
         $this->assertDecisionAuthorized($op);
         $this->assertStatus($op, Operation::STATUS_APPROVED, 'OP_NOT_APPROVED');
+        $this->assertReviewActor($op, $actor, ['head']);
+        if ($op->approved_by_id !== null && (string) $op->approved_by_id === (string) $actor->id) {
+            throw new AsabException(
+                'DISTINCT_ACTOR_REQUIRED',
+                'Final approval must be performed by a different actor than stage-1 approval.',
+                'يجب أن يتم الاعتماد النهائي بواسطة مستخدم مختلف عن المراجع الأول.',
+                403,
+            );
+        }
         if ($op->module_key === 'sales' && app(OperationWorkflowClassifier::class)->classify($op) === OperationWorkflowClassifier::SAL
             && ($op->payload['pkg6Review']['phase'] ?? null) !== 'head_review') {
             throw new AsabException('REPORT_NOT_IN_HEAD_REVIEW', 'Day report is not in head review', 'التقرير ليس في مرحلة مراجعة رئيس الحسابات', 409);
@@ -345,6 +355,7 @@ class OperationService
             $op = $this->lockOperation($op);
             $this->assertDecisionAuthorized($op);
             $this->assertStatus($op, Operation::STATUS_APPROVED, 'OP_NOT_APPROVED');
+            $this->assertReviewActor($op, $actor, ['head']);
 
             $this->assertSalesReturnAllowed($op);
             app(\Modules\Shift\Services\ShiftReportReviewService::class)->headReturned($op, $actor, $note);
@@ -423,6 +434,7 @@ class OperationService
             // so a concurrent line edit is never overwritten.
             $op = $this->lockOperation($op);
             $this->assertMutable($op, 'لا يمكن توثيق عملية مُغلقة');
+            $this->assertReviewActor($op, $actor, ['accountant']);
 
             $payload = $op->payload ?? [];
             $payload['documentation'] = [
@@ -710,6 +722,18 @@ class OperationService
      * still closed by the owner's decision via ExpenseBridgeService (which does
      * not go through these transitions).
      */
+    private function assertReviewActor(Operation $op, AsabUser $actor, array $roles): void
+    {
+        $ctx = app(\Modules\Admin\Support\TenantContext::class);
+        $allowedCompany = $ctx->resolved
+            ? in_array((string) $op->company_id, array_map('strval', $ctx->companyIds()), true)
+            : ((string) $actor->company_id === (string) $op->company_id);
+
+        if ($actor->status !== 'active' || ! $allowedCompany || ! $actor->hasAnyAsabRole($roles)) {
+            throw new \Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException('REPORT_REVIEW_ACTOR_REQUIRED');
+        }
+    }
+
     private function assertDecisionAuthorized(Operation $op): void
     {
         if ($op->module_key === 'sales' && app(OperationWorkflowClassifier::class)->classify($op) === OperationWorkflowClassifier::UNKNOWN) {
