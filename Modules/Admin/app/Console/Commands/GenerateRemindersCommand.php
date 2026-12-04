@@ -5,6 +5,7 @@ namespace Modules\Admin\Console\Commands;
 use Illuminate\Console\Command;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Services\ReminderService;
+use Modules\Purchase\Services\PurchaseDecisionReminders;
 
 /**
  * §6.3.12 — raise «بيانات الفروع المفقودة» for a day and close the ones whose
@@ -21,7 +22,7 @@ class GenerateRemindersCommand extends Command
 
     protected $description = 'Raise/refresh missing-branch-data reminders (§6.3.12)';
 
-    public function handle(ReminderService $reminders): int
+    public function handle(ReminderService $reminders, PurchaseDecisionReminders $purchaseDecisions): int
     {
         $date = $this->option('date');
         $companies = AsabCompany::query()
@@ -30,13 +31,19 @@ class GenerateRemindersCommand extends Command
 
         $created = 0;
         $resolved = 0;
+        $purchaseSent = 0;
         foreach ($companies as $companyId) {
             $result = $reminders->generate($companyId, $date);
             $created += $result['created'];
             $resolved += $result['resolved'];
+            if (! $date) {
+                $purchaseSent += $purchaseDecisions->generate($companyId);
+            }
         }
 
         $this->info("Reminders: {$created} raised, {$resolved} resolved across {$companies->count()} company(ies).");
+
+        $this->info("Purchase decision reminders sent: {$purchaseSent}.");
 
         return self::SUCCESS;
     }

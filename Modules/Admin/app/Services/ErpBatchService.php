@@ -258,7 +258,8 @@ class ErpBatchService
     /** Final-approved ∧ not-yet-posted operations, filtered. Returns a builder. */
     public function eligible(array $input)
     {
-        $q = Operation::where('status', Operation::STATUS_FINAL)->where('erp_posted', false);
+        $q = Operation::where('status', Operation::STATUS_FINAL)->where('erp_posted', false)
+            ->where(fn ($query) => $query->whereNull('source_module')->orWhere('source_module', '!=', 'purchase_price_decision'));
 
         if (! empty($input['operationIds'])) {
             $q->where(function ($w) use ($input) {

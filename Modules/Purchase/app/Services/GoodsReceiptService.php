@@ -2,6 +2,7 @@
 
 namespace Modules\Purchase\Services;
 
+use Brick\Math\RoundingMode;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Modules\Admin\Exceptions\AsabException;
@@ -142,6 +143,7 @@ class GoodsReceiptService
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            app(DirectPurchaseFinancialReview::class)->assertOrderEditable($order);
             if (! $order->can_receive) {
                 throw new AsabException(
                     'ORDER_NOT_RECEIVABLE',
@@ -523,13 +525,17 @@ class GoodsReceiptService
     public function createInvoice(GoodsReceipt $receipt, array $data): PurchaseInvoice
     {
         return DB::transaction(function () use ($receipt, $data) {
-            $receipt = GoodsReceipt::with('purchaseOrder')->whereKey($receipt->id)->lockForUpdate()->firstOrFail();
-
-            // Calculate amounts from receipt or provided data
-            $amountBeforeTax = round(
-                isset($data['amount_before_tax']) ? (float) $data['amount_before_tax'] : (float) $receipt->received_amount,
-                2
-            );
+            $direct = app(DirectPurchaseReceiptService::class);
+            $receipt = $direct->lockReceipt($receipt->id);
+            app(DirectPurchaseFinancialReview::class)->assertReceiptEditable($receipt);
+            $linePrices = null;
+            $lineQuantities = null;
+            $taxableBase = $data['amount_before_tax'] ?? $receipt->received_amount;
+            if (isset($data['invoice_lines'])) {
+                $linePrices = $direct->invoiceLinePrices($receipt, $data['invoice_lines']);
+                $lineQuantities = $direct->invoiceLineQuantities($receipt);
+                $taxableBase = $direct->invoiceTaxableBase($receipt, $linePrices);
+            }
 
             if (! array_key_exists('tax_rate', $data) && ! array_key_exists('vat_rate', $data)) {
                 throw new \InvalidArgumentException('Invoice tax rate is required and cannot be defaulted.');
@@ -555,8 +561,14 @@ class GoodsReceiptService
             }
 
             // AUD-S1-003: derive authoritative VAT and total; reject contradictory client overrides.
-            $expectedTax = round($this->calculationService->calculateVAT($amountBeforeTax, $taxRate), 2);
-            $expectedTotal = round($amountBeforeTax + $expectedTax, 2);
+            $amounts = $this->calculationService->calculateTotalWithVAT($taxableBase, $taxRate);
+            $amountBeforeTax = $amounts['amount_before_tax'];
+            if ($linePrices !== null && isset($data['amount_before_tax'])
+                && $this->calculationService->calculateTotalWithVAT($data['amount_before_tax'], 0)['amount_before_tax'] !== $amountBeforeTax) {
+                throw new \InvalidArgumentException('Invoice amount does not match the supplier invoice lines.');
+            }
+            $expectedTax = $amounts['vat_amount'];
+            $expectedTotal = $amounts['total_amount'];
 
             $hasTaxAmount = array_key_exists('tax_amount', $data) && $data['tax_amount'] !== null && $data['tax_amount'] !== '';
             $hasVatAmount = array_key_exists('vat_amount', $data) && $data['vat_amount'] !== null && $data['vat_amount'] !== '';
@@ -606,10 +618,13 @@ class GoodsReceiptService
                     throw new \InvalidArgumentException('Corrected invoice total cannot be lower than existing deductions.');
                 }
 
+                $invoiceDate = $data['invoice_date'] ?? $existingInvoice->invoice_date;
+                $dueDate = $existingInvoice->invoice_date?->isSameDay($invoiceDate)
+                    ? $existingInvoice->due_date : $this->calculationService->calculateDueDate($invoiceDate);
                 $updatePayload = [
                     'invoice_number' => $data['invoice_number'] ?? $existingInvoice->invoice_number,
-                    'invoice_date' => $data['invoice_date'] ?? $existingInvoice->invoice_date,
-                    'due_date' => $data['due_date'] ?? $this->calculationService->calculateDueDate($data['invoice_date'] ?? $existingInvoice->invoice_date),
+                    'invoice_date' => $invoiceDate,
+                    'due_date' => $data['due_date'] ?? $dueDate,
                     'payment_terms' => $data['payment_terms'] ?? $existingInvoice->payment_terms,
                     'amount_before_tax' => $amountBeforeTax,
                     'tax_rate' => $taxRate,
@@ -669,9 +684,21 @@ class GoodsReceiptService
                 ]);
             }
 
-            if ($previousPriceFacts !== $priceApprovals->invoiceFacts($invoice)) {
-                $meta = $receipt->cost_adjustment_meta ?? [];
+            $meta = $receipt->cost_adjustment_meta ?? [];
+            $documentChanged = $previousPriceFacts !== $priceApprovals->invoiceFacts($invoice) || ! empty($docPath);
+            if (! $documentChanged && $linePrices === null) {
+                $linePrices = $meta['invoice_line_prices'] ?? null;
+                $lineQuantities = $meta['invoice_line_quantities'] ?? null;
+            }
+            if ($documentChanged || ($meta['invoice_line_prices'] ?? null) !== $linePrices
+                || ($meta['invoice_line_quantities'] ?? null) !== $lineQuantities) {
                 $meta['invoice_price_revision'] = (int) ($meta['invoice_price_revision'] ?? 0) + 1;
+                if ($linePrices === null) {
+                    unset($meta['invoice_line_prices'], $meta['invoice_line_quantities']);
+                } else {
+                    $meta['invoice_line_prices'] = $linePrices;
+                    $meta['invoice_line_quantities'] = $lineQuantities;
+                }
                 $receipt->update(['cost_adjustment_meta' => $meta]);
             }
             $this->reconcileInvoiceCostAdjustment($receipt, $invoice);
@@ -893,17 +920,30 @@ class GoodsReceiptService
     /**
      * T3.1 / DEC-05 / REG-DEC-02 / REG-DEC-03: Release reserved excess quantity to available stock once.
      */
-    public function approveExcess(string $receiptId, AsabUser $actor, ?array $lineIds = null): GoodsReceipt
-    {
-        return DB::transaction(function () use ($receiptId, $actor, $lineIds) {
-            $receipt = GoodsReceipt::with(['purchaseOrder.branch'])->whereKey($receiptId)->lockForUpdate()->firstOrFail();
+    public function approveExcess(
+        string $receiptId,
+        mixed $actor,
+        ?array $lineIds = null,
+        ?string $contextHash = null,
+        string $reason = ''
+    ): GoodsReceipt {
+        return DB::transaction(function () use ($receiptId, $actor, $lineIds, $contextHash, $reason) {
+            $direct = app(DirectPurchaseReceiptService::class);
+            $receipt = $direct->lockReceipt($receiptId);
             $items = $receipt->items()->lockForUpdate()->get();
             $order = $receipt->purchaseOrder;
-            if ($order?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
-                throw new AsabException('APPROVAL_ROLE_PENDING', 'DEC-OPEN-01: excess approval unavailable for this order type.', status: 403);
+            $decisions = [];
+            if ($direct->supports($receipt)) {
+                $authorization = $direct->actor($actor, $receipt);
+                $actor = $authorization['user'];
+                $decisions = $direct->quantityDecisions($receipt, $authorization, $lineIds ?? [], $contextHash ?? '', $reason, 'approve');
+                if ($decisions === []) {
+                    return $receipt;
+                }
+                app(DirectPurchaseFinancialReview::class)->assertReceiptEditable($receipt);
+            } else {
+                $this->authorizeProcurementExcess($actor, $receipt);
             }
-
-            app(ReceiptPriceApprovalService::class)->authorize($actor, $receipt);
 
             $companyId = (string) ($order->branch?->asab_company_id ?? '');
             $now = now();
@@ -1002,6 +1042,9 @@ class GoodsReceiptService
                 ]);
             }
 
+            if ($decisions !== []) {
+                $direct->auditQuantity($receipt, $actor, $decisions, $contextHash, $reason, 'approve');
+            }
             $this->reconcileApprovedInvoice($receipt);
 
             return $receipt->fresh(['items', 'purchaseOrder']);
@@ -1012,17 +1055,29 @@ class GoodsReceiptService
      * T3.1 / DEC-05 / REG-DEC-04: Reject excess quantity, document return to supplier,
      * zero reserved excess WITHOUT touching available inventory.
      */
-    public function rejectExcess(string $receiptId, AsabUser $actor, string $reason, ?array $lineIds = null): GoodsReceipt
-    {
-        return DB::transaction(function () use ($receiptId, $actor, $reason, $lineIds) {
-            $receipt = GoodsReceipt::with(['purchaseOrder.branch'])->whereKey($receiptId)->lockForUpdate()->firstOrFail();
+    public function rejectExcess(
+        string $receiptId,
+        mixed $actor,
+        string $reason,
+        ?array $lineIds = null,
+        ?string $contextHash = null
+    ): GoodsReceipt {
+        return DB::transaction(function () use ($receiptId, $actor, $reason, $lineIds, $contextHash) {
+            $direct = app(DirectPurchaseReceiptService::class);
+            $receipt = $direct->lockReceipt($receiptId);
             $items = $receipt->items()->lockForUpdate()->get();
-            $order = $receipt->purchaseOrder;
-            if ($order?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
-                throw new AsabException('APPROVAL_ROLE_PENDING', 'DEC-OPEN-01: excess rejection unavailable for this order type.', status: 403);
+            $decisions = [];
+            if ($direct->supports($receipt)) {
+                $authorization = $direct->actor($actor, $receipt);
+                $actor = $authorization['user'];
+                $decisions = $direct->quantityDecisions($receipt, $authorization, $lineIds ?? [], $contextHash ?? '', $reason, 'reject');
+                if ($decisions === []) {
+                    return $receipt;
+                }
+                app(DirectPurchaseFinancialReview::class)->assertReceiptEditable($receipt);
+            } else {
+                $this->authorizeProcurementExcess($actor, $receipt);
             }
-
-            app(ReceiptPriceApprovalService::class)->authorize($actor, $receipt);
 
             $rejectedCount = 0;
             foreach ($items as $item) {
@@ -1058,10 +1113,21 @@ class GoodsReceiptService
                 $receipt->update(['cost_adjustment_meta' => $meta]);
             }
 
+            if ($decisions !== []) {
+                $direct->auditQuantity($receipt, $actor, $decisions, $contextHash, $reason, 'reject');
+            }
             $this->reconcileApprovedInvoice($receipt);
 
             return $receipt->fresh(['items', 'purchaseOrder']);
         });
+    }
+
+    private function authorizeProcurementExcess(mixed $actor, GoodsReceipt $receipt): void
+    {
+        if (! $actor instanceof AsabUser || $receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
+            throw new AsabException('PURCHASE_VARIANCE_UNSUPPORTED', 'This receipt cannot enter procurement review.', status: 403);
+        }
+        app(ReceiptPriceApprovalService::class)->authorize($actor, $receipt);
     }
 
     /**
@@ -1137,9 +1203,16 @@ class GoodsReceiptService
 
             $availablePosted = max(0.0, (float) ($receiptItem->quantity_available_posted ?? $receiptItem->quantity_received));
             $excessReserved = max(0.0, (float) ($receiptItem->quantity_excess_reserved ?? 0.0));
+            $direct = app(DirectPurchaseReceiptService::class);
+            $directPrice = $direct->supports($receipt) ? $direct->priceFor($receipt, $receiptItem) : null;
             $hasPendingExcess = $receiptItem->excess_status === 'reserved_pending_approval' || $excessReserved > 0.0;
 
-            if (! $hasPendingExcess) {
+            if ($directPrice !== null) {
+                $invoiceAvailableShare = $directPrice->multipliedBy((string) $availablePosted)
+                    ->withPointMovedRight(2)->toScale(0, RoundingMode::HALF_UP)->toInt();
+                $itemReservedTarget = $directPrice->multipliedBy((string) $excessReserved)
+                    ->withPointMovedRight(2)->toScale(0, RoundingMode::HALF_UP)->toInt();
+            } elseif (! $hasPendingExcess) {
                 $invoiceAvailableShare = $itemInvoiceHalalas;
                 $itemReservedTarget = 0;
             } elseif ($availablePosted <= 0.0) {

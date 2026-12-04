@@ -27,6 +27,21 @@ class PurchaseStage1TaxAndKpiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_dec_03_invoice_rounds_half_up_and_applies_tax_to_the_aggregate_once(): void
+    {
+        $calculation = app(CalculationService::class);
+
+        $this->assertSame(10.01, $calculation->calculateTotalWithVAT('10.005', 0)['total_amount']);
+        $this->assertSame(10.00, $calculation->calculateTotalWithVAT('10.004', 0)['total_amount']);
+        $this->assertSame(0.05, $calculation->calculateVAT('0.30', 15));
+        $this->assertSame(0.00, $calculation->calculateVAT('0.0333', 15));
+
+        $invoice = $calculation->calculateTotalWithVAT('0.15', 15);
+        $this->assertSame(0.02, $invoice['vat_amount']);
+        $this->assertSame(0.17, $invoice['total_amount']);
+        $this->assertSame(0.15, $calculation->calculateTotalWithVAT('0.15', 0)['total_amount']);
+    }
+
     public function test_t1_3_calculation_service_pre_vat_discount_cancelled_exclusion_and_explicit_rates(): void
     {
         $calc = app(CalculationService::class);

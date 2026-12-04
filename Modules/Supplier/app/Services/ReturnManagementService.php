@@ -2,11 +2,15 @@
 
 namespace Modules\Supplier\Services;
 
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Purchase\Enums\ReturnStatus;
 use Modules\Purchase\Events\ReturnOrderApproved;
 use Modules\Purchase\Models\ReturnOrder;
+use Modules\Purchase\Services\DirectPurchaseReturnService;
 use Modules\Purchase\Services\TimelineService as PurchaseTimelineService;
 use Modules\Supplier\Models\Supplier;
 
@@ -126,21 +130,27 @@ class ReturnManagementService
      */
     public function processReturn(ReturnOrder $returnOrder, Supplier $supplier, array $data): ReturnOrder
     {
-        if ($returnOrder->supplier_id !== $supplier->id) {
-            throw new \Exception('Unauthorized access to this return');
-        }
+        return DB::transaction(function () use ($returnOrder, $supplier, $data) {
+            $decisions = app(DirectPurchaseReturnService::class);
+            $returnOrder = $decisions->lockReturn($returnOrder->id);
+            if ($returnOrder->supplier_id !== $supplier->id) {
+                throw new AsabException('PURCHASE_RETURN_FORBIDDEN', 'You cannot process this purchase return.', status: 403);
+            }
+            if ($returnOrder->status !== ReturnStatus::APPROVED) {
+                throw new AsabException('PURCHASE_RETURN_NOT_APPROVED', 'Return must be approved before processing.', status: 409);
+            }
 
-        if ($returnOrder->status !== ReturnStatus::APPROVED) {
-            throw new \Exception('Return must be approved before processing');
-        }
-
-        return DB::transaction(function () use ($returnOrder, $data) {
+            $approvedRefund = $decisions->recordedRefund($returnOrder);
+            if ($approvedRefund !== null && isset($data['refund_amount'])
+                && ! BigDecimal::of($data['refund_amount'])->toScale(2, RoundingMode::HALF_UP)->isEqualTo($approvedRefund)) {
+                throw new AsabException('PURCHASE_RETURN_EVIDENCE_LOCKED', 'The refund must match the approved supplier document.', status: 409);
+            }
             $returnOrder->update([
                 'status' => ReturnStatus::RESOLVED,
                 'resolved_by' => auth()->id(),
                 'resolved_at' => now(),
                 'resolution_notes' => $data['resolution_notes'] ?? null,
-                'refund_amount' => $data['refund_amount'] ?? $returnOrder->total_return_amount,
+                'refund_amount' => $approvedRefund ?? $data['refund_amount'] ?? $returnOrder->total_return_amount,
             ]);
 
             return $returnOrder->fresh();

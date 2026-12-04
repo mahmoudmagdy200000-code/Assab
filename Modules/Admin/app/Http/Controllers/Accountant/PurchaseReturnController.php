@@ -5,11 +5,13 @@ namespace Modules\Admin\Http\Controllers\Accountant;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Support\PurchaseEnums;
 use Modules\Admin\Support\TenantContext;
 use Modules\Branch\Models\Branch;
+use Modules\Purchase\Services\DirectPurchaseReturnService;
 
 /**
  * T06.9 — ACC-3 «المرتجعات». A read-only window onto the legacy mobile
@@ -107,15 +109,19 @@ class PurchaseReturnController extends AsabController
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
             $return = DB::transaction(function () use ($request, $id, $data, $allowed) {
-                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-                if ($allowed !== null) {
-                    $q->whereIn('branch_id', $allowed);
+                $decisions = app(DirectPurchaseReturnService::class);
+                $return = $decisions->lockReturn($id, $allowed);
+
+                if ($decisions->supports($return)) {
+                    $decisions->assertFinancialReady($return, $request->user(), final: false);
+                    if (in_array($return->financial_status, ['reviewed_by_accountant', 'approved_by_head'], true)) {
+                        return $return;
+                    }
                 }
-                $return = $q->lockForUpdate()->firstOrFail();
 
                 $currentStatus = $return->financial_status ?? 'pending_review';
                 if ($currentStatus !== 'pending_review') {
-                    throw new \Modules\Admin\Exceptions\AsabException(
+                    throw new AsabException(
                         'INVALID_FINANCIAL_STATUS',
                         'Return order can only be reviewed when pending review.',
                         'لا يمكن مراجعة المرتجع إلا عندما يكون قيد المراجعة المالية',
@@ -148,14 +154,19 @@ class PurchaseReturnController extends AsabController
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
             $return = DB::transaction(function () use ($request, $id, $data, $allowed) {
-                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-                if ($allowed !== null) {
-                    $q->whereIn('branch_id', $allowed);
+                $decisions = app(DirectPurchaseReturnService::class);
+                $return = $decisions->lockReturn($id, $allowed);
+
+                $evidence = null;
+                if ($decisions->supports($return)) {
+                    $evidence = $decisions->assertFinancialReady($return, $request->user(), final: true);
+                    if ($return->financial_status === 'approved_by_head') {
+                        return $return;
+                    }
                 }
-                $return = $q->lockForUpdate()->firstOrFail();
 
                 if ($return->financial_status !== 'reviewed_by_accountant') {
-                    throw new \Modules\Admin\Exceptions\AsabException(
+                    throw new AsabException(
                         'FINANCIAL_REVIEW_REQUIRED',
                         'Head accountant cannot approve return before accountant review.',
                         'لا يمكن اعتماد المرتجع ماليًا قبل مراجعة المحاسب',
@@ -169,6 +180,10 @@ class PurchaseReturnController extends AsabController
                     'approved_by_head_at' => now(),
                     'financial_notes' => $data['notes'] ?? $return->financial_notes,
                 ]);
+
+                if ($evidence !== null) {
+                    $decisions->queueForErp($return, $request->user(), $evidence);
+                }
 
                 return $return->fresh();
             });
@@ -186,16 +201,22 @@ class PurchaseReturnController extends AsabController
             $data = $request->validate(['notes' => 'sometimes|nullable|string|max:1000']);
             $allowed = app(\Modules\Admin\Services\TenantBranchResolver::class)->legacyBranchIds(app(TenantContext::class));
 
-            $return = DB::transaction(function () use ($id, $data, $allowed) {
-                $q = \Modules\Purchase\Models\ReturnOrder::query()->whereKey($id);
-                if ($allowed !== null) {
-                    $q->whereIn('branch_id', $allowed);
+            $return = DB::transaction(function () use ($request, $id, $data, $allowed) {
+                $decisions = app(DirectPurchaseReturnService::class);
+                $return = $decisions->lockReturn($id, $allowed);
+
+                if ($decisions->supports($return)
+                    && ($return->financial_status === 'approved_by_head' || ! $request->user()->hasAnyAsabRole(['head']))) {
+                    throw new AsabException(
+                        'PURCHASE_RETURN_EVIDENCE_LOCKED',
+                        'This return cannot be reopened by this actor or after final approval.',
+                        status: 409,
+                    );
                 }
-                $return = $q->lockForUpdate()->firstOrFail();
 
                 $currentStatus = $return->financial_status ?? 'pending_review';
                 if (! in_array($currentStatus, ['reviewed_by_accountant', 'approved_by_head'], true)) {
-                    throw new \Modules\Admin\Exceptions\AsabException(
+                    throw new AsabException(
                         'INVALID_FINANCIAL_STATUS',
                         'Return order is already pending review.',
                         'المرتجع قيد المراجعة المالية بالفعل',

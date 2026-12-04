@@ -208,19 +208,23 @@ class MonthlyWeightedCostService
 
     public function approve(string $companyId, string $branchId, string $itemId, string $yearMonth, string $actorId): InventoryMonthlyCost
     {
-        $row = InventoryMonthlyCost::where('company_id', $companyId)
-            ->where('branch_id', $branchId)
-            ->where('item_id', $itemId)
-            ->where('year_month', $yearMonth)
-            ->firstOrFail();
+        return DB::transaction(function () use ($companyId, $branchId, $itemId, $yearMonth, $actorId) {
+            $row = InventoryMonthlyCost::where('company_id', $companyId)
+                ->where('branch_id', $branchId)
+                ->where('item_id', $itemId)
+                ->where('year_month', $yearMonth)
+                ->lockForUpdate()->firstOrFail();
 
-        $row->update([
-            'status' => InventoryMonthlyCost::STATUS_APPROVED,
-            'approved_by_id' => $actorId,
-            'approved_at' => now(),
-        ]);
+            if ($row->status !== InventoryMonthlyCost::STATUS_APPROVED) {
+                $row->update([
+                    'status' => InventoryMonthlyCost::STATUS_APPROVED,
+                    'approved_by_id' => $actorId,
+                    'approved_at' => now(),
+                ]);
+            }
 
-        return $row->fresh();
+            return $row;
+        });
     }
 
     public function getApprovedUnitCost(string $companyId, string $branchId, string $itemId, string $yearMonth): ?InventoryMonthlyCost

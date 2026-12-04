@@ -224,7 +224,14 @@ class PurchaseOrderBridgeService
             ->where('owner_id', $op->id)
             ->count();
 
-        $op->update($updates);
+        if ($order->order_type === OrderType::DIRECT_SUPPLIER) {
+            // A late receipt projection cannot replace the controlled accounting snapshot.
+            $op->fill($updates);
+            Operation::withoutGlobalScopes()->whereKey($op->id)
+                ->where('status', Operation::STATUS_PENDING)->update($op->getDirty());
+        } else {
+            $op->update($updates);
+        }
 
         return $op->fresh();
     }
