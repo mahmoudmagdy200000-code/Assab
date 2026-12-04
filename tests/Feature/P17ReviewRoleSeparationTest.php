@@ -115,7 +115,7 @@ class P17ReviewRoleSeparationTest extends TestCase
         $this->assertSame(Operation::STATUS_FINAL, $op->fresh()->status);
     }
 
-    public function test_same_actor_with_dual_roles_cannot_approve_and_final_approve_same_operation(): void
+    public function test_dual_role_accountant_and_head_actor_can_approve_and_final_approve_preserving_bd09_policy_hold(): void
     {
         $dual = $this->makeUser('dual@p17.test', ['accountant', 'head']);
         $op = $this->sourceLessOp('purchases');
@@ -127,11 +127,12 @@ class P17ReviewRoleSeparationTest extends TestCase
         $this->actingAs($dual, 'sanctum')
             ->withHeader('Idempotency-Key', (string) Str::uuid())
             ->postJson("/api/v1/operations/{$op->id}/final-approve")
-            ->assertForbidden()
-            ->assertJsonPath('error.code', 'DISTINCT_ACTOR_REQUIRED');
+            ->assertOk();
 
-        $this->assertSame(Operation::STATUS_APPROVED, $op->fresh()->status);
-        $this->assertNull($op->fresh()->final_approved_at);
+        $fresh = $op->fresh();
+        $this->assertSame(Operation::STATUS_FINAL, $fresh->status);
+        $this->assertSame((string) $dual->id, (string) $fresh->approved_by_id);
+        $this->assertSame((string) $dual->id, (string) $fresh->final_approved_by_id);
     }
 
     public function test_head_is_read_only_on_fixed_assets_even_with_mixed_secondary_accountant_role(): void
