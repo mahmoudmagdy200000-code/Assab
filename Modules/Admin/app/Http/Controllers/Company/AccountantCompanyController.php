@@ -906,13 +906,32 @@ class AccountantCompanyController extends AsabController
                 return $this->ok(['id' => $txn->id, 'status' => 'approved']); // already applied
             }
 
-            DB::transaction(function () use ($custody, $txn) {
-                if ($txn->txn_type === 'debit') {
-                    $this->custody->assertNotOverdrawn($custody, (int) $txn->amount);
+            $approvedNow = DB::transaction(function () use ($custody, $txn) {
+                $lockedCustody = CashCustody::query()->whereKey($custody->id)->lockForUpdate()->firstOrFail();
+                $lockedTxn = CashTransaction::where('custody_id', $lockedCustody->id)
+                    ->whereKey($txn->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ($lockedTxn->status === 'rejected') {
+                    throw new AsabException('TXN_REJECTED', 'A rejected transaction cannot be approved', 'لا يمكن اعتماد حركة مرفوضة', 409, ['status' => $lockedTxn->status]);
                 }
-                $txn->update(['status' => 'approved']);
-                $this->custody->applyTxn($custody, $txn);
+                if ($lockedTxn->status === 'approved') {
+                    return false;
+                }
+
+                if ($lockedTxn->txn_type === 'debit') {
+                    $this->custody->assertNotOverdrawn($lockedCustody, (int) $lockedTxn->amount);
+                }
+                $lockedTxn->update(['status' => 'approved']);
+                $this->custody->applyTxn($lockedCustody, $lockedTxn);
+
+                return true;
             });
+
+            if (! $approvedNow) {
+                return $this->ok(['id' => $txn->id, 'status' => 'approved']);
+            }
 
             return $this->ok(['id' => $txn->id, 'status' => 'approved']);
         });

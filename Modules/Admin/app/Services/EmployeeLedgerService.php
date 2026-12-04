@@ -399,19 +399,25 @@ class EmployeeLedgerService
      *
      * @return array<string,mixed>
      */
-    public function approveSettlement(string $id, AsabUser $reviewer): array
+    public function approveSettlement(string $id, AsabUser $reviewer, ?array $allowedCompanyIds = null, ?array $allowedBranchIds = null): array
     {
+        $companyIds = $allowedCompanyIds ?? [$reviewer->company_id];
+
         // 1. Resolve employee ID outside the transaction to prevent establishing
         // a stale MVCC read-view in MySQL/InnoDB REPEATABLE READ prior to acquiring the lock.
-        $initial = EmployeeSettlementRequest::where('company_id', $reviewer->company_id)->findOrFail($id);
+        $initial = EmployeeSettlementRequest::whereIn('company_id', $companyIds)->findOrFail($id);
         $employeeId = $initial->employee_id;
 
-        return DB::transaction(function () use ($id, $employeeId, $reviewer) {
-            // 2. Strict lock hierarchy: Employee first as the root financial resource, verifying company alignment under lock.
-            $employee = Employee::whereKey($employeeId)->where('company_id', $reviewer->company_id)->lockForUpdate()->firstOrFail();
+        return DB::transaction(function () use ($id, $employeeId, $reviewer, $companyIds, $allowedBranchIds) {
+            // 2. Strict lock hierarchy: Employee first as the root financial resource, verifying company & branch alignment under lock.
+            $empQuery = Employee::whereKey($employeeId)->whereIn('company_id', $companyIds);
+            if ($allowedBranchIds !== null) {
+                $empQuery->whereIn('branch_id', $allowedBranchIds ?: ['__none__']);
+            }
+            $employee = $empQuery->lockForUpdate()->firstOrFail();
 
             // 3. Re-read and lock the settlement request under the employee lock, verifying company scoping and employee binding.
-            $req = EmployeeSettlementRequest::where('company_id', $reviewer->company_id)
+            $req = EmployeeSettlementRequest::whereIn('company_id', $companyIds)
                 ->whereKey($id)
                 ->lockForUpdate()
                 ->first();
@@ -493,12 +499,21 @@ class EmployeeLedgerService
      *
      * @return array<string,mixed>
      */
-    public function rejectSettlement(string $id, ?string $rejectionReason, AsabUser $reviewer): array
+    public function rejectSettlement(string $id, ?string $rejectionReason, AsabUser $reviewer, ?array $allowedCompanyIds = null, ?array $allowedBranchIds = null): array
     {
-        return DB::transaction(function () use ($id, $rejectionReason, $reviewer) {
-            $req = EmployeeSettlementRequest::where('company_id', $reviewer->company_id)
+        $companyIds = $allowedCompanyIds ?? [$reviewer->company_id];
+
+        return DB::transaction(function () use ($id, $rejectionReason, $reviewer, $companyIds, $allowedBranchIds) {
+            $req = EmployeeSettlementRequest::whereIn('company_id', $companyIds)
                 ->lockForUpdate()
                 ->findOrFail($id);
+
+            if ($allowedBranchIds !== null) {
+                Employee::whereKey($req->employee_id)
+                    ->whereIn('company_id', $companyIds)
+                    ->whereIn('branch_id', $allowedBranchIds ?: ['__none__'])
+                    ->firstOrFail();
+            }
 
             if ($req->status !== 'pending') {
                 throw new AsabException('REQUEST_ALREADY_PROCESSED', 'Settlement request is already '.$req->status, 'تمت معالجة طلب التسوية مسبقاً', 409);

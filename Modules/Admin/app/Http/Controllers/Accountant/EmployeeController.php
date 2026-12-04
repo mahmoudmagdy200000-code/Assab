@@ -184,8 +184,12 @@ class EmployeeController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $this->assertCanReviewSettlement($request->user());
+            $companyIds = $this->tenantCompanyIdsFor($request->user());
+            $branchIds = $this->assignedBranchIds();
+            $settlement = \Modules\Admin\Models\EmployeeSettlementRequest::whereIn('company_id', $companyIds)->findOrFail($id);
+            $this->scopeToAssignedBranches(Employee::query())->whereKey($settlement->employee_id)->firstOrFail();
 
-            return $this->ok($this->ledger->approveSettlement($id, $request->user()));
+            return $this->ok($this->ledger->approveSettlement($id, $request->user(), $companyIds, $branchIds));
         });
     }
 
@@ -196,6 +200,10 @@ class EmployeeController extends AsabController
     {
         return $this->run(function () use ($request, $id) {
             $this->assertCanReviewSettlement($request->user());
+            $companyIds = $this->tenantCompanyIdsFor($request->user());
+            $branchIds = $this->assignedBranchIds();
+            $settlement = \Modules\Admin\Models\EmployeeSettlementRequest::whereIn('company_id', $companyIds)->findOrFail($id);
+            $this->scopeToAssignedBranches(Employee::query())->whereKey($settlement->employee_id)->firstOrFail();
 
             $data = $request->validate([
                 'rejectionReason' => 'nullable|string|max:500',
@@ -204,7 +212,7 @@ class EmployeeController extends AsabController
 
             $reason = $data['rejectionReason'] ?? $data['reason'] ?? null;
 
-            return $this->ok($this->ledger->rejectSettlement($id, $reason, $request->user()));
+            return $this->ok($this->ledger->rejectSettlement($id, $reason, $request->user(), $companyIds, $branchIds));
         });
     }
 

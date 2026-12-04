@@ -514,18 +514,18 @@ Route::prefix('v1')->group(function () {
                 Route::get('employees/{id}/shift-custody-statement', [\Modules\Admin\Http\Controllers\Accountant\ShiftCustodyStatementController::class, 'statement']);
                 // «تحميل PDF» on the statement (?format=pdf|xlsx|csv).
                 Route::get('employees/{id}/statement/export', [CompanyExportController::class, 'employeeStatement']);
-                Route::post('employees/{id}/movements', [EmployeeController::class, 'addMovement']);
+                Route::post('employees/{id}/movements', [EmployeeController::class, 'addMovement'])->middleware('asab.idempotency');
                 // ACC-7.3 / STMT-02 / BE-09 «تسوية الرصيد».
                 Route::post('employees/{id}/settle-balance', [EmployeeController::class, 'settleBalance'])->middleware('asab.idempotency');
                 Route::post('employee-settlements', [EmployeeController::class, 'settleBalance'])->middleware('asab.idempotency');
-                Route::post('employee-settlements/{id}/approve', [EmployeeController::class, 'approveSettlement']);
-                Route::post('employee-settlements/{id}/reject', [EmployeeController::class, 'rejectSettlement']);
+                Route::post('employee-settlements/{id}/approve', [EmployeeController::class, 'approveSettlement'])->middleware('asab.idempotency');
+                Route::post('employee-settlements/{id}/reject', [EmployeeController::class, 'rejectSettlement'])->middleware('asab.idempotency');
 
                 // Cash custody (§6.3.11) — filters: brandId, branchId, status.
                 Route::get('cash-custody/export', [CompanyExportController::class, 'cashCustody']);
                 Route::get('cash-custody', [CashCustodyController::class, 'index']);
-                Route::post('cash-custody/{id}/settlement-request', [CashCustodyController::class, 'settlementRequest']);
-                Route::post('cash-custody/{id}/transactions', [CashCustodyController::class, 'addTransaction']);
+                Route::post('cash-custody/{id}/settlement-request', [CashCustodyController::class, 'settlementRequest'])->middleware('asab.idempotency');
+                Route::post('cash-custody/{id}/transactions', [CashCustodyController::class, 'addTransaction'])->middleware('asab.idempotency');
             });
 
             // Reminders (§6.3.12) — accountant + head

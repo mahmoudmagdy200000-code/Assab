@@ -150,11 +150,13 @@ class CashCustodyController extends AsabController
                     : 'حركة عهدة');
 
             $txn = DB::transaction(function () use ($custody, $data, $status, $apply, $source, $description, $request) {
+                $lockedCustody = CashCustody::query()->whereKey($custody->id)->lockForUpdate()->firstOrFail();
+
                 if ($apply && $data['txnType'] === 'debit') {
-                    $this->custody->assertNotOverdrawn($custody, (int) $data['amount']);
+                    $this->custody->assertNotOverdrawn($lockedCustody, (int) $data['amount']);
                 }
                 $txn = CashTransaction::create([
-                    'custody_id' => $custody->id,
+                    'custody_id' => $lockedCustody->id,
                     'txn_type' => $data['txnType'],
                     'amount' => (int) $data['amount'],
                     'description' => $description,
@@ -164,7 +166,7 @@ class CashCustodyController extends AsabController
                     'created_by_id' => $request->user()->id,
                 ]);
                 if ($apply) {
-                    $this->custody->applyTxn($custody, $txn);
+                    $this->custody->applyTxn($lockedCustody, $txn);
                 }
 
                 return $txn;
