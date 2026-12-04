@@ -819,25 +819,7 @@ class ExportService
      */
     public function auditLogs(string $format, array $filters): BinaryFileResponse
     {
-        $q = AuditLog::query();
-        if (array_key_exists('companyIds', $filters) && $filters['companyIds'] !== null) {
-            $q->whereIn('company_id', $filters['companyIds']);
-        }
-        if (! empty($filters['action'])) {
-            $q->where('action', $filters['action']);
-        }
-        if (! empty($filters['actorUserId'])) {
-            $q->where('actor_user_id', $filters['actorUserId']);
-        }
-        if (! empty($filters['userFilter'])) {
-            $q->where('actor_label', 'like', '%'.$filters['userFilter'].'%');
-        }
-        if (! empty($filters['dateFrom'])) {
-            $q->where('occurred_at', '>=', $filters['dateFrom']);
-        }
-        if (! empty($filters['dateTo'])) {
-            $q->where('occurred_at', '<=', $filters['dateTo']);
-        }
+        $q = AuditService::applyFilters(AuditLog::query(), $filters);
         $logs = $q->orderByDesc('occurred_at')->limit(10000)->get();
 
         $headings = ['التاريخ', 'الوقت', 'المستخدم', 'الإجراء', 'النوع', 'العنصر المستهدف', 'عنوان IP', 'ملاحظات'];

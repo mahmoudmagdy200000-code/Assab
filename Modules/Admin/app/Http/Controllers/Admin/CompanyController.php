@@ -419,23 +419,44 @@ class CompanyController extends AsabController
     public function impersonate(Request $request, AuditService $audit, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $audit, $id) {
+            if (AuditService::isImpersonationToken($request->user()?->currentAccessToken())) {
+                throw new AsabException(
+                    'IMPERSONATION_RESTRICTED',
+                    'Impersonation tokens cannot initiate another impersonation session',
+                    'لا يمكن لرمز الدخول بالنيابة بدء جلسة دخول بالنيابة أخرى',
+                    403,
+                );
+            }
+
             $company = $this->findScopedCompany($id);
+            if ($company->status === 'suspended') {
+                throw new AsabException('COMPANY_SUSPENDED', 'Cannot impersonate a suspended company', 'لا يمكن الدخول بالنيابة لشركة موقوفة', 403);
+            }
+
             $admin = $this->resolveCompanyAdmin($company);
             if (! $admin) {
                 throw new AsabException('NOT_FOUND', 'Company has no admin account', 'لا يوجد حساب مدير لهذه الشركة', 404);
             }
+            if ($admin->status !== 'active') {
+                throw new AsabException('USER_INACTIVE', 'Target admin account is not active', 'حساب المدير المستهدف غير نشط', 403);
+            }
 
+            $impersonator = $request->user();
             $expiresAt = now()->addMinutes(30);
-            $token = $admin->createToken('impersonation', ['*'], $expiresAt)->plainTextToken;
+            $token = $admin->createToken(
+                'impersonation',
+                ['impersonation', 'impersonator:'.$impersonator->id],
+                $expiresAt,
+            )->plainTextToken;
 
             $audit->record(
                 'impersonate',
-                $request->user(),
+                $impersonator,
                 'company',
                 $company->id,
                 'Admin impersonated company-admin '.$admin->email,
                 [],
-                ['targetUserId' => $admin->id],
+                ['targetUserId' => $admin->id, 'impersonatorUserId' => $impersonator->id],
                 $request,
             );
 

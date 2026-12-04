@@ -22,11 +22,25 @@ class AuditMutations
         if (in_array($request->method(), ['POST', 'PATCH', 'PUT', 'DELETE'], true)
             && $response->getStatusCode() < 300
             && $request->user()) {
+            $entityId = $request->route()?->parameter('id')
+                ?? $request->route()?->parameter('userId')
+                ?? $request->route()?->parameter('branchId')
+                ?? $request->route()?->parameter('companyId')
+                ?? $request->route()?->parameter('snapshotId');
+
+            $safeInput = $request->except([
+                'password', 'password_confirmation', 'currentPassword', 'newPassword',
+                'secret', 'token', 'key', 'apiKey', 'authorization', 'code', 'recoveryCode',
+            ]);
+            $after = is_array($safeInput) && $safeInput !== [] ? ['inputKeys' => array_keys($safeInput)] : [];
+
             $this->audit->record(
                 action: strtolower($request->method()).'.'.$this->entityFromPath($request->path()),
                 actor: $request->user(),
                 entityType: $this->entityFromPath($request->path()),
+                entityId: $entityId !== null ? (string) $entityId : null,
                 description: $request->method().' '.$request->path(),
+                after: $after,
                 request: $request,
             );
         }

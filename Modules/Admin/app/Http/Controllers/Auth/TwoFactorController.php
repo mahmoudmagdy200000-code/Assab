@@ -5,6 +5,7 @@ namespace Modules\Admin\Http\Controllers\Auth;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Services\AuditService;
 use Modules\Admin\Services\TwoFactorService;
 
 /**
@@ -19,6 +20,7 @@ class TwoFactorController extends AsabController
     public function setup(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            AuditService::denyIfImpersonating($request);
             $data = $request->validate(['method' => 'required|in:totp,sms']);
 
             return $this->ok($this->twoFactor->setup($request->user(), $data['method']));
@@ -29,6 +31,7 @@ class TwoFactorController extends AsabController
     public function verify(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            AuditService::denyIfImpersonating($request);
             $data = $request->validate(['code' => 'required|string']);
 
             return $this->ok($this->twoFactor->confirm($request->user(), $data['code']));
@@ -39,6 +42,7 @@ class TwoFactorController extends AsabController
     public function disable(Request $request): JsonResponse
     {
         return $this->run(function () use ($request) {
+            AuditService::denyIfImpersonating($request);
             $data = $request->validate(['code' => 'required|string']);
             $this->twoFactor->disable($request->user(), $data['code']);
 
