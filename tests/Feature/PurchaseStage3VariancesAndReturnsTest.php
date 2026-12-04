@@ -326,17 +326,17 @@ class PurchaseStage3VariancesAndReturnsTest extends TestCase
 
         $receipt = GoodsReceipt::where('purchase_order_id', $order->id)->firstOrFail();
 
-        // Excess approval fails closed with 403 APPROVAL_ROLE_PENDING
+        // Excess approval fails closed with 403 PURCHASE_VARIANCE_FORBIDDEN
         $responseExcess = $this->actingAs($this->procurementUser, 'sanctum')
             ->postJson("/api/v1/procurement/receiving/{$receipt->id}/excess-approvals");
         $responseExcess->assertStatus(403);
-        $this->assertEquals('APPROVAL_ROLE_PENDING', $responseExcess->json('error.code'));
+        $this->assertEquals('PURCHASE_VARIANCE_FORBIDDEN', $responseExcess->json('error.code'));
 
         // Price rejection also fails closed
         $responsePrice = $this->actingAs($this->procurementUser, 'sanctum')
             ->postJson("/api/v1/procurement/receiving/{$receipt->id}/price-rejections", ['reason' => 'test']);
         $responsePrice->assertStatus(403);
-        $this->assertEquals('APPROVAL_ROLE_PENDING', $responsePrice->json('error.code'));
+        $this->assertEquals('PURCHASE_VARIANCE_FORBIDDEN', $responsePrice->json('error.code'));
     }
 
     /**

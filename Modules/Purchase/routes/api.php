@@ -1,10 +1,13 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use Modules\Admin\Http\Controllers\Procurement\ReceiptPriceApprovalController;
 use Modules\Purchase\Http\Controllers\GoodsReceivingController;
 use Modules\Purchase\Http\Controllers\NewOrderController;
 use Modules\Purchase\Http\Controllers\PendingOrderController;
+use Modules\Purchase\Http\Controllers\PurchaseDecisionInboxController;
 use Modules\Purchase\Http\Controllers\PurchaseHistoryController;
+use Modules\Purchase\Http\Controllers\PurchaseReturnDecisionController;
 use Modules\Purchase\Http\Controllers\ReturnManagementController;
 use Modules\Purchase\Http\Controllers\SupplierController;
 use Modules\Purchase\Http\Controllers\SupplierInfoController;
@@ -19,6 +22,8 @@ use Modules\Purchase\Http\Controllers\SupplierInfoController;
 */
 
 Route::middleware(['auth:sanctum', 'log.throttle'])->prefix('v1/purchase')->group(function () {
+    Route::get('direct-decisions', [PurchaseDecisionInboxController::class, 'index']);
+
 
     /*
     |--------------------------------------------------------------------------
@@ -174,6 +179,16 @@ Route::middleware(['auth:sanctum', 'log.throttle'])->prefix('v1/purchase')->grou
         Route::post('/orders/{orderId}/receive-internal-transfer', [GoodsReceivingController::class, 'receiveInternalTransfer'])->middleware('purchase.chain.receiving_asab')->name('purchase.receiving.receive-internal-transfer');
         Route::post('/orders/{orderId}/close-transfer-variance', [GoodsReceivingController::class, 'closeTransferVariance'])->middleware(['purchase.actor:receiving_asab', 'purchase.replay.auth'])->name('purchase.receiving.close-transfer-variance');
 
+        // The decision services enforce their own live company, branch, role and per-line checks.
+        Route::prefix('{receipt}/decisions')->controller(ReceiptPriceApprovalController::class)->group(function () {
+            Route::get('excess', 'reviewExcess');
+            Route::post('excess/approve', 'approveExcess');
+            Route::post('excess/reject', 'rejectExcess');
+            Route::get('price', 'review');
+            Route::post('price/approve', 'approve');
+            Route::post('price/reject', 'reject');
+        });
+
         // Receipt management
         Route::get('/{id}', [GoodsReceivingController::class, 'show'])->middleware('purchase.chain.branch')->name('purchase.receiving.show');
         Route::get('/{id}/summary', [GoodsReceivingController::class, 'getReceiptSummary'])->middleware('purchase.chain.branch')->name('purchase.receiving.summary');
@@ -228,6 +243,10 @@ Route::middleware(['auth:sanctum', 'log.throttle'])->prefix('v1/purchase')->grou
         Route::get('/{id}/supplier-info', [SupplierInfoController::class, 'byReturn'])->middleware('purchase.chain.branch')->name('purchase.returns.supplier-info');
         Route::put('/{id}', [ReturnManagementController::class, 'update'])->middleware('purchase.chain.branch')->name('purchase.returns.update');
         Route::get('/{id}/timeline', [ReturnManagementController::class, 'timeline'])->middleware('purchase.chain.return_view')->name('purchase.returns.timeline');
+
+        Route::get('/{return}/refund-decision', [PurchaseReturnDecisionController::class, 'review']);
+        Route::post('/{return}/refund-decision/evidence', [PurchaseReturnDecisionController::class, 'evidence']);
+        Route::post('/{return}/refund-decision/approve', [PurchaseReturnDecisionController::class, 'approve']);
 
         // Actions
         Route::post('/{id}/submit', [ReturnManagementController::class, 'submit'])->middleware('purchase.chain.branch')->name('purchase.returns.submit');

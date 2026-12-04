@@ -65,6 +65,10 @@ class StartReceivingRequest extends FormRequest
             'invoice_data.amount_before_tax' => ['nullable', 'numeric', 'min:0'],
             'invoice_data.tax_amount' => ['nullable', 'numeric', 'min:0'],
             'invoice_data.vat_amount' => ['nullable', 'numeric', 'min:0'],
+            'invoice_data.invoice_lines' => ['sometimes', 'array', 'min:1'],
+            'invoice_data.invoice_lines.*' => ['required', 'array:purchase_order_item_id,unit_price'],
+            'invoice_data.invoice_lines.*.purchase_order_item_id' => ['required', 'uuid', 'distinct'],
+            'invoice_data.invoice_lines.*.unit_price' => ['required', 'numeric', 'min:0', 'max:9999999999', 'decimal:0,6'],
             'invoice_data.total_amount' => ['nullable', 'numeric', 'min:0'],
 
             // Delivery note data (optional if document_type is delivery_note)

@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Str;
+use Modules\Purchase\Services\CalculationService;
 
 class PurchaseInvoice extends Model
 {
@@ -159,14 +160,15 @@ class PurchaseInvoice extends Model
 
     public function calculateAmounts(): void
     {
-        $taxAmount = $this->amount_before_tax * ($this->tax_rate / 100);
-        $totalAmount = $this->amount_before_tax + $taxAmount;
-        $finalAmount = $totalAmount - ($this->deduction_amount ?? 0);
+        $amounts = app(CalculationService::class)->calculateTotalWithVAT(
+            $this->amount_before_tax,
+            (float) $this->tax_rate,
+        );
 
         $this->update([
-            'tax_amount' => round($taxAmount, 2),
-            'total_amount' => round($totalAmount, 2),
-            'final_amount' => round($finalAmount, 2),
+            'tax_amount' => $amounts['vat_amount'],
+            'total_amount' => $amounts['total_amount'],
+            'final_amount' => round($amounts['total_amount'] - ($this->deduction_amount ?? 0), 2),
         ]);
     }
 
@@ -200,9 +202,8 @@ class PurchaseInvoice extends Model
             'deduction_amount' => $newTotal,
             'deduction_reason' => $reason,
             'deduction_details' => $history,
+            'final_amount' => round($invoiceTotal - $newTotal, 2),
         ]);
-
-        $this->calculateAmounts();
     }
 
     public function markAsPaid(): void

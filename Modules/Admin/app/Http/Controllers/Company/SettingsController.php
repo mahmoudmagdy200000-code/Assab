@@ -4,10 +4,12 @@ namespace Modules\Admin\Http\Controllers\Company;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\CompanyPreferences;
 use Modules\Admin\Models\CompanySettings;
+use Modules\Purchase\Services\PurchaseTolerancePolicy;
 
 /**
  * Company settings & preferences (COMPANY_DASHBOARD_API_SPEC.md §5.1.7).
@@ -52,6 +54,9 @@ class SettingsController extends AsabController
                 'defaultTimezone' => 'sometimes|string|max:64', 'defaultLanguage' => 'sometimes|string|size:2',
                 'vatPercentage' => 'sometimes|integer|min:0|max:100', 'fiscalYearStart' => 'sometimes|string|max:8',
                 'brandColor' => 'sometimes|nullable|string|max:16',
+                'purchaseTolerance' => 'sometimes|array:percentageBasisPoints,capHalalas|min:2',
+                'purchaseTolerance.percentageBasisPoints' => 'required_with:purchaseTolerance|integer|min:0|max:10000',
+                'purchaseTolerance.capHalalas' => 'required_with:purchaseTolerance|integer|min:0|max:999999999999',
             ]);
 
             // Doc alias `name` -> legal_name + display_name (fall back to the old camelCase keys).
@@ -85,10 +90,17 @@ class SettingsController extends AsabController
                 $attrs['primary_city'] = $city;
             }
 
-            $s = CompanySettings::firstOrCreate(['company_id' => $request->user()->company_id], ['legal_name' => $name ?? '']);
-            $s->update($attrs);
+            $s = DB::transaction(function () use ($request, $data, $name, $attrs) {
+                if (isset($data['purchaseTolerance'])) {
+                    app(PurchaseTolerancePolicy::class)->update($request->user(), $data['purchaseTolerance']);
+                }
+                $settings = CompanySettings::firstOrCreate(['company_id' => $request->user()->company_id], ['legal_name' => $name ?? '']);
+                $settings->update($attrs);
 
-            return $this->ok($this->present($s->fresh()));
+                return $settings->fresh();
+            });
+
+            return $this->ok($this->present($s));
         });
     }
 
@@ -144,6 +156,7 @@ class SettingsController extends AsabController
     {
         return [
             'companyId' => $s->company_id,
+            'purchaseTolerance' => app(PurchaseTolerancePolicy::class)->settings($s->company_id),
             // Doc field names (superset) — mirror the persisted columns.
             'name' => $s->legal_name, 'city' => $s->primary_city,
             'legalName' => $s->legal_name, 'displayName' => $s->display_name,

@@ -7,18 +7,25 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Modules\Admin\Models\ApprovalStep;
 use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabIdentityMap;
+use Modules\Admin\Models\AsabNotification;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Operation;
+use Modules\Admin\Services\ErpBatchService;
 use Modules\Admin\Services\InventoryReconciliationService;
+use Modules\Admin\Services\PurchaseOrderBridgeService;
 use Modules\Admin\Services\MonthlyWeightedCostService;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\Inventory\Models\InventoryMonthlyCost;
 use Modules\Inventory\Models\InventoryStockMovement;
+use Modules\Purchase\Enums\InspectionQuality;
 use Modules\Purchase\Enums\OrderStatus;
+use Modules\Purchase\Enums\ReturnRequiredAction;
+use Modules\Purchase\Enums\ReturnStatus;
 use Modules\Purchase\Enums\OrderType;
 use Modules\Purchase\Models\BranchInventory;
 use Modules\Purchase\Models\BranchItem;
@@ -27,6 +34,9 @@ use Modules\Purchase\Models\Item;
 use Modules\Purchase\Models\PurchaseOrder;
 use Modules\Purchase\Models\PurchaseOrderItem;
 use Modules\Purchase\Models\PurchaseVariance;
+use Modules\Purchase\Services\PurchaseDecisionReminders;
+use Modules\Purchase\Services\PurchaseTolerancePolicy;
+use Modules\Purchase\Services\ReturnManagementService;
 use Modules\Supplier\Models\Supplier;
 use Tests\TestCase;
 
@@ -197,11 +207,11 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         return Operation::withoutGlobalScopes()->findOrFail($res->json('id'));
     }
 
-    private function assertValue(GoodsReceipt $receipt, int $value, int $pending): void
+    private function assertValue(GoodsReceipt $receipt, int $value, int $pending, float $quantity = 10): void
     {
         $movements = InventoryStockMovement::where('source_type', 'goods_receipt')->where('source_id', $receipt->id)->get();
         $this->assertSame($value, (int) $movements->sum('total_cost_halalas'));
-        $this->assertEquals(10, $movements->sum('qty_delta'));
+        $this->assertEquals($quantity, $movements->sum('qty_delta'));
         $this->assertSame($pending, (int) $receipt->fresh()->pending_cost_delta_halalas);
     }
 
@@ -321,7 +331,7 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         $this->assertValue($receipt,35000,0);
     }
 
-    public function test_price_reserved_excess_stays_reserved_and_direct_supplier_stays_closed(): void
+    public function test_price_reserved_excess_stays_reserved_and_procurement_cannot_decide_for_direct_supplier(): void
     {
         $receipt=$this->receipt(13); $actor=$this->procurement();
         $this->assertValue($receipt,30000,15500);
@@ -332,11 +342,309 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         $this->assertEquals(10,BranchInventory::where('branch_id',$this->branch->id)->where('item_id',$this->itemA->id)->value('available_quantity'));
         $direct=$this->receipt(10,OrderType::DIRECT_SUPPLIER);
         $this->actingAs($actor,'sanctum')->getJson("/api/v1/procurement/receiving/{$direct->id}/price-review")
-            ->assertForbidden()->assertJsonPath('error.code','APPROVAL_ROLE_PENDING');
+            ->assertForbidden()->assertJsonPath('error.code','PURCHASE_VARIANCE_FORBIDDEN');
         $this->actingAs($actor,'sanctum')->postJson("/api/v1/procurement/receiving/{$direct->id}/price-approvals",[
             'context_hash'=>str_repeat('0',64),'receipt_item_ids'=>[$direct->items()->first()->id], 'reason'=>'Forbidden',
         ])->assertForbidden();
         $this->assertValue($direct,30000,5000);
+    }
+
+    public function test_direct_price_approval_uses_pretax_line_threshold_and_immutable_supplier_evidence(): void
+    {
+        $branchManager = $this->directActor('branch-manager');
+        $owner = $this->directActor('brand-owner');
+        $brandManager = $this->directActor('brand-manager');
+        foreach ([
+            ['1000.00', '1049.99', 4999, 5000, $branchManager, 0],
+            ['1000.00', '1050.00', 5000, 5000, $branchManager, 15],
+            ['1000.00', '1050.01', 5001, 5000, $owner, 15],
+            ['3000.00', '3100.00', 10000, 10000, $branchManager, 15],
+            ['3000.00', '3100.01', 10001, 10000, $brandManager, 0],
+        ] as [$original, $updated, $variance, $limit, $actor, $taxRate]) {
+            [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 1, 'price' => $original]]);
+            $receipt = $this->directReceive($order, $source, 1);
+            $this->invoice($receipt, (float) $updated);
+            $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/price";
+            $review = $this->actingAs($branchManager, 'sanctum')->getJson($url)->assertOk()->json();
+            $line = $receipt->items()->firstOrFail();
+            $this->postJson($url.'/approve', [
+                'context_hash' => $review['context_hash'], 'receipt_item_ids' => [$line->id], 'reason' => 'Review aggregate',
+            ])->assertConflict()->assertJsonPath('error.code', 'PURCHASE_LINE_EVIDENCE_REQUIRED');
+
+            $this->directInvoice($receipt, $source, $updated, $taxRate);
+            $review = $this->actingAs($actor, 'sanctum')->getJson($url)->assertOk()->json();
+            $this->assertSame($variance, $review['lines'][0]['assessment']['variance_halalas']);
+            $this->assertSame($limit, $review['lines'][0]['assessment']['limit_halalas']);
+            $payload = ['context_hash' => $review['context_hash'], 'receipt_item_ids' => [$line->id], 'reason' => 'Verified supplier invoice'];
+            $wrongRole = $actor->id === $branchManager->id ? $owner : $branchManager;
+            $this->actingAs($wrongRole, 'sanctum')->postJson($url.'/approve', $payload)->assertForbidden();
+            $operation = $this->actingAs($actor, 'sanctum')->postJson($url.'/approve', $payload)->assertOk()->json();
+            $this->assertSame($variance, $operation['payload']['decisions'][$line->id]['variance_halalas']);
+            $this->postJson($url.'/approve', $payload)->assertOk()->assertJsonPath('id', $operation['id']);
+            $this->assertValue($receipt, (int) round((float) $updated * 100), 0, 1);
+        }
+    }
+
+    public function test_direct_excess_is_reserved_until_scoped_owner_decides_combined_price_and_quantity(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 10, 'price' => 100]]);
+        $receipt = $this->directReceive($order, $source, 10.4);
+        $line = $receipt->items()->firstOrFail();
+        $branchManager = $this->directActor('branch-manager');
+        $owner = $this->directActor('brand-owner');
+        $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/excess";
+        $prior = $this->actingAs($branchManager, 'sanctum')->getJson($url)->assertOk()->json();
+        $this->assertSame(4000, $prior['lines'][$line->id]['variance_halalas']);
+        $this->directInvoice($receipt, $source, '101.00');
+        $review = $this->actingAs($branchManager, 'sanctum')->getJson($url)->assertOk()->json();
+        $this->assertSame(5040, $review['lines'][$line->id]['variance_halalas']);
+        $payload = ['context_hash' => $review['context_hash'], 'receipt_item_ids' => [$line->id], 'reason' => 'Verified extra quantity'];
+        $this->postJson($url.'/approve', array_replace($payload, ['context_hash' => $prior['context_hash']]))
+            ->assertConflict()->assertJsonPath('error.code', 'STALE_EXCESS_REVIEW');
+        $this->postJson($url.'/approve', $payload)->assertForbidden();
+
+        $this->assertEquals(0.4, $line->fresh()->quantity_excess_reserved);
+        $this->assertEquals(10, BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $this->itemA->id)->value('available_quantity'));
+        $this->actingAs($owner, 'sanctum')->postJson($url.'/approve', $payload)->assertOk();
+        $this->postJson($url.'/approve', $payload)->assertOk();
+        $this->assertEquals(0, $line->fresh()->quantity_excess_reserved);
+        $this->assertSame(1, InventoryStockMovement::where('idempotency_key', 'excess_release:'.$line->id)->count());
+        $this->assertEquals(10.4, BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $this->itemA->id)->value('available_quantity'));
+    }
+
+    public function test_direct_tolerance_configuration_is_company_local_and_revisioned(): void
+    {
+        $admin = $this->directActor('company-admin');
+        $payload = ['purchaseTolerance' => ['percentageBasisPoints' => 375, 'capHalalas' => 1500]];
+        $url = '/api/v1/company/me/settings';
+        $this->actingAs($this->directActor('branch-manager'), 'sanctum')->patchJson($url, $payload)->assertForbidden();
+        $this->actingAs($admin, 'sanctum')->patchJson($url, $payload)->assertOk()
+            ->assertJsonPath('purchaseTolerance.revision', 1)
+            ->assertJsonPath('purchaseTolerance.percentageBasisPoints', 375)
+            ->assertJsonPath('purchaseTolerance.capHalalas', 1500);
+        $other = AsabCompany::create(['name' => 'Other DEC company', 'plan' => 'Basic', 'status' => 'active']);
+        $this->assertSame(10000, app(PurchaseTolerancePolicy::class)->settings($other->id)['capHalalas']);
+    }
+
+    public function test_direct_invoice_vat_rounds_aggregate_actual_supplier_lines_once(): void
+    {
+        [$order, $lines] = $this->createOrderWithItems(array_map(
+            fn (Item $item) => ['item' => $item, 'qty' => 1, 'price' => '0.05'],
+            [$this->itemA, $this->itemB, $this->itemUnlisted],
+        ));
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/orders/{$order->id}/start", [
+            'items' => array_map(fn (PurchaseOrderItem $line) => [
+                'item_id' => $line->id, 'quantity_received' => 1, 'quality' => 'normal',
+            ], $lines),
+            'document_type' => 'invoice',
+            'invoice_data' => [
+                'invoice_number' => 'DIRECT-TAX-'.$order->id,
+                'invoice_date' => today()->toDateString(),
+                'invoice_lines' => array_map(fn (PurchaseOrderItem $line) => [
+                    'purchase_order_item_id' => $line->id, 'unit_price' => '0.05',
+                ], $lines),
+                'tax_rate' => 15,
+            ],
+        ])->assertCreated();
+        $invoice = GoodsReceipt::where('purchase_order_id', $order->id)->firstOrFail()->invoice;
+        $this->assertSame('0.15', $invoice->amount_before_tax);
+        $this->assertSame('0.02', $invoice->tax_amount);
+        $this->assertSame('0.17', $invoice->total_amount);
+    }
+
+    public function test_direct_shortage_uses_actual_invoice_and_requires_accountant_then_head_for_erp(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 4, 'price' => 45]]);
+        $operation = app(PurchaseOrderBridgeService::class)->sync($order);
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/orders/{$order->id}/start", [
+            'items' => [['item_id' => $source->id, 'quantity_received' => 3, 'quality' => 'normal']],
+            'document_type' => 'invoice',
+            'invoice_data' => [
+                'invoice_number' => 'DIRECT-SHORT-'.$order->id,
+                'invoice_date' => today()->toDateString(),
+                'invoice_lines' => [['purchase_order_item_id' => $source->id, 'unit_price' => '45.00']],
+                'tax_rate' => 0,
+            ],
+            'variance' => ['action' => 'accept'],
+        ])->assertCreated();
+        $receipt = GoodsReceipt::where('purchase_order_id', $order->id)->firstOrFail();
+        $this->assertSame('135.00', $receipt->invoice->amount_before_tax);
+        $this->assertSame('135.00', $receipt->invoice->final_amount);
+        $head = $this->directActor('head');
+        $url = '/api/v1/operations/'.$operation->id;
+        $this->actingAs($head, 'sanctum')->postJson($url.'/final-approve')->assertConflict();
+        $this->postJson($url.'/approve')->assertForbidden();
+        $this->actingAs($this->accountant, 'sanctum')->postJson($url.'/approve')->assertOk();
+        $selector = ['operationIds' => [$operation->id]];
+        $this->assertFalse(app(ErpBatchService::class)->eligible($selector)->exists());
+        $this->actingAs($head, 'sanctum')->postJson($url.'/final-approve')->assertOk();
+        $this->assertTrue(app(ErpBatchService::class)->eligible($selector)->exists());
+        $this->assertSame(13500, $operation->fresh()->amount);
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/invoice", [
+            'invoice_number' => $receipt->invoice->invoice_number, 'invoice_date' => today()->toDateString(),
+            'amount_before_tax' => 170, 'tax_rate' => 0,
+        ])->assertConflict()->assertJsonPath('error.code', 'PURCHASE_FINANCIAL_REVIEW_LOCKED');
+    }
+
+    public function test_direct_purchase_split_and_mobile_mapping_are_scoped_and_notify_without_approving(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 10, 'price' => 100]]);
+        $first = $this->directReceive($order, $source, 6);
+        $this->directInvoice($first, $source, '105.00');
+        $manager = $this->directActor('branch-manager');
+        AsabIdentityMap::create([
+            'company_id' => $this->company->id, 'entity_type' => AsabIdentityMap::ENTITY_BRANCH_MANAGER,
+            'dashboard_type' => 'asab_user', 'dashboard_id' => $manager->id,
+            'legacy_type' => AsabIdentityMap::ENTITY_BRANCH_MANAGER, 'legacy_id' => $this->manager->id,
+        ]);
+        $price = "/api/v1/purchase/receiving/{$first->id}/decisions/price";
+        $review = $this->actingAs($this->manager, 'sanctum')->getJson($price)->assertOk()->json();
+        $this->postJson($price.'/approve', ['context_hash' => $review['context_hash'],
+            'receipt_item_ids' => [$first->items()->firstOrFail()->id], 'reason' => 'Supplier first invoice'])->assertOk()
+            ->assertJsonPath('approved_by_id', $manager->id);
+
+        $second = $this->directReceive($order, $source, 4.3);
+        $line = $second->items()->firstOrFail();
+        $owner = $this->directActor('brand-owner');
+        $outOfScope = $this->directActor('brand-manager');
+        $outOfScope->roleAssignments()->update(['brand_ids' => '[]']);
+        $quantity = "/api/v1/purchase/receiving/{$second->id}/decisions/excess";
+        $this->actingAs($outOfScope, 'sanctum')->getJson($quantity)->assertForbidden();
+        $inbox = '/api/v1/purchase/direct-decisions?kind=receipts';
+        $this->getJson($inbox)->assertOk()->assertJsonCount(0, 'rows');
+        $this->actingAs($owner, 'sanctum')->getJson($inbox)->assertOk()->assertJsonFragment(['id' => $second->id]);
+        $review = $this->actingAs($manager, 'sanctum')->getJson($quantity)->assertOk()->json();
+        $this->assertSame(6000, $review['lines'][$line->id]['variance_halalas']);
+        $this->postJson($quantity.'/approve', ['context_hash' => $review['context_hash'],
+            'receipt_item_ids' => [$line->id], 'reason' => 'Split evidence'])->assertForbidden();
+
+        $second->timestamps = false;
+        $second->forceFill(['updated_at' => now()->subDays(2)])->save();
+        $reminders = app(PurchaseDecisionReminders::class);
+        $this->assertSame(1, $reminders->generate($this->company->id));
+        $this->assertSame(0, $reminders->generate($this->company->id));
+        $this->assertSame($owner->id, AsabNotification::where('type', 'purchase.variance_pending')->where('ref_id', $second->id)->sole()->user_id);
+        $this->assertEquals(0.3, $line->fresh()->quantity_excess_reserved);
+        $this->assertFalse(InventoryStockMovement::where('idempotency_key', 'excess_release:'.$line->id)->exists());
+    }
+
+    public function test_direct_refund_and_credit_use_cumulative_line_limit_and_erp_waits_for_head(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 10, 'price' => 100]]);
+        $this->directReceive($order, $source, 10);
+        $manager = $this->directActor('branch-manager');
+        $head = $this->directActor('head');
+        $owner = $this->directActor('brand-owner');
+        $returns = app(ReturnManagementService::class);
+        foreach ([
+            [ReturnRequiredAction::CASH_REFUND, 15000, 5000, $manager],
+            [ReturnRequiredAction::CREDIT_FUTURE_ORDER, 10001, 5001, $owner],
+        ] as [$action, $credit, $cumulativeDifference, $decisionActor]) {
+            $return = $returns->createReturn($order, [
+                'created_by' => $this->manager->id, 'required_action' => $action->value,
+                'items' => [['purchase_order_item_id' => $source->id, 'return_quantity' => 1,
+                    'quality_reason' => InspectionQuality::POOR->value]],
+            ]);
+            $return->update(['status' => ReturnStatus::APPROVED]);
+            $line = $return->items()->firstOrFail();
+            $url = "/api/v1/purchase/returns/{$return->id}/refund-decision";
+            $financials = "/api/v1/purchases/returns/{$return->id}";
+            $this->actingAs($this->accountant, 'sanctum')->postJson($financials.'/review')->assertConflict();
+            $review = $this->actingAs($manager, 'sanctum')->postJson($url.'/evidence', [
+                'document_ref' => 'SUPPLIER-CREDIT-'.$return->id,
+                'lines' => [['return_item_id' => $line->id, 'credited_halalas' => $credit]],
+            ])->assertOk()->json();
+            $this->assertSame($cumulativeDifference, $review['lines'][$source->id]['variance_halalas']);
+            $payload = ['context_hash' => $review['context_hash'], 'purchase_order_item_ids' => [$source->id],
+                'reason' => 'Compared supplier document to source line'];
+            $wrongRole = $decisionActor->id === $manager->id ? $owner : $manager;
+            $this->actingAs($wrongRole, 'sanctum')->postJson($url.'/approve', $payload)->assertForbidden();
+            $this->actingAs($decisionActor, 'sanctum')->postJson($url.'/approve', $payload)->assertOk();
+            $this->postJson($url.'/approve', $payload)->assertOk();
+            $movement = InventoryStockMovement::where('idempotency_key', "return_handover:{$return->id}:{$line->id}");
+            $this->assertFalse($movement->exists());
+            $returns->confirmHandover($return->id, $this->manager->id);
+            $returns->confirmHandover($return->id, $this->manager->id);
+            $this->assertSame(1, $movement->count());
+            $this->actingAs($head, 'sanctum')->postJson($financials.'/final-approve')->assertConflict();
+            $this->actingAs($this->accountant, 'sanctum')->postJson($financials.'/review')->assertOk();
+            $operation = Operation::withoutGlobalScopes()->where('source_module', 'purchase_return')->where('source_id', $return->id);
+            $this->assertFalse($operation->exists());
+            $firstFinal = $this->actingAs($head, 'sanctum')->postJson($financials.'/final-approve')->assertOk();
+            $this->postJson($financials.'/final-approve', ['notes' => 'Duplicate approval'])
+                ->assertOk()
+                ->assertJsonPath('approved_by_head_at', $firstFinal->json('approved_by_head_at'));
+            $this->postJson($financials.'/return-for-review')->assertConflict()
+                ->assertJsonPath('error.code', 'PURCHASE_RETURN_EVIDENCE_LOCKED');
+            $creditOperation = $operation->sole();
+            $this->assertSame(-$credit, $creditOperation->amount);
+            $batch = app(ErpBatchService::class)->export(['operationIds' => [$creditOperation->id]], $head)->sole();
+            $this->assertSame(-$credit, $batch->total_amount);
+            $this->assertTrue($creditOperation->fresh()->erp_posted);
+        }
+    }
+
+    public function test_monthly_cost_closure_requires_head_and_approved_inventory_and_replay_preserves_audit(): void
+    {
+        $head = $this->directActor('head');
+        $date = today()->subMonthNoOverflow()->endOfMonth();
+        $data = ['branchId' => $this->branch->id, 'itemId' => $this->itemA->id, 'yearMonth' => $date->format('Y-m')];
+        $url = '/api/v1/accountant/inventory/monthly-costs';
+        $this->actingAs($this->accountant, 'sanctum')->postJson($url.'/recalculate', $data + [
+            'openingQty' => 10, 'openingValueHalalas' => 15000, 'status' => 'APPROVED',
+        ])->assertForbidden();
+        $this->postJson($url.'/approve', $data)->assertForbidden();
+        $this->postJson($url.'/recalculate', $data + [
+            'openingQty' => 10, 'openingValueHalalas' => 15000,
+        ])->assertOk();
+        $this->actingAs($head, 'sanctum')->postJson($url.'/approve', $data)->assertConflict()
+            ->assertJsonPath('error.code', 'APPROVED_INVENTORY_COUNT_REQUIRED');
+        Operation::create([
+            'public_id' => 'DEC53-COUNT', 'company_id' => $this->company->id, 'branch_id' => $this->branch->id,
+            'module_key' => 'inventory', 'source_module' => 'inventory', 'operation_date' => $date,
+            'status' => Operation::STATUS_FINAL, 'amount' => 0, 'payload' => ['items' => [['itemId' => $this->itemA->id, 'actualQty' => 10]]],
+        ]);
+        $first = $this->postJson($url.'/approve', $data)->assertOk()->json();
+        $this->actingAs($this->directActor('head'), 'sanctum')->postJson($url.'/approve', $data)->assertOk()
+            ->assertJsonPath('approved_by_id', $head->id)->assertJsonPath('approved_at', $first['approved_at']);
+        $this->postJson($url.'/recalculate', $data + ['openingQty' => 1, 'openingValueHalalas' => 1])
+            ->assertConflict()->assertJsonPath('error.code', 'COST_PERIOD_CLOSED');
+    }
+
+    private function directActor(string $role): AsabUser
+    {
+        $actor = AsabUser::create([
+            'company_id' => $this->company->id, 'name' => $role, 'branch_id' => $this->branch->id,
+            'email' => uniqid().'@direct.test', 'password' => 'secret123', 'status' => 'active',
+        ]);
+        $assignment = match ($role) {
+            'branch-manager' => ['scope' => 'branch', 'branch_ids' => [$this->branch->id]],
+            'brand-owner', 'brand-manager' => ['scope' => 'brand', 'brand_ids' => [$this->branch->asab_brand_id]],
+            default => ['scope' => 'all'],
+        };
+        AsabUserRole::create(['user_id' => $actor->id, 'role_key' => $role] + $assignment);
+        CompanyUser::create(['company_id' => $actor->company_id, 'user_id' => $actor->id, 'role_key' => $role, 'status' => 'active']);
+
+        return $actor;
+    }
+
+    private function directReceive(PurchaseOrder $order, PurchaseOrderItem $line, float $quantity): GoodsReceipt
+    {
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/orders/{$order->id}/start", [
+            'items' => [['item_id' => $line->id, 'quantity_received' => $quantity, 'quality' => 'normal']],
+            'document_type' => 'delivery_note',
+        ])->assertCreated();
+
+        return GoodsReceipt::where('purchase_order_id', $order->id)->latest('id')->firstOrFail();
+    }
+
+    private function directInvoice(GoodsReceipt $receipt, PurchaseOrderItem $line, string $price, int $taxRate = 15): void
+    {
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/invoice", [
+            'invoice_number' => 'DIRECT-'.$receipt->id, 'invoice_date' => today()->toDateString(),
+            'invoice_lines' => [['purchase_order_item_id' => $line->id, 'unit_price' => $price]],
+            'tax_rate' => $taxRate,
+        ])->assertCreated();
     }
 
     public function test_price_cross_receipt_revoke_copied_provenance_and_restricted_platform_are_denied(): void

@@ -5,6 +5,7 @@ namespace Modules\Supplier\Http\Controllers;
 use App\Http\Controllers\BaseController;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Purchase\Models\ReturnOrder;
 use Modules\Purchase\Transformers\ReturnOrderResource;
 use Modules\Supplier\Http\Requests\Returns\ApproveReturnRequest;
@@ -122,6 +123,8 @@ class ReturnManagementController extends BaseController
                 new ReturnOrderResource($return),
                 'Return processed successfully'
             );
+        } catch (AsabException $e) {
+            return response()->json(['error' => ['code' => $e->errorCode, 'message' => $e->getMessage(), 'messageAr' => $e->messageAr]], $e->status);
         } catch (\Exception $e) {
             return $this->handleException($e, 'processing return');
         }

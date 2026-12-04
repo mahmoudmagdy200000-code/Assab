@@ -5,7 +5,9 @@ namespace Modules\Admin\Http\Controllers\Accountant;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\ConsumptionImportService;
 use Modules\Admin\Services\MonthlyWeightedCostService;
 use Modules\Admin\Services\WasteKpiService;
@@ -110,7 +112,7 @@ class ConsumptionImportController extends AsabController
             $data = $request->validate([
                 'branchId' => ['required', 'string'],
                 'itemId' => ['required', 'string'],
-                'yearMonth' => ['required', 'regex:/^\d{4}-\d{2}$/'],
+                'yearMonth' => ['required', 'date_format:Y-m'],
                 'openingQty' => ['required', 'numeric', 'min:0'],
                 'openingValueHalalas' => ['required', 'integer', 'min:0'],
                 'purchasesQty' => ['nullable', 'numeric', 'min:0'],
@@ -124,20 +126,28 @@ class ConsumptionImportController extends AsabController
             $actor = $request->user();
             $companyId = (string) ($actor->company_id ?: AsabTenant::currentCompanyId());
 
-            $cost = $this->monthlyCosts->recalculate(
-                $companyId,
-                $data['branchId'],
-                $data['itemId'],
-                $data['yearMonth'],
-                (float) $data['openingQty'],
-                (int) $data['openingValueHalalas'],
-                (float) ($data['purchasesQty'] ?? 0),
-                (int) ($data['purchasesValueHalalas'] ?? 0),
-                (float) ($data['transfersInQty'] ?? 0),
-                (int) ($data['transfersInValueHalalas'] ?? 0),
-                (string) ($data['status'] ?? 'PROVISIONAL'),
-                ($data['status'] ?? null) === 'APPROVED' ? (string) $actor->id : null,
-            );
+            if (($data['status'] ?? null) === 'APPROVED') {
+                $this->assertCanCloseMonthlyCost($request, $companyId, $data);
+            }
+
+            try {
+                $cost = $this->monthlyCosts->recalculate(
+                    $companyId,
+                    $data['branchId'],
+                    $data['itemId'],
+                    $data['yearMonth'],
+                    (float) $data['openingQty'],
+                    (int) $data['openingValueHalalas'],
+                    (float) ($data['purchasesQty'] ?? 0),
+                    (int) ($data['purchasesValueHalalas'] ?? 0),
+                    (float) ($data['transfersInQty'] ?? 0),
+                    (int) ($data['transfersInValueHalalas'] ?? 0),
+                    (string) ($data['status'] ?? 'PROVISIONAL'),
+                    ($data['status'] ?? null) === 'APPROVED' ? (string) $actor->id : null,
+                );
+            } catch (\DomainException) {
+                throw new AsabException('COST_PERIOD_CLOSED', 'The approved inventory cost period cannot be reopened or changed.', status: 409);
+            }
 
             return $this->ok($cost->toArray());
         });
@@ -149,12 +159,14 @@ class ConsumptionImportController extends AsabController
             $data = $request->validate([
                 'branchId' => ['required', 'string'],
                 'itemId' => ['required', 'string'],
-                'yearMonth' => ['required', 'regex:/^\d{4}-\d{2}$/'],
+                'yearMonth' => ['required', 'date_format:Y-m'],
             ]);
 
             $this->assertBranchAssigned($data['branchId']);
             $actor = $request->user();
             $companyId = (string) ($actor->company_id ?: AsabTenant::currentCompanyId());
+
+            $this->assertCanCloseMonthlyCost($request, $companyId, $data);
 
             $cost = $this->monthlyCosts->approve(
                 $companyId,
@@ -166,5 +178,25 @@ class ConsumptionImportController extends AsabController
 
             return $this->ok($cost->toArray());
         });
+    }
+
+    private function assertCanCloseMonthlyCost(Request $request, string $companyId, array $data): void
+    {
+        if (! $request->user()->hasAnyAsabRole(['head'])) {
+            throw new AsabException('HEAD_ACCOUNTANT_REQUIRED', 'Only the head accountant may close an inventory cost period.', status: 403);
+        }
+
+        $start = Carbon::createFromFormat('!Y-m', $data['yearMonth']);
+        $count = Operation::where('company_id', $companyId)->where('branch_id', $data['branchId'])
+            ->where('module_key', 'inventory')
+            ->whereDate('operation_date', '>=', $start->toDateString())
+            ->whereDate('operation_date', '<=', $start->copy()->endOfMonth()->toDateString())
+            ->latest('operation_date')->latest('created_at')->orderByDesc('id')->first();
+        $itemCounted = collect($count?->payload['items'] ?? [])->contains(fn ($line) =>
+            ($line['itemId'] ?? $line['catalogItemId'] ?? $line['id'] ?? null) === $data['itemId']);
+
+        if (! $count || $count->status !== Operation::STATUS_FINAL || ! $itemCounted) {
+            throw new AsabException('APPROVED_INVENTORY_COUNT_REQUIRED', 'Close the cost period after final approval of the closing count for this item.', status: 409);
+        }
     }
 }

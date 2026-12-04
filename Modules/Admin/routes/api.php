@@ -491,7 +491,7 @@ Route::prefix('v1')->group(function () {
                 Route::post('consumption-imports/preview', [ConsumptionImportController::class, 'preview']);
                 Route::post('consumption-imports/{batchId}/confirm', [ConsumptionImportController::class, 'confirm']);
                 Route::post('inventory/monthly-costs/recalculate', [ConsumptionImportController::class, 'recalculateMonthlyCost']);
-                Route::post('inventory/monthly-costs/approve', [ConsumptionImportController::class, 'approveMonthlyCost']);
+                Route::post('inventory/monthly-costs/approve', [ConsumptionImportController::class, 'approveMonthlyCost'])->middleware('asab.role:head');
                 Route::patch('waste/{entryId}/products/{productIdx}', [WasteController::class, 'classifyProduct']);
                 Route::put('waste/{entryId}/products/{productIdx}/allocations', [WasteController::class, 'allocations']);
                 Route::post('waste/{entryId}/approve', [WasteController::class, 'approve']);
@@ -878,7 +878,7 @@ Route::prefix('v1')->group(function () {
                     Route::post('inventory/branches/{branchId}/confirm', [AccountantCompanyController::class, 'inventoryMarkConfirmed']);
                     Route::post('inventory/branches/{branchId}/flagged-items', [InventoryController::class, 'flagItems']);
                     Route::post('inventory/monthly-costs/recalculate', [ConsumptionImportController::class, 'recalculateMonthlyCost']);
-                    Route::post('inventory/monthly-costs/approve', [ConsumptionImportController::class, 'approveMonthlyCost']);
+                    Route::post('inventory/monthly-costs/approve', [ConsumptionImportController::class, 'approveMonthlyCost'])->middleware('asab.role:head');
                     Route::post('inventory/operations/{id}/correct', [InventoryController::class, 'correct']);
 
                     Route::get('waste/export', [CompanyExportController::class, 'waste']);

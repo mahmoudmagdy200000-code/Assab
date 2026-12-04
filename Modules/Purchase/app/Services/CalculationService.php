@@ -2,6 +2,8 @@
 
 namespace Modules\Purchase\Services;
 
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
 use Carbon\Carbon;
 use Modules\Purchase\Enums\OrderItemStatus;
 
@@ -20,7 +22,7 @@ class CalculationService
     /**
      * Calculate VAT amount
      */
-    public function calculateVAT(float $amount, ?float $rate = null): float
+    public function calculateVAT(float|string|BigDecimal $amount, ?float $rate = null): float
     {
         if ($rate === null) {
             throw new \InvalidArgumentException('VAT rate is required (0% or 15%) and cannot be defaulted.');
@@ -31,22 +33,26 @@ class CalculationService
             throw new \InvalidArgumentException('VAT rate must be 0% or 15%.');
         }
 
-        return round($amount * ($vatRate / 100), 2);
+        return BigDecimal::of($amount)
+            ->multipliedBy((string) $vatRate)
+            ->withPointMovedLeft(2)
+            ->toScale(2, RoundingMode::HALF_UP)
+            ->toFloat();
     }
 
     /**
      * Calculate total with VAT
      */
-    public function calculateTotalWithVAT(float $amount, ?float $rate = null): array
+    public function calculateTotalWithVAT(float|string|BigDecimal $amount, ?float $rate = null): array
     {
+        $netAmount = BigDecimal::of($amount)->toScale(2, RoundingMode::HALF_UP);
         $vatAmount = $this->calculateVAT($amount, $rate);
-        $total = round($amount + $vatAmount, 2);
 
         return [
-            'amount_before_tax' => round($amount, 2),
+            'amount_before_tax' => $netAmount->toFloat(),
             'vat_rate' => (float) $rate,
             'vat_amount' => $vatAmount,
-            'total_amount' => $total,
+            'total_amount' => $netAmount->plus((string) $vatAmount)->toFloat(),
         ];
     }
 

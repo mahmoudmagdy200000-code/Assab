@@ -9,6 +9,7 @@ use Modules\Admin\Models\ApprovalStep;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Support\OperationEnums;
+use Modules\Purchase\Services\DirectPurchaseFinancialReview;
 use Modules\Shift\Services\ShiftReportReviewService;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
@@ -31,6 +32,8 @@ class OperationService
     public function approve(Operation $op, AsabUser $actor, ?string $note = null, ?string $confirmation = null): Operation
     {
         $fresh = DB::transaction(function () use ($op, $actor, $note, $confirmation) {
+            $financialReview = app(DirectPurchaseFinancialReview::class);
+            $directOrder = $financialReview->lockOrder($op);
             // BRC-05: lock the row, THEN validate and write on the locked copy
             // (same pattern as finalApprove) so a stale request cannot act on a
             // state another actor already moved.
@@ -39,7 +42,16 @@ class OperationService
             $this->assertStatus($op, Operation::STATUS_PENDING);
             $this->assertReviewActor($op, $actor, ['accountant']);
 
-            if ($op->module_key === 'purchases') {
+            if ($directOrder) {
+                $financials = $financialReview->snapshot($directOrder, $op, $actor, final: false);
+                $op->update([
+                    'amount' => $financials['payableHalalas'],
+                    'payload' => array_merge($op->payload ?? [], [
+                        'purchaseFinancialReview' => $financials,
+                        'taxAmountHalalas' => $financials['taxHalalas'],
+                    ]),
+                ]);
+            } elseif ($op->module_key === 'purchases') {
                 $docType = $op->payload['documentType'] ?? null;
                 $hasInvoice = ! empty($op->payload['hasInvoice'])
                     || \Modules\Admin\Models\Attachment::where('owner_type', 'operation')
@@ -279,8 +291,16 @@ class OperationService
     public function finalApprove(Operation $op, AsabUser $actor, bool $conditional = false, ?string $conditionalNote = null, array $conditions = []): Operation
     {
         $fresh = DB::transaction(function () use ($op, $actor, $conditional, $conditionalNote, $conditions) {
+            $financialReview = app(DirectPurchaseFinancialReview::class);
+            $directOrder = $financialReview->lockOrder($op);
             $op = $this->lockOperation($op);
             $this->assertFinalApprovalReady($op, $actor);
+            if ($directOrder) {
+                $financials = $financialReview->snapshot($directOrder, $op, $actor, final: true);
+                if (($op->payload['purchaseFinancialReview'] ?? null) != $financials || (int) $op->amount !== $financials['payableHalalas']) {
+                    throw new AsabException('PURCHASE_FINANCIAL_REVIEW_CHANGED', 'The accountant must review the current invoice and receipt evidence.', status: 409);
+                }
+            }
             app(WorkdaySalesSettlement::class)->postOnFinalApproval($op, $actor);
             $op->update([
                 'status' => Operation::STATUS_FINAL,
@@ -728,6 +748,9 @@ class OperationService
 
     private function assertDecisionAuthorized(Operation $op): void
     {
+        if ($op->source_module === 'purchase_price_decision') {
+            throw new AsabException('PURCHASE_PRICE_AUDIT_ONLY', 'Review the purchase financial operation, not the price decision audit record.', status: 409);
+        }
         if ($op->module_key === 'sales' && app(OperationWorkflowClassifier::class)->classify($op) === OperationWorkflowClassifier::UNKNOWN) {
             throw new AsabException('WORKFLOW_SOURCE_REQUIRED', 'Verified workflow source is required', 'يلزم مصدر موثوق لمسار العملية', 409);
         }
