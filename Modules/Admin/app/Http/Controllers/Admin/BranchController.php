@@ -195,6 +195,10 @@ class BranchController extends AsabController
             $restaurant = isset($data['restaurantId'])
                 ? AsabRestaurant::withoutGlobalScope('tenant')->findOrFail($data['restaurantId'])
                 : null;
+            if ($restaurant !== null) {
+                app(\Modules\Admin\Services\HierarchyIntegrityService::class)
+                    ->assertBranchRestaurantLinkAllowed($branch, $restaurant);
+            }
 
             DB::transaction(function () use ($branch, $data, $restaurant) {
                 $branch->update(array_filter([
@@ -223,10 +227,12 @@ class BranchController extends AsabController
         });
     }
 
-    public function destroy(string $id): JsonResponse
+    public function destroy(string $id, \Modules\Admin\Services\HierarchyIntegrityService $hierarchy): JsonResponse
     {
-        return $this->run(function () use ($id) {
-            Branch::findOrFail($id)->delete();
+        return $this->run(function () use ($id, $hierarchy) {
+            $branch = Branch::findOrFail($id);
+            $hierarchy->assertBranchDeletable($branch->id);
+            $branch->delete();
 
             return $this->noContent();
         });
@@ -254,11 +260,26 @@ class BranchController extends AsabController
     public function approveBranchRequest(string $id, NotificationService $notifications): JsonResponse
     {
         return $this->run(function () use ($id, $notifications) {
-            $branch = Branch::where('asab_review_status', 'pending_review')->findOrFail($id);
-            $branch->update(['asab_review_status' => 'approved', 'status' => 'active', 'is_active' => true]);
+            $branch = DB::transaction(function () use ($id) {
+                $branch = Branch::whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($branch->asab_review_status !== 'pending_review') {
+                    throw new AsabException(
+                        'BRANCH_REVIEW_ALREADY_DECIDED',
+                        'Branch request has already been decided',
+                        'تم البت في طلب الفرع مسبقاً',
+                        409,
+                    );
+                }
+                $branch->update(['asab_review_status' => 'approved', 'status' => 'active', 'is_active' => true]);
+                if ($branch->asab_manager_user_id) {
+                    $this->managerSync->sync($branch->asab_manager_user_id, $branch->id);
+                }
+
+                return $branch->fresh();
+            });
             $this->notifyCompany($notifications, $branch, 'branch.approved', 'تمت الموافقة على الفرع', $branch->name);
 
-            return $this->ok($this->present($branch->fresh()) + ['reviewStatus' => 'approved']);
+            return $this->ok($this->present($branch) + ['reviewStatus' => 'approved']);
         });
     }
 
@@ -267,11 +288,28 @@ class BranchController extends AsabController
     {
         return $this->run(function () use ($request, $id, $notifications) {
             $data = $request->validate(['reason' => 'required|string|max:500']);
-            $branch = Branch::where('asab_review_status', 'pending_review')->findOrFail($id);
-            $branch->update(['asab_review_status' => 'rejected', 'asab_review_note' => $data['reason'], 'status' => 'inactive']);
+            $branch = DB::transaction(function () use ($id, $data) {
+                $branch = Branch::whereKey($id)->lockForUpdate()->firstOrFail();
+                if ($branch->asab_review_status !== 'pending_review') {
+                    throw new AsabException(
+                        'BRANCH_REVIEW_ALREADY_DECIDED',
+                        'Branch request has already been decided',
+                        'تم البت في طلب الفرع مسبقاً',
+                        409,
+                    );
+                }
+                $branch->update([
+                    'asab_review_status' => 'rejected',
+                    'asab_review_note' => $data['reason'],
+                    'status' => 'inactive',
+                    'is_active' => false,
+                ]);
+
+                return $branch->fresh();
+            });
             $this->notifyCompany($notifications, $branch, 'branch.rejected', 'تم رفض طلب الفرع', $data['reason']);
 
-            return $this->ok($this->present($branch->fresh()) + ['reviewStatus' => 'rejected', 'reviewNote' => $data['reason']]);
+            return $this->ok($this->present($branch) + ['reviewStatus' => 'rejected', 'reviewNote' => $data['reason']]);
         });
     }
 

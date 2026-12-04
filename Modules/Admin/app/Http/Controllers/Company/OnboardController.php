@@ -53,7 +53,19 @@ class OnboardController extends AsabController
             $plan = Plan::where('code', $data['selectedPlanCode'])->firstOrFail();
 
             $result = DB::transaction(function () use ($companyId, $data, $plan) {
-                $company = AsabCompany::findOrFail($companyId);
+                $company = AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+
+                $alreadySubscribed = CompanySubscription::where('company_id', $companyId)->lockForUpdate()->exists();
+                $alreadyHasBrands = AsabBrand::where('company_id', $companyId)->lockForUpdate()->exists();
+                if ($alreadySubscribed || $alreadyHasBrands) {
+                    throw new AsabException(
+                        'ALREADY_ONBOARDED',
+                        'Company is already onboarded; existing subscription and organization cannot be overwritten',
+                        'الشركة مُهيأة بالفعل؛ لا يمكن تعديل الاشتراك أو الهيكل الحالي',
+                        409,
+                    );
+                }
+
                 $company->update(['name' => $data['legalName'], 'city' => $data['primaryCity'], 'logo' => $data['logoEmoji'] ?? '🏢', 'contact_email' => $data['contactEmail']]);
 
                 CompanySettings::updateOrCreate(['company_id' => $companyId], [

@@ -77,10 +77,12 @@ class RestaurantController extends AsabController
         });
     }
 
-    public function destroy(string $id): JsonResponse
+    public function destroy(string $id, \Modules\Admin\Services\HierarchyIntegrityService $hierarchy): JsonResponse
     {
-        return $this->run(function () use ($id) {
-            AsabRestaurant::findOrFail($id)->delete();
+        return $this->run(function () use ($id, $hierarchy) {
+            $restaurant = AsabRestaurant::findOrFail($id);
+            $hierarchy->assertRestaurantDeletable($restaurant->id);
+            $restaurant->delete();
 
             return $this->noContent();
         });

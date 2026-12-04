@@ -128,10 +128,12 @@ class BrandController extends AsabController
         });
     }
 
-    public function destroy(string $id): JsonResponse
+    public function destroy(string $id, \Modules\Admin\Services\HierarchyIntegrityService $hierarchy): JsonResponse
     {
-        return $this->run(function () use ($id) {
-            AsabBrand::findOrFail($id)->delete();
+        return $this->run(function () use ($id, $hierarchy) {
+            $brand = AsabBrand::findOrFail($id);
+            $hierarchy->assertBrandDeletable($brand->id);
+            $brand->delete();
 
             return $this->noContent();
         });

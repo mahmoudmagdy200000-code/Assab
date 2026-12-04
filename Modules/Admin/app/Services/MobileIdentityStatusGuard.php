@@ -24,11 +24,12 @@ class MobileIdentityStatusGuard
     public function isAccessAllowed(mixed $actor): bool
     {
         if ($actor instanceof Cashier) {
-            return $this->isBranchCompanyActive($actor->branch_id);
+            return $this->isBranchOperational($actor->branch_id)
+                && $this->isBranchCompanyActive($actor->branch_id);
         }
 
         if ($actor instanceof BranchManager) {
-            if (! $this->isBranchCompanyActive($actor->branch_id)) {
+            if (! $this->isBranchOperational($actor->branch_id) || ! $this->isBranchCompanyActive($actor->branch_id)) {
                 return false;
             }
 
@@ -98,6 +99,32 @@ class MobileIdentityStatusGuard
             ->first();
 
         return $membership === null || $membership->status === 'active';
+    }
+
+    private function isBranchOperational(?string $branchId): bool
+    {
+        if (! $branchId) {
+            return true;
+        }
+
+        $branch = Branch::whereKey($branchId)->first(['asab_review_status', 'status', 'is_active']);
+        if (! $branch) {
+            return false;
+        }
+
+        if ($branch->asab_review_status !== null && $branch->asab_review_status !== 'approved') {
+            return false;
+        }
+
+        if ($branch->status !== null && $branch->status !== 'active') {
+            return false;
+        }
+
+        if ($branch->is_active !== null && ! (bool) $branch->is_active) {
+            return false;
+        }
+
+        return true;
     }
 
     private function isBranchCompanyActive(?string $branchId): bool

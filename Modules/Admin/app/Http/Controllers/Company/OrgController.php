@@ -156,24 +156,25 @@ class OrgController extends AsabController
                 'address' => 'sometimes|nullable|string', 'phone' => 'sometimes|nullable|string|max:32', 'targetHalalas' => 'sometimes|integer',
             ]);
             $restaurant = AsabRestaurant::where('company_id', $companyId)->findOrFail($data['restaurantId']);
+            if (! empty($data['managerUserId'])) {
+                $this->assertEligibleBranchManager($companyId, $data['managerUserId']);
+            }
             // Pending branches still consume a quota slot (prevents spamming requests).
             // CMP-4: a tenant-created branch is inactive + pending_review until a
             // platform admin approves it («سيظهر بعد مراجعة الإدارة»).
+            // Do NOT sync/move the manager before System Admin approves the branch.
             $branch = DB::transaction(function () use ($data, $companyId, $restaurant) {
                 $this->limits->lockCompanyForQuota($companyId);
                 $this->limits->assertCanAdd($companyId, 'branches');
 
-                $branch = \Modules\Branch\Models\Branch::create([
+                return \Modules\Branch\Models\Branch::create([
                     'name' => $data['name'], 'location' => $data['address'] ?? $data['city'],
-                    'manager' => $data['managerName'] ?? null, 'status' => 'inactive',
+                    'manager' => $data['managerName'] ?? null, 'status' => 'inactive', 'is_active' => false,
                     'asab_review_status' => 'pending_review',
                     'asab_company_id' => $companyId, 'asab_brand_id' => $restaurant->brand_id, 'asab_restaurant_id' => $restaurant->id,
                     'asab_manager_user_id' => $data['managerUserId'] ?? null,
                     'asab_monthly_target' => $data['targetHalalas'] ?? null,
                 ]);
-                $this->managerSync->sync($data['managerUserId'] ?? null, $branch->id);
-
-                return $branch;
             });
 
             // The brand's raw materials were seeded onto the branches that
@@ -205,9 +206,19 @@ class OrgController extends AsabController
                 'status' => 'sometimes|in:active,inactive', 'address' => 'sometimes|nullable|string', 'city' => 'sometimes|nullable|string|max:80',
                 'targetHalalas' => 'sometimes|integer|min:0',
             ]);
+            if (($data['status'] ?? null) === 'active' && ($branch->asab_review_status ?? 'approved') !== 'approved') {
+                throw new AsabException(
+                    'BRANCH_NOT_APPROVED',
+                    'Pending or rejected branch cannot be activated before System Admin approval',
+                    'لا يمكن تفعيل فرع قيد المراجعة أو مرفوض قبل اعتماد إدارة المنصة',
+                    409,
+                );
+            }
             $attrs = array_filter([
                 'name' => $data['name'] ?? null, 'manager' => $data['manager'] ?? null,
-                'status' => $data['status'] ?? null, 'location' => $data['address'] ?? $data['city'] ?? null,
+                'status' => $data['status'] ?? null,
+                'is_active' => isset($data['status']) ? ($data['status'] === 'active') : null,
+                'location' => $data['address'] ?? $data['city'] ?? null,
                 'asab_monthly_target' => $data['targetHalalas'] ?? null,
             ], fn ($v) => $v !== null);
             $branch->update($attrs);
@@ -217,15 +228,16 @@ class OrgController extends AsabController
         });
     }
 
-    public function destroyBranch(Request $request, string $id): JsonResponse
+    public function destroyBranch(Request $request, string $id, \Modules\Admin\Services\HierarchyIntegrityService $hierarchy): JsonResponse
     {
-        return $this->run(function () use ($request, $id) {
+        return $this->run(function () use ($request, $id, $hierarchy) {
             $branch = $this->branchQuery($request->user()->company_id)->findOrFail($id);
             $open = Operation::where('company_id', $request->user()->company_id)->where('branch_id', $branch->id)
                 ->whereIn('status', [Operation::STATUS_PENDING, Operation::STATUS_APPROVED])->exists();
             if ($open) {
                 throw new AsabException('BRANCH_HAS_OPEN_OPERATIONS', 'Branch has open operations', 'يوجد عمليات مفتوحة للفرع', 409);
             }
+            $hierarchy->assertBranchDeletable($branch->id);
             $branch->delete();
 
             return $this->noContent();
@@ -237,20 +249,24 @@ class OrgController extends AsabController
         return $this->run(function () use ($request, $id) {
             $companyId = $request->user()->company_id;
             $branch = $this->branchQuery($companyId)->findOrFail($id);
+            if (($branch->asab_review_status ?? 'approved') !== 'approved') {
+                throw new AsabException(
+                    'BRANCH_NOT_APPROVED',
+                    'Cannot transfer manager to a pending or rejected branch',
+                    'لا يمكن نقل مدير إلى فرع قيد المراجعة أو مرفوض',
+                    409,
+                );
+            }
             $data = $request->validate(['newManagerUserId' => 'required|string', 'note' => 'sometimes|string|max:255']);
 
-            // Zero-trust: the new manager must be an active member of THIS company.
-            $member = CompanyUser::where('company_id', $companyId)
-                ->where('user_id', $data['newManagerUserId'])->where('status', 'active')->first();
-            if (! $member) {
-                throw new AsabException('INVALID_ROLE_SCOPE', 'Manager must be an active member of this company', 'المدير يجب أن يكون عضواً نشطاً في الشركة', 422);
-            }
-            $newManager = AsabUser::find($data['newManagerUserId']);
+            // Zero-trust: the new manager must be an active branch-manager member of THIS company
+            // identified by user_id (never membership id).
+            [$member, $newManager] = $this->assertEligibleBranchManager($companyId, $data['newManagerUserId']);
 
             DB::transaction(function () use ($branch, $member, $data, $newManager) {
                 $branch->update([
                     'asab_manager_user_id' => $data['newManagerUserId'],
-                    'manager' => $newManager?->name ?? $branch->manager,
+                    'manager' => $newManager->name ?? $branch->manager,
                 ]);
                 // Move the member's home branch and their branch-role data scope so
                 // ResolveTenant resolves the transferred branch for the new manager.
@@ -266,6 +282,29 @@ class OrgController extends AsabController
 
             return $this->ok(['id' => $branch->id, 'managerUserId' => $branch->asab_manager_user_id]);
         });
+    }
+
+    /** @return array{0: CompanyUser, 1: AsabUser} */
+    private function assertEligibleBranchManager(string $companyId, string $userId): array
+    {
+        $member = CompanyUser::where('company_id', $companyId)
+            ->where('user_id', $userId)
+            ->where('status', 'active')
+            ->where('role_key', 'branch')
+            ->first();
+        $user = $member ? AsabUser::whereKey($userId)->where('status', 'active')->first() : null;
+        $hasBranchRole = $user ? AsabUserRole::where('user_id', $userId)->where('role_key', 'branch')->exists() : false;
+
+        if (! $member || ! $user || ! $hasBranchRole || ($user->company_id !== null && $user->company_id !== $companyId)) {
+            throw new AsabException(
+                'INVALID_ROLE_SCOPE',
+                'Manager must be an active branch-manager member of this company',
+                'المدير يجب أن يكون مدير فرع نشطاً في هذه الشركة',
+                422,
+            );
+        }
+
+        return [$member, $user];
     }
 
     private function branchQuery(string $companyId)
