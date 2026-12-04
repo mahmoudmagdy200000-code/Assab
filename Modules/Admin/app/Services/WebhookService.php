@@ -108,6 +108,23 @@ class WebhookService
             $resolution['ip'],
         );
 
+        if (! $this->supportsPinnedResolution() || $resolveEntry === '') {
+            $webhook->forceFill([
+                'last_triggered_at' => now(),
+                'failure_count' => $webhook->failure_count + 1,
+            ])->save();
+
+            return WebhookDelivery::create([
+                'webhook_id' => $webhook->id,
+                'event' => $event,
+                'payload' => $payload,
+                'status_code' => null,
+                'response' => null,
+                'error' => 'Webhook destination IP pinning is unavailable.',
+                'attempted_at' => now(),
+            ]);
+        }
+
         $body = json_encode(['event' => $event, 'data' => $payload], JSON_UNESCAPED_UNICODE);
         $signature = 'sha256='.hash_hmac('sha256', $body, $webhook->secret);
 
@@ -116,10 +133,9 @@ class WebhookService
         $error = null;
 
         try {
-            $curlOptions = [];
-            if (defined('CURLOPT_RESOLVE')) {
-                $curlOptions[CURLOPT_RESOLVE] = [$resolveEntry];
-            }
+            $curlOptions = [
+                CURLOPT_RESOLVE => [$resolveEntry],
+            ];
 
             $response = Http::timeout(5)
                 ->connectTimeout(3)
@@ -157,6 +173,11 @@ class WebhookService
             'error' => $error,
             'attempted_at' => now(),
         ]);
+    }
+
+    protected function supportsPinnedResolution(): bool
+    {
+        return defined('CURLOPT_RESOLVE') && function_exists('curl_init');
     }
 
     private function formatCurlResolveEntry(string $host, int $port, string $ip): string

@@ -388,4 +388,44 @@ class P09ApiKeyAndWebhookSecurityTest extends TestCase
         $this->assertSame('Webhook destination resolves to a prohibited network address.', $blockedDelivery->error);
         $this->assertSame(1, $sentCount);
     }
+
+    public function test_webhook_delivery_fails_closed_when_ip_pinning_is_unavailable(): void
+    {
+        $validator = new OutboundWebhookUrlValidator();
+        $validator->setDnsResolver(fn () => ['93.184.216.34']);
+
+        $service = new class($validator) extends WebhookService
+        {
+            protected function supportsPinnedResolution(): bool
+            {
+                return false;
+            }
+        };
+
+        $created = $service->create(
+            $this->companyA->id,
+            'https://hooks.example.com/events',
+            ['operation.created'],
+            'Fail-closed pinning test',
+            $this->adminA->id,
+        );
+        /** @var Webhook $webhook */
+        $webhook = $created['model'];
+
+        $sentCount = 0;
+        Http::fake(function () use (&$sentCount) {
+            $sentCount++;
+
+            return Http::response('{"ok":true}', 200);
+        });
+
+        $delivery = $service->deliver($webhook, 'operation.created', ['id' => 'op-pin-unavailable']);
+
+        $this->assertSame(0, $sentCount);
+        Http::assertNothingSent();
+        $this->assertNull($delivery->status_code);
+        $this->assertNull($delivery->response);
+        $this->assertSame('Webhook destination IP pinning is unavailable.', $delivery->error);
+        $this->assertSame(1, $webhook->fresh()->failure_count);
+    }
 }

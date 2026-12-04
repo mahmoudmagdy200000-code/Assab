@@ -59,9 +59,13 @@ class SupportController extends AsabController
             if ($cat = $request->query('category')) {
                 $q->where('category', $cat);
             }
-            $page = $q->orderByDesc('created_at')->paginate(min((int) $request->query('pageSize', 20), 100));
+            $pageSize = max(1, min((int) $request->query('pageSize', 20), 100));
+            $page = $q->orderByDesc('created_at')->paginate($pageSize);
 
-            return $this->paginated($page, collect($page->items())->map([$this, 'present'])->all());
+            return $this->paginated(
+                $page,
+                collect($page->items())->map(fn (SupportTicket $t) => $this->present($t))->all()
+            );
         });
     }
 
