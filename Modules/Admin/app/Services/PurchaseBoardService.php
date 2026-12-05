@@ -360,17 +360,26 @@ class PurchaseBoardService
         // Reuse the models already loaded for the aggregate — no second read.
         $ops = $scanned->whereIn('id', $ids)->keyBy('id');
         $received = $this->receiving->receivedByRowForMany($ops->values()->all());
+        $approvedInvoiceLines = $this->receiving->finalApprovedInvoiceLinesForMany($ops->values()->all());
         $attachments = $this->attachmentsFor($ids);
         $history = $this->priceHistory($companyId, $ops->values()->all());
 
-        return $cards->map(function (array $card) use ($ops, $received, $attachments, $history) {
-            $card['invoices'] = array_map(function (array $invoice) use ($ops, $received, $attachments, $history) {
+        return $cards->map(function (array $card) use ($ops, $received, $approvedInvoiceLines, $attachments, $history) {
+            $card['invoices'] = array_map(function (array $invoice) use ($ops, $received, $approvedInvoiceLines, $attachments, $history) {
                 $op = $ops->get($invoice['id']);
                 if ($op === null) {
                     return $invoice;
                 }
 
                 $lines = $this->presenter->lines($op, $received[$op->id] ?? null);
+                foreach ($lines as &$line) {
+                    $approved = $approvedInvoiceLines[$op->id][$line['rowId']] ?? null;
+                    if ($approved !== null) {
+                        $line['unitPriceHalalas'] = $approved['unitPriceHalalas'];
+                        $line['totalHalalas'] = $approved['totalHalalas'];
+                    }
+                }
+                unset($line);
                 $documented = 0;
                 $rows = [];
                 foreach ($lines as $line) {
