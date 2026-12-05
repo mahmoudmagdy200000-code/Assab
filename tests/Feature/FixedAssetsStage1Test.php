@@ -267,6 +267,16 @@ class FixedAssetsStage1Test extends TestCase
             ->postJson("/api/v1/accountant/assets/{$assetId}/confirm")
             ->assertOk()
             ->assertJsonPath('status', 'confirmed');
+
+        // FIX-01: a fresh accounting register must reflect the same branch receipt.
+        $this->getJson('/api/v1/accountant/assets?'.http_build_query(['search' => $publicId]))
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $assetId)
+            ->assertJsonPath('data.0.receivedById', $this->managerA->id)
+            ->assertJsonPath('data.0.status', 'confirmed')
+            ->assertJsonPath('data.0.bookValueHalalas', 12345);
+        $this->assertSame(1, PendingReceipt::where('asab_asset_id', $assetId)->count());
+
     }
 
     public function test_r5_01_valid_new_finance_origin_receipt_can_be_confirmed(): void
