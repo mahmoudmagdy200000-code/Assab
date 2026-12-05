@@ -245,13 +245,13 @@ class ErpBatchLifecycleTest extends TestCase
         $download = $this->asHead()->get($baseUrl.'/download.xlsx')->assertOk();
         $workbook = (new Xlsx)->load($download->baseResponse->getFile()->getPathname());
         $sheet = $workbook->getActiveSheet();
-        $this->assertSame('المبلغ (هللة)', $sheet->getCell('D1')->getValue());
+        $this->assertSame('المبلغ (هللة)', $sheet->getCell('D1')->getFormattedValue());
         $this->assertSame(3, $sheet->getHighestDataRow());
         $amounts = [];
         foreach ([2, 3] as $row) {
-            $amounts[$sheet->getCell("A{$row}")->getValue()] = $sheet->getCell("D{$row}")->getValue();
-            $this->assertSame('purchases', $sheet->getCell("B{$row}")->getValue());
-            $this->assertSame($this->branch->id, $sheet->getCell("C{$row}")->getValue());
+            $amounts[$sheet->getCell("A{$row}")->getFormattedValue()] = $sheet->getCell("D{$row}")->getValue();
+            $this->assertSame('purchases', $sheet->getCell("B{$row}")->getFormattedValue());
+            $this->assertSame($this->branch->id, $sheet->getCell("C{$row}")->getFormattedValue());
         }
         $this->assertSame(12345, $amounts[$invoice->public_id] ?? null);
         $this->assertSame(-2346, $amounts[$credit->public_id] ?? null);

@@ -246,12 +246,12 @@ class PurchaseStage4FiltersExportAndAttachmentSecurityTest extends TestCase
         $book = (new Xlsx)->load($xlsxResponse->baseResponse->getFile()->getPathname());
         $sheet = $book->getActiveSheet();
         $this->assertSame(2, $sheet->getHighestDataRow());
-        $this->assertSame('معرف الاستلام', $sheet->getCell('D1')->getValue());
-        $this->assertSame('الإجمالي (ر.س)', $sheet->getCell('N1')->getValue());
-        $this->assertSame('Fresh Farms', $sheet->getCell('A2')->getValue());
-        $this->assertSame('GR-STAGE4-001', $sheet->getCell('D2')->getValue());
-        $this->assertSame('Organic Tomatoes', $sheet->getCell('H2')->getValue());
-        $this->assertSame('kg', $sheet->getCell('I2')->getValue());
-        $this->assertSame('12.34', (string) $sheet->getCell('N2')->getValue());
+        $this->assertSame('معرف الاستلام', $sheet->getCell('D1')->getFormattedValue());
+        $this->assertSame('الإجمالي (ر.س)', $sheet->getCell('N1')->getFormattedValue());
+        $this->assertSame('Fresh Farms', $sheet->getCell('A2')->getFormattedValue());
+        $this->assertSame('GR-STAGE4-001', $sheet->getCell('D2')->getFormattedValue());
+        $this->assertSame('Organic Tomatoes', $sheet->getCell('H2')->getFormattedValue());
+        $this->assertSame('kg', $sheet->getCell('I2')->getFormattedValue());
+        $this->assertSame('12.34', $sheet->getCell('N2')->getFormattedValue());
     }
 }
