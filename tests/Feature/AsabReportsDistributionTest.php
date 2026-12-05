@@ -20,6 +20,9 @@ use Modules\Admin\Models\Operation;
 use Modules\Admin\Models\ReportDefinition;
 use Modules\Admin\Models\ReportDistribution;
 use Modules\Branch\Models\Branch;
+use Modules\Inventory\Models\ConsumptionDailyCoverage;
+use Modules\Inventory\Models\ConsumptionDailyLine;
+use Modules\Inventory\Models\InventoryMonthlyCost;
 use Tests\TestCase;
 
 /**
@@ -354,6 +357,215 @@ class AsabReportsDistributionTest extends TestCase
     }
 
     // ---- T15.18 HEAD-7 financial cards ----
+
+    public function test_profit_loss_uses_confirmed_consumption_and_final_operations(): void
+    {
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->op('sales', 150, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_APPROVED]);
+        $this->op('sales', 200, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_PENDING]);
+        $this->op('sales', 50, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_REJECTED]);
+        $this->op('sales', 500, $this->branchB->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->op('purchases', 300, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00']);
+        $this->op('expenses', 100, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->confirmedConsumption('2026-07-15', $this->branchA->id, 2, 50);
+        $this->confirmedConsumption('2026-07-16', $this->branchA->id, 0, 50);
+
+        $res = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-16', 'branchIds' => [$this->branchA->id],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('data.income', 800)
+            ->assertJsonPath('data.costOfGoodsSold', 100)
+            ->assertJsonPath('data.grossProfit', 700)
+            ->assertJsonPath('data.netProfit', 600)
+            ->assertJsonPath('data.costOfGoodsSoldStatus', 'available');
+    }
+
+    public function test_profit_loss_reports_partial_consumption_as_unavailable(): void
+    {
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15', 'status' => Operation::STATUS_FINAL]);
+        $this->confirmedConsumption('2026-07-15', $this->branchA->id, 2, 50, 'PARTIAL');
+
+        $res = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-15', 'branchIds' => [$this->branchA->id],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('data.costOfGoodsSold', null)
+            ->assertJsonPath('data.grossProfit', null)
+            ->assertJsonPath('data.netProfit', null)
+            ->assertJsonPath('data.costOfGoodsSoldStatus', 'unavailable');
+    }
+
+    public function test_profit_loss_uses_confirmed_consumption_instead_of_purchase_spend(): void
+    {
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->op('purchases', 300, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00']);
+        $this->op('expenses', 100, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->confirmedConsumption('2026-07-15', $this->branchA->id, 2, 50);
+        $this->confirmedConsumption('2026-07-16', $this->branchA->id, 0, 50);
+
+        $res = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-16', 'branchIds' => [$this->branchA->id],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('data.income', 800)
+            ->assertJsonPath('data.purchases', 300)
+            ->assertJsonPath('data.costOfGoodsSold', 100)
+            ->assertJsonPath('data.netProfit', 600);
+    }
+
+    public function test_profit_loss_includes_the_entire_end_date(): void
+    {
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:30:00', 'status' => Operation::STATUS_FINAL]);
+
+        $res = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-15', 'branchIds' => [$this->branchA->id],
+        ]);
+
+        $res->assertOk()->assertJsonPath('data.income', 800);
+
+        $summary = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/sales-summary', [
+            'from' => '2026-07-15', 'to' => '2026-07-15', 'branchIds' => [$this->branchA->id],
+        ]);
+        $summary->assertOk()->assertJsonPath('data.totalSales', 800);
+    }
+
+    public function test_confirmed_zero_consumption_is_distinct_from_missing_consumption(): void
+    {
+        $this->op('sales', 1000, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->confirmedConsumption('2026-07-15', $this->branchA->id, 0, 50);
+        $this->confirmedConsumption('2026-07-16', $this->branchA->id, 0, 50);
+
+        $res = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-16', 'branchIds' => [$this->branchA->id],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('data.costOfGoodsSold', 0)
+            ->assertJsonPath('data.costOfGoodsSoldStatus', 'available')
+            ->assertJsonPath('data.netProfit', 1000);
+    }
+
+    public function test_profit_loss_cannot_widen_a_branch_scoped_accountant(): void
+    {
+        $accountant = $this->user('branch-scoped@rep.test', 'accountant');
+        AsabUserRole::where('user_id', $accountant->id)->firstOrFail()->update([
+            'scope' => 'branch',
+            'branch_ids' => [$this->branchA->id],
+        ]);
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->op('sales', 500, $this->branchB->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+
+        $res = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-15', 'branchIds' => [$this->branchB->id],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('data.income', 0)
+            ->assertJsonPath('data.costOfGoodsSold', null)
+            ->assertJsonPath('data.costOfGoodsSoldStatus', 'unavailable');
+
+        $breakEven = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/reports/breakeven', [
+            'from' => '2026-07-15', 'to' => '2026-07-15', 'branchIds' => [$this->branchB->id],
+        ]);
+        $breakEven->assertOk()->assertJsonPath('data.revenue', 0);
+    }
+
+    public function test_profit_loss_resolves_brand_scope_through_restaurant_branches(): void
+    {
+        $restaurantLinkedBranch = Branch::factory()->create([
+            'asab_company_id' => $this->company->id,
+            'asab_brand_id' => null,
+            'asab_restaurant_id' => $this->restA->id,
+            'name' => 'فرع مرتبط بالمطعم فقط',
+        ]);
+        $accountant = $this->user('brand-scoped@rep.test', 'accountant');
+        AsabUserRole::where('user_id', $accountant->id)->firstOrFail()->update([
+            'scope' => 'brand',
+            'brand_ids' => [$this->brand->id],
+            'restaurant_ids' => [],
+        ]);
+        $this->op('sales', 800, $this->branchA->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+        $this->op('sales', 500, $restaurantLinkedBranch->id, [], ['operation_date' => '2026-07-15 12:00:00', 'status' => Operation::STATUS_FINAL]);
+
+        $res = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/reports/profit-loss', [
+            'from' => '2026-07-15', 'to' => '2026-07-15',
+        ]);
+
+        $res->assertOk()->assertJsonPath('data.income', 1300);
+    }
+
+    public function test_head_owner_report_applies_its_month_to_every_financial_metric(): void
+    {
+        \Illuminate\Support\Carbon::setTestNow('2026-07-15 12:00:00');
+        try {
+            $this->op('sales', 400, $this->branchA->id, [], ['erp_posted' => true, 'erp_posted_at' => '2026-06-30 23:59:59']);
+            $this->op('sales', 800, $this->branchA->id, [], ['erp_posted' => true, 'erp_posted_at' => '2026-07-01 00:00:00']);
+
+            $res = $this->actingAs($this->head, 'sanctum')->getJson('/api/v1/head/reports/owner');
+
+            $res->assertOk()
+                ->assertJsonPath('headline.salesPosted', 800)
+                ->assertJsonPath('headline.currentMonthNet', 800)
+                ->assertJsonPath('categoryBreakdown.0.amount', 800);
+        } finally {
+            \Illuminate\Support\Carbon::setTestNow();
+        }
+    }
+
+    private function confirmedConsumption(string $date, string $branchId, float $quantity, int $unitCostHalalas, string $dayStatus = 'COMPLETE'): void
+    {
+        $itemId = (string) Str::uuid();
+        $coverage = ConsumptionDailyCoverage::create([
+            'company_id' => $this->company->id,
+            'source_system' => 'external_pos',
+            'branch_id' => $branchId,
+            'branch_code' => $branchId,
+            'business_date' => $date,
+            'revision' => 1,
+            'day_status' => $dayStatus,
+            'includes_waste' => false,
+            'content_hash' => hash('sha256', $date.$itemId),
+            'status' => 'CONFIRMED',
+            'batch_id' => (string) Str::uuid(),
+            'confirmed_by_id' => $this->accountant->id,
+            'confirmed_at' => now(),
+        ]);
+
+        ConsumptionDailyLine::create([
+            'coverage_id' => $coverage->id,
+            'company_id' => $this->company->id,
+            'branch_id' => $branchId,
+            'business_date' => $date,
+            'item_id' => $itemId,
+            'item_code' => 'ITEM-1',
+            'unit_code' => 'kg',
+            'consumed_qty' => $quantity,
+            'included_waste_qty' => 0,
+            'normal_consumed_qty' => $quantity,
+        ]);
+
+        InventoryMonthlyCost::create([
+            'company_id' => $this->company->id,
+            'branch_id' => $branchId,
+            'item_id' => $itemId,
+            'year_month' => substr($date, 0, 7),
+            'opening_qty' => 0,
+            'opening_value_halalas' => 0,
+            'purchases_qty' => 1,
+            'purchases_value_halalas' => $unitCostHalalas,
+            'transfers_in_qty' => 0,
+            'transfers_in_value_halalas' => 0,
+            'unit_cost_halalas' => $unitCostHalalas,
+            'status' => InventoryMonthlyCost::STATUS_APPROVED,
+            'revision' => 1,
+            'approved_by_id' => $this->head->id,
+            'approved_at' => now(),
+        ]);
+    }
 
     public function test_head_reports_internal_exposes_financial_cards(): void
     {

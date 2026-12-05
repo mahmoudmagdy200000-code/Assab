@@ -3,8 +3,13 @@
 namespace Modules\Admin\Services;
 
 use Illuminate\Support\Carbon;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Models\Operation;
+use Modules\Admin\Services\TenantBranchResolver;
+use Modules\Admin\Support\TenantContext;
+use Modules\Branch\Models\Branch;
+use Modules\Inventory\Services\ConsumptionCostService;
 
 /**
  * Computes the admin report payloads (BACKEND_API_SPEC.md §6.1.8) from the
@@ -22,11 +27,13 @@ class ReportService
         $key = $input['reportKey'];
         $from = $input['period']['from'] ?? null;
         $to = $input['period']['to'] ?? null;
-        $branchIds = $input['branchIds'] ?? null;
         // Explicit tenant filter — REQUIRED when build() runs outside an HTTP
         // request (queued jobs), where the Operation BelongsToTenant global scope
         // is inert and would otherwise sum operations across every company.
         $this->companyId = $input['companyId'] ?? null;
+        $branchIds = in_array($key, ['pl', 'smart-compare', 'profit-cash', 'breakeven', 'op-profit', 'sales-channel', 'menu-eng'], true)
+            ? $this->effectiveBranchIds($input['branchIds'] ?? null)
+            : ($input['branchIds'] ?? null);
 
         $data = match ($key) {
             'pl' => $this->profitLoss($from, $to, $branchIds),
@@ -49,6 +56,31 @@ class ReportService
     /** Tenant filter set by build() for the current report (null = rely on the global scope). */
     private ?string $companyId = null;
 
+    /** @return string[] */
+    private function effectiveBranchIds(?array $requestedBranchIds): array
+    {
+        $tenant = app(TenantContext::class);
+        $companyIds = $this->companyId !== null
+            ? [$this->companyId]
+            : ($tenant->hasTenant() ? $tenant->companyIds() : []);
+        if ($companyIds === [] && $tenant->isGlobalAdmin()) {
+            $companyIds = AsabCompany::query()->pluck('id')->all();
+        }
+
+        $branches = Branch::query()->whereIn('asab_company_id', $companyIds);
+        if ($this->companyId === null) {
+            $allowedBranchIds = app(TenantBranchResolver::class)->legacyBranchIds($tenant);
+            if ($allowedBranchIds !== null) {
+                $branches->whereIn('id', $allowedBranchIds);
+            }
+        }
+        if ($requestedBranchIds !== null) {
+            $branches->whereIn('id', $requestedBranchIds);
+        }
+
+        return $branches->pluck('id')->all();
+    }
+
     private function scope(?string $from, ?string $to, ?array $branchIds)
     {
         $q = Operation::query();
@@ -56,12 +88,12 @@ class ReportService
             $q->where('company_id', $this->companyId);
         }
         if ($from) {
-            $q->where('operation_date', '>=', $from);
+            $q->where('operation_date', '>=', Carbon::parse($from)->startOfDay());
         }
         if ($to) {
-            $q->where('operation_date', '<=', $to);
+            $q->where('operation_date', '<=', Carbon::parse($to)->endOfDay());
         }
-        if ($branchIds) {
+        if ($branchIds !== null) {
             $q->whereIn('branch_id', $branchIds);
         }
 
@@ -76,26 +108,31 @@ class ReportService
     /** @return array<string, mixed> */
     private function profitLoss(?string $from, ?string $to, ?array $branchIds): array
     {
-        $s = $this->scope($from, $to, $branchIds);
+        $s = $this->scope($from, $to, $branchIds)->where('status', Operation::STATUS_FINAL);
         $income = $this->sum($s, 'sales');
-        $cogs = $this->sum($s, 'purchases');
+        $purchases = $this->sum($s, 'purchases');
         $opex = $this->sum($s, 'expenses');
         $waste = $this->sum($s, 'waste');
-        $gross = $income - $cogs;
-        $net = $gross - $opex - $waste;
+        $cost = $this->confirmedConsumptionCost($from, $to, $branchIds);
+        $cogs = $cost['amount'];
+        $gross = $cogs === null ? null : $income - $cogs;
+        $net = $gross === null ? null : $gross - $opex - $waste;
 
         return [
             'income' => $income,
+            'purchases' => $purchases,
             'costOfGoodsSold' => $cogs,
+            'costOfGoodsSoldStatus' => $cost['status'],
+            'costOfGoodsSoldUnavailableReason' => $cost['reason'],
             'grossProfit' => $gross,
             'operatingExpenses' => $opex,
             'waste' => $waste,
             'netProfit' => $net,
-            'grossMarginPct' => $this->pct($gross, $income),
-            'netMarginPct' => $this->pct($net, $income),
+            'grossMarginPct' => $gross === null ? null : $this->pct($gross, $income),
+            'netMarginPct' => $net === null ? null : $this->pct($net, $income),
             'lines' => [
                 ['key' => 'income', 'labelAr' => 'الإيرادات', 'amount' => $income],
-                ['key' => 'cogs', 'labelAr' => 'تكلفة البضاعة', 'amount' => -$cogs],
+                ['key' => 'cogs', 'labelAr' => 'تكلفة البضاعة', 'amount' => $cogs === null ? null : -$cogs],
                 ['key' => 'opex', 'labelAr' => 'مصاريف تشغيلية', 'amount' => -$opex],
                 ['key' => 'waste', 'labelAr' => 'الهدر', 'amount' => -$waste],
                 ['key' => 'net', 'labelAr' => 'صافي الربح', 'amount' => $net],
@@ -106,7 +143,9 @@ class ReportService
     /** @return array<string, mixed> */
     private function salesByChannel(?string $from, ?string $to, ?array $branchIds): array
     {
-        $ops = (clone $this->scope($from, $to, $branchIds))->where('module_key', 'sales')->get(['amount', 'payload']);
+        $ops = (clone $this->scope($from, $to, $branchIds))
+            ->where('status', Operation::STATUS_FINAL)
+            ->where('module_key', 'sales')->get(['amount', 'payload']);
         $channels = ['cash' => 0, 'bank' => 0, 'delivery' => 0, 'unclassified' => 0];
 
         foreach ($ops as $op) {
@@ -149,7 +188,7 @@ class ReportService
         if ($from && $to) {
             $f = Carbon::parse($from);
             $t = Carbon::parse($to);
-            $lenDays = max(1, $f->diffInDays($t) + 1);
+            $lenDays = max(1, (int) $f->diffInDays($t) + 1);
             $priorTo = $f->copy()->subDay()->toDateString();
             $priorFrom = $f->copy()->subDays($lenDays)->toDateString();
         }
@@ -166,31 +205,42 @@ class ReportService
         ];
     }
 
-    /** @return array<string, int> */
+    /** @return array<string, int|string|null> */
     private function periodTotals(?string $from, ?string $to, ?array $branchIds): array
     {
-        $s = $this->scope($from, $to, $branchIds);
+        $s = $this->scope($from, $to, $branchIds)->where('status', Operation::STATUS_FINAL);
         $sales = $this->sum($s, 'sales');
         $expenses = $this->sum($s, 'expenses');
         $purchases = $this->sum($s, 'purchases');
+        $cost = $this->confirmedConsumptionCost($from, $to, $branchIds);
 
-        return ['sales' => $sales, 'expenses' => $expenses, 'purchases' => $purchases, 'netProfit' => $sales - $expenses - $purchases];
+        return [
+            'sales' => $sales,
+            'expenses' => $expenses,
+            'purchases' => $purchases,
+            'costOfGoodsSold' => $cost['amount'],
+            'costOfGoodsSoldStatus' => $cost['status'],
+            'netProfit' => $cost['amount'] === null ? null : $sales - $expenses - $cost['amount'],
+        ];
     }
 
     /** @return array<string, mixed> */
     private function profitCash(?string $from, ?string $to, ?array $branchIds): array
     {
-        $s = $this->scope($from, $to, $branchIds);
+        $s = $this->scope($from, $to, $branchIds)->where('status', Operation::STATUS_FINAL);
         $sales = $this->sum($s, 'sales');
         $expenses = $this->sum($s, 'expenses');
-        $purchases = $this->sum($s, 'purchases');
-        $net = $sales - $expenses - $purchases;
+        $cost = $this->confirmedConsumptionCost($from, $to, $branchIds);
+        $net = $cost['amount'] === null ? null : $sales - $expenses - $cost['amount'];
         $cash = $this->sum($s, 'cash');
 
         return [
             'netProfit' => $net,
+            'costOfGoodsSold' => $cost['amount'],
+            'costOfGoodsSoldStatus' => $cost['status'],
+            'costOfGoodsSoldUnavailableReason' => $cost['reason'],
             'cashCollected' => $cash,
-            'gap' => $net - $cash,
+            'gap' => $net === null ? null : $net - $cash,
             'note' => 'الفرق بين الربح المحاسبي والنقدية الفعلية',
         ];
     }
@@ -198,39 +248,76 @@ class ReportService
     /** @return array<string, mixed> */
     public function breakeven(?string $from, ?string $to, ?array $branchIds): array
     {
-        $s = $this->scope($from, $to, $branchIds);
+        $s = $this->scope($from, $to, $branchIds)->where('status', Operation::STATUS_FINAL);
         $revenue = $this->sum($s, 'sales');
         $fixedCosts = $this->sum($s, 'expenses');
-        $variableCosts = $this->sum($s, 'purchases');
-        $contributionMargin = $revenue > 0 ? ($revenue - $variableCosts) / $revenue : 0.0;
-        $breakevenRevenue = $contributionMargin > 0 ? (int) round($fixedCosts / $contributionMargin) : 0;
+        $cost = $this->confirmedConsumptionCost($from, $to, $branchIds);
+        $variableCosts = $cost['amount'];
+        $contributionMargin = $variableCosts !== null && $revenue > 0 ? ($revenue - $variableCosts) / $revenue : null;
+        $breakevenRevenue = $contributionMargin !== null && $contributionMargin > 0 ? (int) round($fixedCosts / $contributionMargin) : null;
 
         return [
             'revenue' => $revenue,
             'fixedCosts' => $fixedCosts,
             'variableCosts' => $variableCosts,
-            'contributionMarginPct' => round($contributionMargin * 100, 2),
+            'costOfGoodsSoldStatus' => $cost['status'],
+            'costOfGoodsSoldUnavailableReason' => $cost['reason'],
+            'contributionMarginPct' => $contributionMargin === null ? null : round($contributionMargin * 100, 2),
             'breakevenRevenue' => $breakevenRevenue,
-            'marginOfSafety' => $revenue - $breakevenRevenue,
+            'marginOfSafety' => $breakevenRevenue === null ? null : $revenue - $breakevenRevenue,
         ];
     }
 
     /** @return array<string, mixed> */
     private function operatingProfit(?string $from, ?string $to, ?array $branchIds): array
     {
-        $s = $this->scope($from, $to, $branchIds);
+        $s = $this->scope($from, $to, $branchIds)->where('status', Operation::STATUS_FINAL);
         $revenue = $this->sum($s, 'sales');
-        $cogs = $this->sum($s, 'purchases');
         $opex = $this->sum($s, 'expenses');
-        $operating = $revenue - $cogs - $opex;
+        $cost = $this->confirmedConsumptionCost($from, $to, $branchIds);
+        $cogs = $cost['amount'];
+        $operating = $cogs === null ? null : $revenue - $cogs - $opex;
 
         return [
             'revenue' => $revenue,
             'cogs' => $cogs,
+            'costOfGoodsSoldStatus' => $cost['status'],
+            'costOfGoodsSoldUnavailableReason' => $cost['reason'],
             'operatingExpenses' => $opex,
             'operatingProfit' => $operating,
-            'operatingMarginPct' => $this->pct($operating, $revenue),
+            'operatingMarginPct' => $operating === null ? null : $this->pct($operating, $revenue),
         ];
+    }
+
+    /** @return array{amount:?int,status:string,reason:?string} */
+    private function confirmedConsumptionCost(?string $from, ?string $to, ?array $branchIds): array
+    {
+        if (! $from || ! $to) {
+            return ['amount' => null, 'status' => 'unavailable', 'reason' => 'يجب تحديد بداية ونهاية الفترة'];
+        }
+
+        $tenant = app(TenantContext::class);
+        $companyIds = $this->companyId !== null
+            ? [$this->companyId]
+            : ($tenant->hasTenant() ? $tenant->companyIds() : []);
+        if ($companyIds === [] && $tenant->isGlobalAdmin()) {
+            $companyIds = AsabCompany::query()->pluck('id')->all();
+        }
+        if ($companyIds === []) {
+            return ['amount' => null, 'status' => 'unavailable', 'reason' => 'نطاق الشركة غير متاح'];
+        }
+
+        $branches = Branch::query()->whereIn('asab_company_id', $companyIds);
+        if ($branchIds !== null) {
+            $branches->whereIn('id', $branchIds);
+        } elseif ($tenant->branchIds !== []) {
+            $branches->whereIn('id', $tenant->branchIds);
+        }
+        $scopePairs = $branches->get(['id', 'asab_company_id'])->map(fn ($branch) => [
+            'companyId' => $branch->asab_company_id,
+            'branchId' => $branch->id,
+        ])->all();
+        return app(ConsumptionCostService::class)->calculate($scopePairs, $from, $to);
     }
 
     /**
@@ -267,7 +354,9 @@ class ReportService
     /** @return array<string, mixed> */
     public function menuEngineering(?string $from, ?string $to, ?array $branchIds): array
     {
-        $ops = (clone $this->scope($from, $to, $branchIds))->where('module_key', 'sales')->get(['payload']);
+        $ops = (clone $this->scope($from, $to, $branchIds))
+            ->where('status', Operation::STATUS_FINAL)
+            ->where('module_key', 'sales')->get(['payload']);
         $items = [];
         foreach ($ops as $op) {
             foreach ((array) (($op->payload['items'] ?? $op->payload['products'] ?? [])) as $item) {
@@ -296,8 +385,12 @@ class ReportService
     }
 
     /** @return array{abs:int, pct:float} */
-    private function delta(int $current, int $prior): array
+    private function delta(?int $current, ?int $prior): array
     {
+        if ($current === null || $prior === null) {
+            return ['abs' => null, 'pct' => null];
+        }
+
         return ['abs' => $current - $prior, 'pct' => $prior !== 0 ? round(($current - $prior) / abs($prior) * 100, 2) : 0.0];
     }
 }

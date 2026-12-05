@@ -5,12 +5,15 @@ namespace Modules\BrandOwner\Services\Financial;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Modules\Admin\Services\MobileBranchScopeService;
 use Modules\Aggregator\Models\Aggregator;
 use Modules\Branch\Models\Branch;
 use Modules\BrandOwner\Models\CashSalesTransferRequest;
 use Modules\Expense\Models\Expense;
+use Modules\Inventory\Services\ConsumptionCostService;
 use Modules\Purchase\Models\BranchItem;
 use Modules\Purchase\Models\PurchaseOrderItem;
+use Modules\Purchase\Enums\OrderStatus;
 use Modules\Shift\Models\CashierShift;
 use Modules\Shift\Models\ShiftSalesBreakdown;
 
@@ -31,16 +34,17 @@ use Modules\Shift\Models\ShiftSalesBreakdown;
  *  - Sales by channel ......... shift_sales_breakdown.amount grouped by
  *                               aggregator_id (an aggregator IS a sales channel;
  *                               commission_rate lives on the aggregator)
- *  - Direct cost (COGS) ....... approved invoice-type expenses (supplier
- *                               purchases: single_invoice + grouped_invoice)
+ *  - Direct cost (COGS) ....... confirmed imported normal consumption valued at
+ *                               approved monthly inventory cost
  *  - Operating / G&A .......... approved quick_cash expenses
  *  - Item selling price ....... branch_item.price (branch-specific)
  *
- * PRODUCTION COST (best-available, real first):
- *  - Real: the item's most recent purchase unit price
- *    (purchase_order_items.unit_price, latest by created_at).
- *  - Fallback: branch_item.price * self::COST_RATIO when the item has no purchase
- *    history or the recorded cost is not a sane margin input (<=0 or >= price).
+ * PRODUCTION COST:
+ *  - Real: the item's most recent positive purchase unit price
+ *    (purchase_order_items.unit_price, latest by created_at), even when it exceeds
+ *    the selling price.
+ *  - Estimate: branch_item.price * self::COST_RATIO only when no positive purchase
+ *    cost is available. Consumers expose the estimate's provenance.
  *
  * DOCUMENTED DERIVATIONS (no dedicated source column exists for these):
  *  - Fixed-cost split ......... operating expenses apportioned by
@@ -359,10 +363,10 @@ class FinancialDataService
     // ----------------------------------------------------------------
 
     /**
-     * Fixed-cost breakdown. DERIVED: this backend has no rent/salary ledger, so
+     * Estimated fixed-cost breakdown. This backend has no rent/salary ledger, so
      * operating (quick_cash) spend is apportioned by self::FIXED_COST_SPLIT.
      *
-     * @return array{rent_and_utilities: float, salaries: float, insurance_and_licenses: float, total_fixed: float}
+     * @return array{rent_and_utilities: float, salaries: float, insurance_and_licenses: float, total_fixed: float, is_estimated: bool, source: string}
      */
     public function fixedCosts(?string $branchId, Carbon $start, Carbon $end): array
     {
@@ -377,6 +381,8 @@ class FinancialDataService
             'salaries' => $salaries,
             'insurance_and_licenses' => $insurance,
             'total_fixed' => round($rent + $salaries + $insurance, 2),
+            'is_estimated' => true,
+            'source' => 'quick_cash_expenses_apportioned_40_50_10',
         ];
     }
 
@@ -384,31 +390,98 @@ class FinancialDataService
      * Full P&L rollup for a branch + window.
      *
      * @return array{
-     *   turnover: float, direct_cost: float, gross_profit: float,
-     *   operating_expenses: float, total_cost: float, net_profit: float,
-     *   profit_margin: float, is_profit: bool
+     *   turnover: float, direct_cost: ?float, gross_profit: ?float,
+     *   operating_expenses: float, total_cost: ?float, net_profit: ?float,
+     *   profit_margin: ?float, is_profit: ?bool, cogs_status: string,
+     *   cogs_unavailable_reason: ?string
      * }
      */
     public function profitAndLoss(?string $branchId, Carbon $start, Carbon $end): array
     {
         $turnover = $this->totalRevenue($branchId, $start, $end);
-        $directCost = $this->directCost($branchId, $start, $end);
+        $cogs = $this->consumptionCostOfGoodsSold($branchId, $start, $end);
+        $directCost = $cogs['amount'];
         $operating = $this->operatingExpenses($branchId, $start, $end);
 
-        $grossProfit = round($turnover - $directCost, 2);
-        $totalCost = round($directCost + $operating, 2);
-        $netProfit = round($turnover - $totalCost, 2);
+        $grossProfit = $directCost === null ? null : round($turnover - $directCost, 2);
+        $totalCost = $directCost === null ? null : round($directCost + $operating, 2);
+        $netProfit = $totalCost === null ? null : round($turnover - $totalCost, 2);
 
         return [
             'turnover' => round($turnover, 2),
-            'direct_cost' => round($directCost, 2),
+            'direct_cost' => $directCost === null ? null : round($directCost, 2),
             'gross_profit' => $grossProfit,
             'operating_expenses' => round($operating, 2),
             'total_cost' => $totalCost,
             'net_profit' => $netProfit,
-            'profit_margin' => $this->ratio($netProfit, $turnover),
-            'is_profit' => $netProfit >= 0,
+            'profit_margin' => $netProfit === null ? null : $this->ratio($netProfit, $turnover),
+            'is_profit' => $netProfit === null ? null : $netProfit >= 0,
+            'cogs_status' => $cogs['status'],
+            'cogs_unavailable_reason' => $cogs['reason'],
         ];
+    }
+
+    /**
+     * Value confirmed imported normal consumption using approved monthly costs.
+     * A report is unavailable when any scoped branch/day or required cost is
+     * missing, partial, or unapproved.
+     *
+     * @return array{amount: ?float, status: string, reason: ?string}
+     */
+    public function consumptionCostOfGoodsSold(?string $branchId, Carbon $start, Carbon $end): array
+    {
+        $actor = auth()->user();
+        if ($actor === null) {
+            return $this->unavailableConsumptionCost('The authenticated brand scope is unavailable.');
+        }
+
+        $allowedBranchIds = app(MobileBranchScopeService::class)->visibleBranchIds($actor);
+        if ($branchId !== null && ! in_array($branchId, $allowedBranchIds, true)) {
+            return $this->unavailableConsumptionCost('The selected branch is outside the authenticated brand scope.');
+        }
+
+        $scopedBranchIds = $branchId === null ? $allowedBranchIds : [$branchId];
+        if ($scopedBranchIds === []) {
+            return $this->unavailableConsumptionCost('No branches are linked to the authenticated brand scope.');
+        }
+
+        $branches = Branch::query()
+            ->whereIn('id', $scopedBranchIds)
+            ->get(['id', 'asab_company_id']);
+
+        if ($branches->isEmpty()) {
+            return $this->unavailableConsumptionCost('No branch is available for the selected scope.');
+        }
+
+        $scopePairs = [];
+        foreach ($branches as $branch) {
+            if (empty($branch->asab_company_id)) {
+                return $this->unavailableConsumptionCost('The branch is not linked to a company consumption import.');
+            }
+
+            $scopePairs[] = [
+                'companyId' => (string) $branch->asab_company_id,
+                'branchId' => (string) $branch->id,
+            ];
+        }
+
+        $cost = app(ConsumptionCostService::class)->calculate(
+            $scopePairs,
+            $start->toDateString(),
+            $end->toDateString(),
+        );
+
+        return [
+            'amount' => $cost['amount'] === null ? null : round($cost['amount'] / 100, 2),
+            'status' => $cost['status'],
+            'reason' => $cost['reason'],
+        ];
+    }
+
+    /** @return array{amount: null, status: string, reason: string} */
+    private function unavailableConsumptionCost(string $reason): array
+    {
+        return ['amount' => null, 'status' => 'unavailable', 'reason' => $reason];
     }
 
     // ----------------------------------------------------------------
@@ -474,16 +547,20 @@ class FinancialDataService
      * @param  array<int, string|null>  $itemIds
      * @return array<string, float> item_id => unit_price
      */
-    public function latestPurchaseUnitCosts(array $itemIds): array
+    public function latestPurchaseUnitCosts(array $itemIds, ?string $branchId = null): array
     {
         $itemIds = array_values(array_unique(array_filter($itemIds)));
 
-        if (empty($itemIds)) {
+        if (empty($itemIds) || empty($branchId)) {
             return [];
         }
 
         return PurchaseOrderItem::query()
             ->whereIn('item_id', $itemIds)
+            ->where('quantity_received', '>', 0)
+            ->whereHas('purchaseOrder', fn (Builder $query) => $query
+                ->where('branch_id', $branchId)
+                ->where('status', OrderStatus::CLOSED->value))
             ->orderBy('created_at')
             ->get(['item_id', 'unit_price'])
             ->keyBy('item_id')
@@ -492,17 +569,31 @@ class FinancialDataService
     }
 
     /**
-     * Resolve an item's production cost: prefer the real latest purchase price,
-     * fall back to the COST_RATIO estimate when it is absent or not a sane margin
-     * input (<=0, or >= the selling price).
+     * Resolve an item's production cost without hiding an actual loss.
      */
     public function resolveItemCost(float $price, ?float $purchaseCost): float
     {
-        if ($purchaseCost !== null && $purchaseCost > 0 && $purchaseCost < $price) {
-            return round($purchaseCost, 2);
+        return $this->resolveItemCostDetails($price, $purchaseCost)['cost'];
+    }
+
+    /**
+     * @return array{cost: float, is_estimated: bool, source: string}
+     */
+    public function resolveItemCostDetails(float $price, ?float $purchaseCost): array
+    {
+        if ($purchaseCost !== null && $purchaseCost > 0) {
+            return [
+                'cost' => round($purchaseCost, 2),
+                'is_estimated' => false,
+                'source' => 'latest_purchase_order_item',
+            ];
         }
 
-        return $this->productionCost($price);
+        return [
+            'cost' => $this->productionCost($price),
+            'is_estimated' => true,
+            'source' => 'selling_price_times_0_40_estimate',
+        ];
     }
 
     /** Convenience single-item production cost (one purchase lookup + fallback). */

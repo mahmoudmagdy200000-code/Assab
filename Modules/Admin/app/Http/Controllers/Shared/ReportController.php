@@ -5,6 +5,7 @@ namespace Modules\Admin\Http\Controllers\Shared;
 use App\Support\PublicUrl;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -24,14 +25,26 @@ use OpenSpout\Reader\XLSX\Reader as XlsxReader;
  */
 class ReportController extends AsabController
 {
-    public function profitLoss(Request $request): JsonResponse
+    public function profitLoss(Request $request, \Modules\Admin\Services\ReportService $reports): JsonResponse
     {
-        return $this->report($request, function ($scope) {
-            $sales = (int) (clone $scope)->where('module_key', 'sales')->sum('amount');
-            $expenses = (int) (clone $scope)->where('module_key', 'expenses')->sum('amount');
-            $purchases = (int) (clone $scope)->where('module_key', 'purchases')->sum('amount');
+        return $this->run(function () use ($request, $reports) {
+            [$from, $to, $branchIds] = $this->reportArgs($request);
+            $data = $reports->build([
+                'reportKey' => 'pl',
+                'period' => ['from' => $from, 'to' => $to],
+                'branchIds' => $branchIds,
+            ])['data'];
 
-            return ['income' => $sales, 'expenses' => $expenses, 'purchases' => $purchases, 'netProfit' => $sales - $expenses - $purchases];
+            return $this->ok($this->envelope([
+                'income' => $data['income'],
+                'expenses' => $data['operatingExpenses'],
+                'purchases' => $data['purchases'],
+                'costOfGoodsSold' => $data['costOfGoodsSold'],
+                'costOfGoodsSoldStatus' => $data['costOfGoodsSoldStatus'],
+                'costOfGoodsSoldUnavailableReason' => $data['costOfGoodsSoldUnavailableReason'],
+                'grossProfit' => $data['grossProfit'],
+                'netProfit' => $data['netProfit'],
+            ]));
         });
     }
 
@@ -104,8 +117,13 @@ class ReportController extends AsabController
     {
         return $this->run(function () use ($request, $reports) {
             [$from, $to, $branchIds] = $this->reportArgs($request);
+            $data = $reports->build([
+                'reportKey' => 'breakeven',
+                'period' => ['from' => $from, 'to' => $to],
+                'branchIds' => $branchIds,
+            ])['data'];
 
-            return $this->ok($this->envelope($reports->breakeven($from, $to, $branchIds)));
+            return $this->ok($this->envelope($data));
         });
     }
 
@@ -700,10 +718,10 @@ class ReportController extends AsabController
         return $this->run(function () use ($request, $compute) {
             $scope = Operation::query();
             if ($from = $request->input('from')) {
-                $scope->where('operation_date', '>=', $from);
+                $scope->where('operation_date', '>=', Carbon::parse($from)->startOfDay());
             }
             if ($to = $request->input('to')) {
-                $scope->where('operation_date', '<=', $to);
+                $scope->where('operation_date', '<=', Carbon::parse($to)->endOfDay());
             }
             if ($branchIds = $request->input('branchIds')) {
                 $scope->whereIn('branch_id', (array) $branchIds);

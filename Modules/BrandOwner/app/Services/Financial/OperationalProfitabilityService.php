@@ -83,18 +83,26 @@ class OperationalProfitabilityService
 
         $turnover = $pnl['turnover'];
         $operatingProfit = $pnl['net_profit'];
-        $opChange = $this->data->percentageChange($pnl['net_profit'], $pnlPrev['net_profit']);
+        $opChange = $pnl['net_profit'] === null || $pnlPrev['net_profit'] === null
+            ? null
+            : $this->data->percentageChange($pnl['net_profit'], $pnlPrev['net_profit']);
 
-        $ebitda = round($pnl['net_profit'] + $this->data->expenseVat(null, $start, $end), 2);
-        $ebitdaPrev = $pnlPrev['net_profit'] + $this->data->expenseVat(null, $prevStart, $prevEnd);
-        $ebitdaChange = $this->data->percentageChange($ebitda, $ebitdaPrev);
+        $ebitda = $pnl['net_profit'] === null
+            ? null
+            : round($pnl['net_profit'] + $this->data->expenseVat(null, $start, $end), 2);
+        $ebitdaPrev = $pnlPrev['net_profit'] === null
+            ? null
+            : $pnlPrev['net_profit'] + $this->data->expenseVat(null, $prevStart, $prevEnd);
+        $ebitdaChange = $ebitda === null || $ebitdaPrev === null
+            ? null
+            : $this->data->percentageChange($ebitda, $ebitdaPrev);
 
-        $gpm = $this->data->ratio($pnl['gross_profit'], $turnover);
-        $gpmPrev = $this->data->ratio($pnlPrev['gross_profit'], $pnlPrev['turnover']);
-        $gpmChange = round($gpm - $gpmPrev, 2);
+        $gpm = $pnl['gross_profit'] === null ? null : $this->data->ratio($pnl['gross_profit'], $turnover);
+        $gpmPrev = $pnlPrev['gross_profit'] === null ? null : $this->data->ratio($pnlPrev['gross_profit'], $pnlPrev['turnover']);
+        $gpmChange = $gpm === null || $gpmPrev === null ? null : round($gpm - $gpmPrev, 2);
 
-        $ros = $this->data->ratio($pnl['net_profit'], $turnover);
-        $rosLabel = $ros >= 20 ? 'Excellent' : ($ros >= 10 ? 'Good' : ($ros >= 0 ? 'Fair' : 'Poor'));
+        $ros = $pnl['net_profit'] === null ? null : $this->data->ratio($pnl['net_profit'], $turnover);
+        $rosLabel = $ros === null ? 'Unavailable' : ($ros >= 20 ? 'Excellent' : ($ros >= 10 ? 'Good' : ($ros >= 0 ? 'Fair' : 'Poor')));
 
         $emp = $this->data->employeeCount(null);
         $productivity = $emp > 0 ? round($turnover / $emp, 2) : 0.0;
@@ -106,14 +114,16 @@ class OperationalProfitabilityService
         $laborPct = round($this->data->ratio($labor, $turnover), 0);
 
         $inv = $this->data->inventoryValue(null);
-        $invTurnover = $inv > 0 ? round($pnl['direct_cost'] / $inv, 2) : 0.0;
+        $invTurnover = $pnl['direct_cost'] === null
+            ? null
+            : ($inv > 0 ? round($pnl['direct_cost'] / $inv, 2) : 0.0);
 
         $orders = $this->data->orderCount(null, $start, $end);
         $atv = $orders > 0 ? round($turnover / $orders, 2) : 0.0;
 
-        $score = $ros >= 20 ? 'A+' : ($ros >= 15 ? 'A' : ($ros >= 10 ? 'B+' : ($ros >= 5 ? 'B' : ($ros >= 0 ? 'C' : 'D'))));
-        $stars = $ros >= 20 ? 5 : ($ros >= 15 ? 4 : ($ros >= 10 ? 3 : ($ros >= 5 ? 2 : 1)));
-        $performance = $ros >= 15 ? 'Excellent' : ($ros >= 8 ? 'Good' : ($ros >= 0 ? 'Fair' : 'Poor'));
+        $score = $ros === null ? 'Unavailable' : ($ros >= 20 ? 'A+' : ($ros >= 15 ? 'A' : ($ros >= 10 ? 'B+' : ($ros >= 5 ? 'B' : ($ros >= 0 ? 'C' : 'D')))));
+        $stars = $ros === null ? 0 : ($ros >= 20 ? 5 : ($ros >= 15 ? 4 : ($ros >= 10 ? 3 : ($ros >= 5 ? 2 : 1))));
+        $performance = $ros === null ? 'Unavailable' : ($ros >= 15 ? 'Excellent' : ($ros >= 8 ? 'Good' : ($ros >= 0 ? 'Fair' : 'Poor')));
 
         return [
             'metrics' => [
@@ -124,15 +134,17 @@ class OperationalProfitabilityService
             'core_indicators' => [
                 'operating_profit' => $operatingProfit,
                 'operating_profit_change' => $opChange,
-                'operating_profit_is_positive' => $opChange >= 0,
+                'operating_profit_is_positive' => $opChange === null ? null : $opChange >= 0,
                 'ebitda' => $ebitda,
                 'ebitda_change' => $ebitdaChange,
-                'ebitda_is_positive' => $ebitdaChange >= 0,
+                'ebitda_is_positive' => $ebitdaChange === null ? null : $ebitdaChange >= 0,
                 'gross_profit_margin' => $gpm,
                 'gross_profit_margin_change' => $gpmChange,
-                'gross_profit_margin_is_positive' => $gpmChange >= 0,
+                'gross_profit_margin_is_positive' => $gpmChange === null ? null : $gpmChange >= 0,
                 'return_on_sales' => $ros,
                 'return_on_sales_label' => $rosLabel,
+                'cogs_status' => $pnl['cogs_status'],
+                'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
             ],
             'efficiency' => [
                 'productivity_per_employee' => $productivity,
@@ -140,6 +152,8 @@ class OperationalProfitabilityService
                 'productivity_is_positive' => $prodChange >= 0,
                 'labor_cost' => $labor,
                 'labor_cost_label' => $laborPct.'% of revenue',
+                'labor_cost_is_estimated' => $fixed['is_estimated'],
+                'labor_cost_source' => $fixed['source'],
                 'inventory_turnover' => $invTurnover,
                 'inventory_turnover_unit' => 'times/year',
                 'average_transaction_value' => $atv,
@@ -150,6 +164,8 @@ class OperationalProfitabilityService
                 'profit_margin_your_restaurant' => $ros,
                 'profit_margin_industry' => 20.0,
                 'labor_cost_your_restaurant' => round($this->data->ratio($labor, $turnover), 2),
+                'labor_cost_is_estimated' => $fixed['is_estimated'],
+                'labor_cost_source' => $fixed['source'],
                 'labor_cost_industry' => 22.0,
                 'inventory_turnover_your_restaurant' => $invTurnover,
                 'inventory_turnover_industry' => 6.0,
@@ -199,6 +215,7 @@ class OperationalProfitabilityService
                     ['label' => 'Productivity Change (%)', 'value' => $eff['productivity_per_employee_change']],
                     ['label' => 'Labor Cost', 'value' => $eff['labor_cost']],
                     ['label' => 'Labor Cost Share', 'value' => $eff['labor_cost_label']],
+                    ['label' => 'Labor Cost Basis', 'value' => $eff['labor_cost_source']],
                     ['label' => 'Inventory Turnover', 'value' => $eff['inventory_turnover'].' '.$eff['inventory_turnover_unit']],
                     ['label' => 'Average Transaction Value', 'value' => $eff['average_transaction_value']],
                     ['label' => 'Space Efficiency', 'value' => $eff['space_efficiency'].' '.$eff['space_efficiency_unit']],
@@ -211,6 +228,7 @@ class OperationalProfitabilityService
                     'rows' => [
                         ['Profit Margin (%)', $bench['profit_margin_your_restaurant'], $bench['profit_margin_industry']],
                         ['Labor Cost (%)', $bench['labor_cost_your_restaurant'], $bench['labor_cost_industry']],
+                        ['Labor Cost Source', $bench['labor_cost_source'], 'Industry benchmark'],
                         ['Inventory Turnover', $bench['inventory_turnover_your_restaurant'], $bench['inventory_turnover_industry']],
                     ],
                 ],

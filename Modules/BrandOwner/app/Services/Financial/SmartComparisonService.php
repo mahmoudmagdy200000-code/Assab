@@ -40,16 +40,18 @@ class SmartComparisonService
         );
 
         $pnl = $this->data->profitAndLoss($branchId, $period['start'], $period['end']);
+        $grossProfit = $pnl['gross_profit'];
 
         $summary = [
             'total_sales' => (float) $pnl['turnover'],
-            'total_profitability' => (float) $pnl['gross_profit'],
-            'total_profitability_percentage' => $this->data->ratio(
-                (float) $pnl['gross_profit'],
-                (float) $pnl['turnover'],
-            ),
-            'net_profit_percentage' => (float) $pnl['profit_margin'],
-            'profit_margin_percentage' => (float) $pnl['profit_margin'],
+            'total_profitability' => $grossProfit,
+            'total_profitability_percentage' => $grossProfit === null
+                ? null
+                : $this->data->ratio($grossProfit, (float) $pnl['turnover']),
+            'net_profit_percentage' => $pnl['profit_margin'],
+            'profit_margin_percentage' => $pnl['profit_margin'],
+            'cogs_status' => $pnl['cogs_status'],
+            'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
         ];
 
         $mainValue = (float) $pnl['turnover'];
@@ -181,6 +183,8 @@ class SmartComparisonService
                     ['label' => 'Total Profitability %', 'value' => $summary['total_profitability_percentage']],
                     ['label' => 'Net Profit %', 'value' => $summary['net_profit_percentage']],
                     ['label' => 'Profit Margin %', 'value' => $summary['profit_margin_percentage']],
+                    ['label' => 'COGS Status', 'value' => $summary['cogs_status']],
+                    ['label' => 'COGS Availability', 'value' => $summary['cogs_unavailable_reason']],
                 ],
             ],
             [

@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Model;
  *
  * Explains why the accrual net profit for the period differs from the cash the
  * owner actually holds, by laying out the timing/non-cash items (pending sales,
- * accrued rent + salaries, unused inventory, unpaid supplier obligations, VAT
+ * estimated expense allocations, unused inventory, pending supplier invoices, VAT
  * provisioning, non-cash expenses) that bridge the two figures. All numbers are
  * computed once through FinancialDataService so they agree with every other
  * Brand Owner financial report.
@@ -85,7 +85,7 @@ class ProfitVsCashReconciliationService
         $vat = $this->data->vatCollected(null, $start, $end);
         $suppliers = $this->data->supplierObligations(null, $start, $end);
 
-        $netProfit = (float) $pnl['net_profit'];
+        $netProfit = $pnl['net_profit'];
         $turnover = (float) $pnl['turnover'];
         $rent = (float) $fixed['rent_and_utilities'];
         $salaries = (float) $fixed['salaries'];
@@ -96,7 +96,9 @@ class ProfitVsCashReconciliationService
             'date_range_label' => $period['month_name'].' '.$period['year'],
             'monthly_profits' => $netProfit,
             'current_cash' => $cash,
-            'difference' => round($netProfit - $cash, 2),
+            'difference' => $netProfit === null ? null : round($netProfit - $cash, 2),
+            'cogs_status' => $pnl['cogs_status'],
+            'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
             'pending_sales' => [
                 'total' => $pendingTotal,
                 'paid_amount' => 0.0,
@@ -106,8 +108,11 @@ class ProfitVsCashReconciliationService
             ],
             'rent_paid' => [
                 'amount' => $rent,
-                'paid_amount' => $rent,
-                'shown_in_profits' => $rent,
+                'paid_amount' => null,
+                'shown_in_profits' => null,
+                'is_estimated' => $fixed['is_estimated'],
+                'source' => $fixed['source'],
+                'reason' => 'Estimated from approved quick-cash expenses; recorded rent and payment status are unavailable.',
             ],
             'previous_expense_reconciliation' => [
                 'amount' => 0.0,
@@ -133,19 +138,24 @@ class ProfitVsCashReconciliationService
             ],
             'supplier_obligations' => [
                 'total' => (float) $suppliers['total'],
-                'reason' => 'Suppliers not yet paid',
+                'reason' => 'Pending supplier invoices recorded in Assab. Payment status is tracked in the external accounting system.',
+                'payment_status_confirmed' => false,
                 'items' => $suppliers['items'],
             ],
             'accrued_salaries' => [
                 'total' => $salaries,
-                'reason' => 'Salaries accrued in profit',
+                'reason' => 'Estimated allocation from quick-cash expenses, not recorded salary liabilities.',
+                'is_estimated' => $fixed['is_estimated'],
+                'source' => $fixed['source'],
                 'items' => [
                     ['name' => 'Staff Salaries', 'amount' => $salaries],
                 ],
             ],
             'expected_cash' => $cash,
             'final_result_info' => [
-                ['description' => 'The difference between monthly profits and current cash is explained by the items above.'],
+                ['description' => $netProfit === null
+                    ? 'Profit and cash difference is unavailable because confirmed consumption cost is unavailable.'
+                    : 'The difference between monthly profits and current cash is explained by the items above.'],
             ],
         ];
     }
@@ -179,6 +189,8 @@ class ProfitVsCashReconciliationService
                     ['label' => 'Current Cash', 'value' => $payload['current_cash']],
                     ['label' => 'Difference', 'value' => $payload['difference']],
                     ['label' => 'Expected Cash', 'value' => $payload['expected_cash']],
+                    ['label' => 'COGS Status', 'value' => $payload['cogs_status']],
+                    ['label' => 'COGS Availability', 'value' => $payload['cogs_unavailable_reason']],
                 ],
             ],
             [
@@ -191,11 +203,13 @@ class ProfitVsCashReconciliationService
                 ],
             ],
             [
-                'heading' => 'Rent Paid',
+                'heading' => 'Estimated Rent & Utilities Allocation',
                 'rows' => [
                     ['label' => 'Amount', 'value' => $payload['rent_paid']['amount']],
                     ['label' => 'Paid Amount', 'value' => $payload['rent_paid']['paid_amount']],
                     ['label' => 'Shown In Profits', 'value' => $payload['rent_paid']['shown_in_profits']],
+                    ['label' => 'Basis', 'value' => $payload['rent_paid']['source']],
+                    ['label' => 'Estimate', 'value' => $payload['rent_paid']['reason']],
                 ],
             ],
             [
@@ -241,7 +255,7 @@ class ProfitVsCashReconciliationService
             $supplierRows[] = [(string) $item['name'], (float) $item['amount']];
         }
         $sections[] = [
-            'heading' => 'Supplier Obligations',
+                'heading' => 'Pending Supplier Invoices (Payment Status Unconfirmed)',
             'rows' => [
                 ['label' => 'Total', 'value' => $payload['supplier_obligations']['total']],
                 ['label' => 'Reason', 'value' => $payload['supplier_obligations']['reason']],
@@ -249,7 +263,7 @@ class ProfitVsCashReconciliationService
         ];
         if (! empty($supplierRows)) {
             $sections[] = [
-                'heading' => 'Supplier Obligations Breakdown',
+                'heading' => 'Pending Supplier Invoices',
                 'table' => [
                     'headers' => ['Supplier', 'Amount'],
                     'rows' => $supplierRows,

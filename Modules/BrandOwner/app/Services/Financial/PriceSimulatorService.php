@@ -4,6 +4,7 @@ namespace Modules\BrandOwner\Services\Financial;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
+use Modules\Admin\Services\MobileBranchScopeService;
 use Modules\BrandOwner\Models\BrandOwnerPriceScenario;
 use Modules\Purchase\Models\BranchItem;
 
@@ -50,8 +51,9 @@ class PriceSimulatorService
      *
      * @return array{
      *   item_id: string, item_name: string, current_selling_price: float,
-     *   production_cost: float, current_monthly_sales: int,
-     *   expected_growth_percentage: float
+     *   production_cost: float, production_cost_is_estimated: bool,
+     *   production_cost_source: string, current_monthly_sales: int,
+     *   current_monthly_sales_basis: string, expected_growth_percentage: float
      * }|null
      */
     public function itemInfo(string $branchId, string $itemId): ?array
@@ -63,13 +65,20 @@ class PriceSimulatorService
         }
 
         $price = (float) $branchItem->price;
+        $cost = $this->data->resolveItemCostDetails(
+            $price,
+            $this->data->latestPurchaseUnitCosts([$itemId], $branchId)[$itemId] ?? null,
+        );
 
         return [
             'item_id' => (string) $itemId,
             'item_name' => (string) ($branchItem->item?->name ?? ''),
             'current_selling_price' => $price,
-            'production_cost' => $this->data->itemProductionCost($itemId, $price),
+            'production_cost' => $cost['cost'],
+            'production_cost_is_estimated' => $cost['is_estimated'],
+            'production_cost_source' => $cost['source'],
             'current_monthly_sales' => (int) round((float) $branchItem->quantity),
+            'current_monthly_sales_basis' => 'branch_item_quantity_proxy',
             'expected_growth_percentage' => self::DEFAULT_GROWTH_PERCENTAGE,
         ];
     }
@@ -130,7 +139,11 @@ class PriceSimulatorService
             'profit_change_percentage' => $profitChangePercentage,
         ]));
 
-        return $this->toResult($scenario);
+        return array_merge($this->toResult($scenario), [
+            'production_cost_is_estimated' => $baseline['production_cost_is_estimated'],
+            'production_cost_source' => $baseline['production_cost_source'],
+            'current_monthly_sales_basis' => $baseline['current_monthly_sales_basis'],
+        ]);
     }
 
     /**
@@ -205,6 +218,11 @@ class PriceSimulatorService
 
     private function branchItem(string $branchId, string $itemId): ?BranchItem
     {
+        $actor = auth()->user();
+        if ($actor === null || ! app(MobileBranchScopeService::class)->canSee($actor, $branchId)) {
+            return null;
+        }
+
         return BranchItem::query()
             ->with('item:id,name,is_active')
             ->where('branch_id', $branchId)
@@ -239,7 +257,10 @@ class PriceSimulatorService
             'item_name' => (string) $row->item_name,
             'current_selling_price' => (float) $row->current_selling_price,
             'production_cost' => (float) $row->production_cost,
+            'production_cost_is_estimated' => null,
+            'production_cost_source' => 'not_recorded_for_saved_scenario',
             'current_monthly_sales' => (int) $row->current_monthly_sales,
+            'current_monthly_sales_basis' => 'not_recorded_for_saved_scenario',
             'expected_growth_percentage' => (float) $row->expected_growth_percentage,
         ];
     }
@@ -270,7 +291,8 @@ class PriceSimulatorService
                 'rows' => [
                     ['label' => 'Current Selling Price', 'value' => $result['current_selling_price']],
                     ['label' => 'Production Cost', 'value' => $result['production_cost']],
-                    ['label' => 'Current Monthly Sales', 'value' => $result['current_monthly_sales']],
+                    ['label' => 'Cost Provenance', 'value' => 'Source is not retained on saved scenarios; treat this cost as a scenario input, not an accounting actual.'],
+                    ['label' => 'Current Monthly Sales (historical quantity basis unavailable)', 'value' => $result['current_monthly_sales']],
                     ['label' => 'Expected Growth %', 'value' => $result['expected_growth_percentage']],
                 ],
             ],
