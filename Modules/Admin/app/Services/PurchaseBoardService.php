@@ -7,6 +7,7 @@ use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Models\Attachment;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Support\OperationEnums;
+use Modules\Admin\Support\PurchaseEnums;
 use Modules\Branch\Models\Branch;
 
 /**
@@ -372,11 +373,26 @@ class PurchaseBoardService
                 }
 
                 $lines = $this->presenter->lines($op, $received[$op->id] ?? null);
+                $hasApprovedOverride = false;
                 foreach ($lines as &$line) {
                     $approved = $approvedInvoiceLines[$op->id][$line['rowId']] ?? null;
                     if ($approved !== null) {
+                        $hasApprovedOverride = true;
+                        $orderedUnitPrice = (int) $line['orderedUnitPriceHalalas'];
+                        $priceMatched = $approved['unitPriceHalalas'] !== null
+                            && $approved['unitPriceHalalas'] === $orderedUnitPrice;
                         $line['unitPriceHalalas'] = $approved['unitPriceHalalas'];
                         $line['totalHalalas'] = $approved['totalHalalas'];
+                        $line['receivedValueHalalas'] = $approved['totalHalalas'];
+                        $line['priceSegments'] = $approved['segments'];
+                        $line['priceMatched'] = $priceMatched;
+                        $lineMatchKey = match (true) {
+                            ! ($line['received'] ?? false) => 'pending',
+                            ($line['qtyMatched'] ?? null) === false || ! $priceMatched => 'diff',
+                            default => 'matched',
+                        };
+                        $line['lineMatch'] = PurchaseEnums::lineMatch($lineMatchKey);
+                        $line['diffNoteAr'] = $this->approvedLineDiffNote($line, $orderedUnitPrice, $approved);
                     }
                 }
                 unset($line);
@@ -392,7 +408,26 @@ class PurchaseBoardService
                 $stored = (int) $op->amount;
                 $vat = $stored > $ordered ? $stored - $ordered : null;
 
-                return $invoice + [
+                $match = $invoice['match'];
+                $matchLabelAr = $invoice['matchLabelAr'];
+                if ($hasApprovedOverride) {
+                    $anyDiff = false;
+                    $anyPending = false;
+                    foreach ($rows as $row) {
+                        $key = $row['lineMatch']['key'] ?? null;
+                        if ($key === 'diff') {
+                            $anyDiff = true;
+                        } elseif ($key === 'pending') {
+                            $anyPending = true;
+                        }
+                    }
+                    $match = $anyDiff ? 'diff' : ($anyPending ? 'review' : 'exact');
+                    $matchLabelAr = OperationEnums::match($match)['labelAr'] ?? $match;
+                }
+
+                return array_replace($invoice, [
+                    'match' => $match,
+                    'matchLabelAr' => $matchLabelAr,
                     'lines' => $rows,
                     'lineCount' => count($rows),
                     'documentedLineCount' => $documented,
@@ -403,7 +438,7 @@ class PurchaseBoardService
                     'vatSar' => $vat === null ? null : round($vat / 100, 2),
                     'attachments' => $attachments[$op->id] ?? [],
                     'attachmentsCount' => count($attachments[$op->id] ?? []),
-                ];
+                ]);
             }, $card['invoices']);
 
             return $card;
@@ -418,9 +453,9 @@ class PurchaseBoardService
      */
     private function line(array $line, Operation $op, array $history): array
     {
-        $unitPrice = (int) $line['unitPriceHalalas'];
+        $unitPrice = $line['unitPriceHalalas'] === null ? null : (int) $line['unitPriceHalalas'];
         $last = $this->lastArrivalPrice($line, $op, $history);
-        $delta = $last === null ? null : $unitPrice - $last;
+        $delta = ($last === null || $unitPrice === null) ? null : $unitPrice - $last;
 
         $doc = $line['documentation'] ?? null;
         $qty = $line['rcvQty'] ?? $line['ordQty'];
@@ -435,10 +470,11 @@ class PurchaseBoardService
             // «الكمية» column: what actually arrived, else what was ordered.
             'qty' => $qty,
             'unitPriceHalalas' => $unitPrice,
-            'unitPriceSar' => round($unitPrice / 100, 2),
+            'unitPriceSar' => $unitPrice === null ? null : round($unitPrice / 100, 2),
             'orderedUnitPriceHalalas' => (int) $line['orderedUnitPriceHalalas'],
             'totalHalalas' => (int) $line['totalHalalas'],
             'totalSar' => round((int) $line['totalHalalas'] / 100, 2),
+            'priceSegments' => $line['priceSegments'] ?? null,
             // «آخر سعر وصول» — the same item's price on this supplier's previous
             // invoice. null = first arrival, so the FE hides the delta chip.
             'lastArrivalPriceHalalas' => $last,
@@ -529,6 +565,32 @@ class PurchaseBoardService
         }
 
         return $out;
+    }
+
+    /**
+     * Build the Arabic discrepancy note when a final-approved direct-supplier
+     * line has a single changed price or multiple approved receipt prices.
+     *
+     * @param  array{unitPriceHalalas:?int,totalHalalas:int,segments:array<int, array{unitPriceHalalas:int,qty:float,totalHalalas:int}>}  $approved
+     */
+    private function approvedLineDiffNote(array $line, int $orderedUnitPrice, array $approved): ?string
+    {
+        $parts = [];
+        $diffQty = $line['diffQty'] ?? null;
+        if ($diffQty !== null && abs((float) $diffQty) >= 0.0001) {
+            $verb = $diffQty < 0 ? 'نقص' : 'زيادة';
+            $qtyStr = rtrim(rtrim(number_format(abs((float) $diffQty), 3, '.', ''), '0'), '.');
+            $parts[] = "{$verb} في الكمية: {$qtyStr} ".($line['unit'] ?? '').' ('.($line['item'] ?? '—').')';
+        }
+
+        if ($approved['unitPriceHalalas'] === null) {
+            $parts[] = 'فرق سعر: أسعار معتمدة متعددة';
+        } elseif ($approved['unitPriceHalalas'] !== $orderedUnitPrice) {
+            $delta = ($approved['unitPriceHalalas'] - $orderedUnitPrice) / 100;
+            $parts[] = 'فرق سعر: '.number_format($delta, 2).' ر.س للوحدة';
+        }
+
+        return $parts === [] ? null : implode(' · ', $parts);
     }
 
     /** An item is identified by its id when it has one, else by its name. */

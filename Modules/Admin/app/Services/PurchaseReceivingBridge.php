@@ -126,7 +126,7 @@ class PurchaseReceivingBridge
      * financial review. The PO and operation payloads remain untouched.
      *
      * @param  Operation[]  $ops
-     * @return array<string, array<string, array{unitPriceHalalas:int,totalHalalas:int}>>
+     * @return array<string, array<string, array{unitPriceHalalas:?int,totalHalalas:int,segments:array<int, array{unitPriceHalalas:int,qty:float,totalHalalas:int}>}>>
      */
     public function finalApprovedInvoiceLinesForMany(array $ops): array
     {
@@ -171,7 +171,7 @@ class PurchaseReceivingBridge
             $poItems = $order->items->keyBy(fn ($item) => (string) $item->id);
             $candidates = [];
             $ambiguousLines = [];
-            $seenUnitPrices = [];
+            $hasPriceChange = [];
 
             foreach ($order->goodsReceipts as $receipt) {
                 $evidence = $evidenceByReceipt->get((string) $receipt->id);
@@ -202,7 +202,7 @@ class PurchaseReceivingBridge
                 foreach ($receipt->items as $receiptItem) {
                     $poItemId = (string) $receiptItem->purchase_order_item_id;
                     $poItem = $poItems->get($poItemId);
-                    if ($poItem === null) {
+                    if ($poItem === null || $receiptItem->is_unlisted || (float) $receiptItem->quantity_available_posted <= 0) {
                         continue;
                     }
 
@@ -210,64 +210,75 @@ class PurchaseReceivingBridge
                         ?? BigDecimal::of((string) $poItem->unit_price);
                     $unitPriceHalalas = $invoicePrice->withPointMovedRight(2)
                         ->toScale(0, RoundingMode::HALF_UP)->toInt();
-                    if (isset($seenUnitPrices[$poItemId])
-                        && $seenUnitPrices[$poItemId] !== $unitPriceHalalas) {
-                        $ambiguousLines[$poItemId] = true;
-                        unset($candidates[$poItemId]);
-                    }
-                    $seenUnitPrices[$poItemId] = $unitPriceHalalas;
+                    $qty = (float) $receiptItem->quantity_available_posted;
 
                     if ($invoicePrice->isEqualTo((string) $poItem->unit_price)) {
-                        continue;
-                    }
-
-                    if (empty($authorizedLineIds[$receiptItem->id])) {
-                        $ambiguousLines[$poItemId] = true;
-                        unset($candidates[$poItemId]);
-
-                        continue;
-                    }
-
-                    $decisionId = $receipt->cost_adjustment_meta['price_approval_ids'][$receiptItem->id] ?? null;
-                    $snapshotDecisionId = $snapshotDecisionIds[$receiptItem->id] ?? null;
-                    if ($decisionId === null || (string) $decisionId !== (string) $snapshotDecisionId) {
-                        $ambiguousLines[$poItemId] = true;
-                        unset($candidates[$poItemId]);
-
-                        continue;
-                    }
-
-                    $approvedTotal = $approvedTargets[$receiptItem->id] ?? null;
-                    if (! is_numeric($approvedTotal)) {
-                        $ambiguousLines[$poItemId] = true;
-                        unset($candidates[$poItemId]);
-
-                        continue;
-                    }
-
-                    $candidate = [
-                        'unitPriceHalalas' => $unitPriceHalalas,
-                        'totalHalalas' => (int) $approvedTotal,
-                    ];
-                    if (isset($candidates[$poItemId])
-                        && $candidates[$poItemId]['unitPriceHalalas'] !== $candidate['unitPriceHalalas']) {
-                        $ambiguousLines[$poItemId] = true;
-                        unset($candidates[$poItemId]);
-
-                        continue;
-                    }
-                    if (isset($candidates[$poItemId])) {
-                        $candidates[$poItemId]['totalHalalas'] += $candidate['totalHalalas'];
+                        $lineTotalHalalas = BigDecimal::of((string) $poItem->unit_price)
+                            ->multipliedBy((string) $receiptItem->quantity_available_posted)
+                            ->withPointMovedRight(2)
+                            ->toScale(0, RoundingMode::HALF_UP)
+                            ->toInt();
                     } else {
-                        $candidates[$poItemId] = $candidate;
+                        if (empty($authorizedLineIds[$receiptItem->id])) {
+                            $ambiguousLines[$poItemId] = true;
+                            unset($candidates[$poItemId]);
+
+                            continue;
+                        }
+
+                        $decisionId = $receipt->cost_adjustment_meta['price_approval_ids'][$receiptItem->id] ?? null;
+                        $snapshotDecisionId = $snapshotDecisionIds[$receiptItem->id] ?? null;
+                        if ($decisionId === null || (string) $decisionId !== (string) $snapshotDecisionId) {
+                            $ambiguousLines[$poItemId] = true;
+                            unset($candidates[$poItemId]);
+
+                            continue;
+                        }
+
+                        $approvedTotal = $approvedTargets[$receiptItem->id] ?? null;
+                        if (! is_numeric($approvedTotal)) {
+                            $ambiguousLines[$poItemId] = true;
+                            unset($candidates[$poItemId]);
+
+                            continue;
+                        }
+
+                        $lineTotalHalalas = (int) $approvedTotal;
+                        $hasPriceChange[$poItemId] = true;
+                    }
+
+                    if (! isset($candidates[$poItemId])) {
+                        $candidates[$poItemId] = [
+                            'totalHalalas' => 0,
+                            'segments' => [],
+                        ];
+                    }
+
+                    $candidates[$poItemId]['totalHalalas'] += $lineTotalHalalas;
+                    if (isset($candidates[$poItemId]['segments'][$unitPriceHalalas])) {
+                        $candidates[$poItemId]['segments'][$unitPriceHalalas]['qty'] += $qty;
+                        $candidates[$poItemId]['segments'][$unitPriceHalalas]['totalHalalas'] += $lineTotalHalalas;
+                    } else {
+                        $candidates[$poItemId]['segments'][$unitPriceHalalas] = [
+                            'unitPriceHalalas' => $unitPriceHalalas,
+                            'qty' => $qty,
+                            'totalHalalas' => $lineTotalHalalas,
+                        ];
                     }
                 }
             }
 
             foreach ($candidates as $poItemId => $candidate) {
-                if (! isset($ambiguousLines[$poItemId])) {
-                    $out[$op->id][$poItemId] = $candidate;
+                if (isset($ambiguousLines[$poItemId]) || empty($hasPriceChange[$poItemId])) {
+                    continue;
                 }
+
+                $segments = array_values($candidate['segments']);
+                $out[$op->id][$poItemId] = [
+                    'unitPriceHalalas' => count($segments) === 1 ? $segments[0]['unitPriceHalalas'] : null,
+                    'totalHalalas' => $candidate['totalHalalas'],
+                    'segments' => $segments,
+                ];
             }
         }
 
