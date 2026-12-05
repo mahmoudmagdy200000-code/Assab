@@ -345,6 +345,67 @@ class T09EmployeeLedgerTest extends TestCase
         $this->acc()->get('/api/v1/company/me/employees/payroll/export?format=csv')->assertOk();
     }
 
+    /** EMP-02 / STMT-02: reconcile actual downloads through a rejected and a partial settlement. */
+    public function test_emp02_statement_csv_reconciles_posted_movements_after_head_review(): void
+    {
+        $this->travelTo(now()->startOfMonth()->addDays(3)->setTime(12, 0));
+        $month = now()->format('Y-m');
+        $base = "/api/v1/company/me/employees/{$this->empA->id}";
+        $reviews = '/api/v1/company/me/employee-settlements';
+        $head = $this->user('statement-head@ledger.test', 'head', 'all');
+        $description = 'سلفة, "نقدية"';
+
+        $advance = $this->acc()->postJson("/api/v1/accountant/employees/{$this->empA->id}/movements", [
+            'movementType' => 'debit', 'amount' => 5001, 'category' => 'advance',
+            'description' => $description, 'date' => now()->subDay()->toDateString(),
+        ])->assertCreated()->json();
+        $this->assertSame(-5001, $this->ledgerBalance($this->empA));
+        $this->move($this->empB, 'credit', 8799, 'bonus');
+
+        $proposal = ['amountHalalas' => 2002, 'reason' => 'Synthetic partial settlement'];
+        $first = $this->acc()->postJson("$base/settle-balance", $proposal)->assertCreated()->json('id');
+        $this->acc()->postJson("$reviews/$first/approve")->assertForbidden();
+        $this->actingAs($head, 'sanctum')->postJson("$reviews/$first/reject", [
+            'reason' => 'Synthetic review requires evidence',
+        ])->assertOk()->assertJsonPath('status', 'rejected');
+        $this->assertSame(-5001, $this->ledgerBalance($this->empA));
+
+        $second = $this->acc()->postJson("$base/settle-balance", $proposal)->assertCreated()->json('id');
+        $this->assertNotSame($first, $second);
+        $this->assertSame(-5001, $this->ledgerBalance($this->empA));
+        $settled = $this->actingAs($head, 'sanctum')->postJson("$reviews/$second/approve")
+            ->assertOk()->assertJsonPath('status', 'approved')->json();
+        $this->actingAs($head, 'sanctum')->postJson("$reviews/$second/approve")
+            ->assertConflict()->assertJsonPath('error.code', 'REQUEST_ALREADY_PROCESSED');
+        $this->assertSame(-2999, $this->ledgerBalance($this->empA));
+
+        $statement = $this->acc()->getJson("$base/movements?month=$month")->assertOk()->json();
+        $this->assertSame(2, $statement['movementCount']);
+        $this->assertSame(-2999, $statement['closingBalanceHalalas']);
+        $this->assertSame([$settled['ref'], $advance['ref']], array_column($statement['movements'], 'ref'));
+        $this->assertSame([-2999, -5001], array_column($statement['movements'], 'runningBalanceHalalas'));
+
+        $download = $this->acc()->get("$base/statement/export?format=csv&month=$month")->assertOk();
+        $path = $download->baseResponse->getFile()->getPathname();
+        $stream = fopen($path, 'rb');
+        try {
+            $rows = [];
+            while (($record = fgetcsv($stream, 0, ',', '"', '')) !== false) {
+                $rows[] = $record;
+            }
+        } finally {
+            fclose($stream);
+            unlink($path);
+        }
+        $this->assertCount(4, $rows, 'One heading, two movements and the closing balance');
+        $this->assertSame($settled['ref'], $rows[1][1]);
+        $this->assertSame(['دائن', '20.02', '-29.99'], array_slice($rows[1], 4));
+        $this->assertSame($advance['ref'], $rows[2][1]);
+        $this->assertSame([$description, 'مدين', '50.01', '-50.01'], array_slice($rows[2], 3));
+        $this->assertSame('الرصيد الختامي', $rows[3][3]);
+        $this->assertSame('-29.99', $rows[3][6]);
+    }
+
     public function test_statement_export_streams(): void
     {
         $this->move($this->empA, 'debit', 3000, 'advance');
