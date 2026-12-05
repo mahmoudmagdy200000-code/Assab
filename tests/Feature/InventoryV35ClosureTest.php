@@ -841,12 +841,20 @@ class InventoryV35ClosureTest extends TestCase
             ],
         ]);
 
+        $stock = BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->sole();
+        $opening = (float) $stock->available_quantity;
         $this->actingAs($this->accountant, 'sanctum')->postJson("/api/v1/company/me/waste/{$wasteOp->id}/approve")->assertOk();
+        $this->assertEquals($opening, $stock->fresh()->available_quantity);
+        $this->assertSame(0, EmployeeMovement::where('ref_operation_id', $wasteOp->id)->count());
         $this->actingAs($this->head, 'sanctum')->postJson("/api/v1/company/me/operations/{$wasteOp->id}/final-approve")->assertOk();
 
         // Both stock movement AND employee debit use frozen 2500 * 2 = 5000 halalas
         $this->assertSame(5000, (int) InventoryStockMovement::where('operation_id', $wasteOp->id)->where('movement_type', 'waste_out')->value('total_cost_halalas'));
         $this->assertSame(5000, (int) EmployeeMovement::where('ref_operation_id', $wasteOp->id)->sum('amount'));
+
+        $this->assertEquals($opening - 2, $stock->fresh()->available_quantity);
+        $this->assertSame(1, InventoryStockMovement::where('operation_id', $wasteOp->id)->where('movement_type', 'waste_out')->count());
+        $this->assertSame(1, EmployeeMovement::where('employee_id', $this->empA->id)->where('ref_operation_id', $wasteOp->id)->count());
 
         // Later purchase changes monthly weighted cost to 40.00 SAR (4000 halalas) -> frozen waste & charge stay 5000!
         app(MonthlyWeightedCostService::class)->recalculate(
@@ -870,6 +878,14 @@ class InventoryV35ClosureTest extends TestCase
 
     public function test_mahmoud_review_point5_multi_item_transfer_idempotency_and_receiver_branch_manager_only(): void
     {
+        // Distinct sender costs expose item mix-ups even when both lines move ten units.
+        foreach ([[$this->flour, 50, 1175], [$this->cup, 100, 225]] as [$item, $opening, $unitCost]) {
+            app(MonthlyWeightedCostService::class)->recalculate(
+                $this->company->id, $this->branchB->id, $item->id, now()->format('Y-m'),
+                $opening, $opening * $unitCost, 0, 0, 0, 0,
+                InventoryMonthlyCost::STATUS_APPROVED, $this->accountant->id
+            );
+        }
         $order = PurchaseOrder::create([
             'order_number' => 'IT-MULTI-001',
             'order_type' => OrderType::INTERNAL_TRANSFER,
@@ -938,6 +954,20 @@ class InventoryV35ClosureTest extends TestCase
                 'idempotency_key' => 'multi-idem-1',
             ])->assertOk();
         $this->assertTrue((bool) $replay->json('data.idempotent_replay'));
+        foreach ([[$this->flour, 50, 1175], [$this->cup, 100, 225]] as [$item, $opening, $unitCost]) {
+            foreach ([[$this->branchA, $opening + 10], [$this->branchB, $opening - 10]] as [$branch, $expected]) {
+                $stock = BranchInventory::where('branch_id', $branch->id)->where('item_id', $item->id)->sole();
+                $this->assertEquals($expected, $stock->available_quantity);
+            }
+            $incoming = InventoryStockMovement::where('branch_id', $this->branchA->id)
+                ->where('movement_type', 'transfer_in')->where('item_id', $item->id)->get();
+            $this->assertCount(2, $incoming);
+            $this->assertEquals(10, $incoming->sum('qty_delta'));
+            $this->assertEquals(10 * $unitCost, $incoming->sum('total_cost_halalas'));
+            foreach ($incoming as $movement) {
+                $this->assertSame($unitCost, (int) $movement->unit_cost_halalas);
+            }
+        }
         $this->assertSame(4, InventoryStockMovement::where('movement_type', 'transfer_in')->count());
     }
 }
