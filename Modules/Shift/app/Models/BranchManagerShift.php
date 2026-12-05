@@ -318,7 +318,7 @@ class BranchManagerShift extends Model
 
         // If transfer attempts exist, verify no retained unconfirmed returns
         if (! empty($handover->current_transfer_attempt_id)) {
-            $attempt = \Illuminate\Support\Facades\DB::table('shift_transfer_attempts')->where('id', $handover->current_transfer_attempt_id)->first();
+            $attempt = ShiftTransferAttempt::whereKey($handover->current_transfer_attempt_id)->first();
             if ($attempt) {
                 $attemptService = app(\Modules\Shift\Services\ShiftTransferAttemptService::class);
                 if ($attemptService->retained($attempt) > 0) {
