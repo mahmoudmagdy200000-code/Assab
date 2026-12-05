@@ -104,9 +104,22 @@ class AssetReceiveBridgeTest extends TestCase
 
     public function test_mobile_confirm_stamps_the_dashboard_row(): void
     {
-        $asset = $this->makeAsset();
-        AssetAssignedToBranch::dispatch($asset);
-        $receipt = PendingReceipt::where('asab_asset_id', $asset->id)->firstOrFail();
+        // FIX-01 / UAT-FA-01, 04, 05: carry one real registration through both clients' APIs.
+        $accountant = $this->accountant();
+        $created = $this->actingAs($accountant, 'sanctum')->postJson('/api/v1/accountant/assets', [
+            'name' => 'Fixture fridge',
+            'category' => 'kitchen',
+            'branchId' => $this->branch->id,
+            'cost' => 12345,
+        ])->assertCreated()->assertJsonPath('status', 'pending_branch');
+
+        $asset = Asset::withoutGlobalScope('tenant')->findOrFail($created->json('id'));
+        $receipt = PendingReceipt::where('asab_asset_id', $asset->id)->sole();
+        $confirm = "/api/v1/accountant/assets/{$asset->id}/confirm";
+        $this->postJson($confirm)->assertUnprocessable()
+            ->assertJsonPath('error.code', 'INVALID_STATUS_TRANSITION');
+        $this->assertSame('pending', $receipt->fresh()->status);
+        $this->assertSame('pending_branch', $asset->fresh()->status);
 
         $zone = \Modules\FixedAssets\Models\AssetZone::create(['name' => 'المطبخ', 'branch_id' => $this->branch->id, 'is_active' => true]);
         $type = \Modules\FixedAssets\Models\AssetType::create(['name' => 'أجهزة تبريد', 'is_active' => true]);
@@ -132,6 +145,16 @@ class AssetReceiveBridgeTest extends TestCase
         $this->assertSame($this->manager->id, $asset->received_by_id);
         $this->assertNotNull($asset->received_at);
         $this->assertSame('received', $receipt->fresh()->status);
+
+        $this->actingAs($accountant, 'sanctum')->postJson($confirm)->assertOk()
+            ->assertJsonPath('status', 'confirmed')->assertJsonPath('costHalalas', 12345);
+        $this->getJson('/api/v1/accountant/assets?'.http_build_query(['search' => $created->json('publicId')]))
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $asset->id)
+            ->assertJsonPath('data.0.receivedById', $this->manager->id)
+            ->assertJsonPath('data.0.status', 'confirmed')
+            ->assertJsonPath('data.0.bookValueHalalas', 12345);
+        $this->assertSame(1, PendingReceipt::where('asab_asset_id', $asset->id)->count());
     }
 
     public function test_branch_register_lists_dashboard_assets_in_sar_and_is_branch_scoped(): void
