@@ -12,6 +12,7 @@ use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\ErpBatch;
 use Modules\Admin\Models\Operation;
 use Modules\Branch\Models\Branch;
+use PhpOffice\PhpSpreadsheet\Reader\Xlsx;
 use Tests\TestCase;
 
 /**
@@ -222,6 +223,46 @@ class ErpBatchLifecycleTest extends TestCase
         // A non-head/admin role cannot read batch status/downloads.
         $accountant = $this->user($this->company->id, 'acc2@erp.test', 'accountant');
         $this->actingAs($accountant, 'sanctum')->getJson("/api/v1/erp/batches/{$batchId}/status")->assertStatus(403);
+    }
+
+    /** INTG-01 / DEC-01-03: reconcile posted operations to workbook + batch history. */
+    public function test_credit_workbook_reconciles_final_sources_once_and_preserves_unapproved_rows(): void
+    {
+        $day = now()->startOfDay();
+        $invoice = $this->finalOp('purchases', $day, 12345);
+        $credit = $this->finalOp('purchases', $day, -2346);
+        $unapproved = $this->finalOp('purchases', $day, 987);
+        $unapproved->update(['status' => Operation::STATUS_APPROVED]);
+
+        $batch = $this->asHead()->postJson('/api/v1/erp/batches', [])
+            ->assertCreated()->assertJsonPath('count', 1)->json('batches.0');
+        $baseUrl = '/api/v1/erp/batches/'.$batch['batchId'];
+        $this->asHead()->getJson($baseUrl.'/status')->assertOk()
+            ->assertJsonPath('operationCount', 2)
+            ->assertJsonPath('totalAmountHalalas', 9999)
+            ->assertJsonPath('status', 'exported');
+
+        $download = $this->asHead()->get($baseUrl.'/download.xlsx')->assertOk();
+        $workbook = (new Xlsx)->load($download->baseResponse->getFile()->getPathname());
+        $sheet = $workbook->getActiveSheet();
+        $this->assertSame('المبلغ (هللة)', $sheet->getCell('D1')->getValue());
+        $this->assertSame(3, $sheet->getHighestDataRow());
+        $amounts = [];
+        foreach ([2, 3] as $row) {
+            $amounts[$sheet->getCell("A{$row}")->getValue()] = $sheet->getCell("D{$row}")->getValue();
+            $this->assertSame('purchases', $sheet->getCell("B{$row}")->getValue());
+            $this->assertSame($this->branch->id, $sheet->getCell("C{$row}")->getValue());
+        }
+        $this->assertSame(12345, $amounts[$invoice->public_id] ?? null);
+        $this->assertSame(-2346, $amounts[$credit->public_id] ?? null);
+
+        $this->asHead()->postJson('/api/v1/erp/batches', [])->assertUnprocessable()
+            ->assertJsonPath('error.code', 'NO_ELIGIBLE_OPS');
+        $this->assertSame(1, ErpBatch::count());
+        $this->assertTrue($invoice->fresh()->erp_posted);
+        $this->assertTrue($credit->fresh()->erp_posted);
+        $this->assertFalse($unapproved->fresh()->erp_posted);
+        $this->assertSame(Operation::STATUS_APPROVED, $unapproved->fresh()->status);
     }
 
     // ── T10.7 admin ERP screen ──────────────────────────────────────────────────
