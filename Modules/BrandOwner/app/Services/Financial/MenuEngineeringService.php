@@ -72,6 +72,8 @@ class MenuEngineeringService
             'profitability_basis' => 'estimated_unit_margin_proxy',
             'costs_include_estimates' => $items->contains('cost_is_estimated', true),
             'estimated_cost_items_count' => $items->where('cost_is_estimated', true)->count(),
+            'po_proxy_cost_items_count' => $items->where('cost_source', 'latest_purchase_order_item')->count(),
+            'approved_invoice_cost_items_count' => $items->where('cost_source', 'latest_approved_invoice_cost')->count(),
 
             // is_high_profitability follows the doc formula: (q is stars || workhorses).
             'puzzles' => $this->overview($puzzles, $total, false),
@@ -95,9 +97,9 @@ class MenuEngineeringService
     {
         $branchItems = $this->data->branchItems($branchId);
 
-        // Real production cost per item (latest purchase price), fetched in one
-        // query to avoid an N+1; falls back to the ratio estimate per item.
-        $costMap = $this->data->latestPurchaseUnitCosts($branchItems->pluck('item_id')->all(), $branchId);
+        // Real production cost per item (approved invoice / received cost, or PO-price proxy),
+        // fetched in one query to avoid an N+1; falls back to the ratio estimate per item.
+        $costMap = $this->data->latestPurchaseCostDetails($branchItems->pluck('item_id')->all(), $branchId);
 
         $items = $branchItems->map(function ($bi) use ($costMap) {
             $price = (float) $bi->price;
@@ -302,21 +304,19 @@ class MenuEngineeringService
             ];
         }
 
+        $costBasis = $this->costBasisDescription($payload);
+
         $sections = [[
             'heading' => 'Quadrant Overview',
             'rows' => [
-                ['label' => 'Cost Basis', 'value' => $payload['costs_include_estimates']
-                    ? sprintf('%d item costs use the 40%% selling-price estimate.', $payload['estimated_cost_items_count'])
-                    : 'Received purchase prices from closed orders.'],
+                ['label' => 'Cost Basis', 'value' => $costBasis],
                 ['label' => 'Popularity Basis', 'value' => 'Branch stock quantity proxy; not recorded unit sales.'],
                 ['label' => 'Profitability Basis', 'value' => 'Estimated unit margin proxy; not realised item profit.'],
                 ...$quadrantRows,
             ],
             'note' => sprintf(
                 '%s Popularity uses branch stock quantity as a proxy for units sold. Profitability is an estimated margin proxy.',
-                $payload['costs_include_estimates']
-                    ? sprintf('%d item costs use the 40%% selling-price estimate.', $payload['estimated_cost_items_count'])
-                    : 'Item costs use received purchase prices from closed orders.',
+                $costBasis,
             ),
         ]];
 
@@ -346,5 +346,25 @@ class MenuEngineeringService
         }
 
         return $sections;
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function costBasisDescription(array $payload): string
+    {
+        $estimatedCount = (int) ($payload['estimated_cost_items_count'] ?? 0);
+        $poProxyCount = (int) ($payload['po_proxy_cost_items_count'] ?? 0);
+        $parts = [];
+
+        if ($estimatedCount > 0) {
+            $parts[] = sprintf('%d item costs use the 40%% selling-price estimate.', $estimatedCount);
+        }
+        if ($poProxyCount > 0) {
+            $parts[] = sprintf('%d item costs use the purchase-order unit price proxy (final invoice cost unavailable).', $poProxyCount);
+        }
+        if ($parts === []) {
+            return 'Approved invoice purchase costs from closed orders.';
+        }
+
+        return implode(' ', $parts);
     }
 }

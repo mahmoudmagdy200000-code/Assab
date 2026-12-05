@@ -67,7 +67,7 @@ class PriceSimulatorService
         $price = (float) $branchItem->price;
         $cost = $this->data->resolveItemCostDetails(
             $price,
-            $this->data->latestPurchaseUnitCosts([$itemId], $branchId)[$itemId] ?? null,
+            $this->data->latestPurchaseCostDetails([$itemId], $branchId)[$itemId] ?? null,
         );
 
         return [

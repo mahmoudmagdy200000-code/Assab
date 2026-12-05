@@ -10,10 +10,14 @@ use Modules\Aggregator\Models\Aggregator;
 use Modules\Branch\Models\Branch;
 use Modules\BrandOwner\Models\CashSalesTransferRequest;
 use Modules\Expense\Models\Expense;
+use Modules\Inventory\Models\InventoryStockMovement;
 use Modules\Inventory\Services\ConsumptionCostService;
 use Modules\Purchase\Models\BranchItem;
+use Modules\Purchase\Models\GoodsReceiptItem;
 use Modules\Purchase\Models\PurchaseOrderItem;
 use Modules\Purchase\Enums\OrderStatus;
+use Modules\Purchase\Services\DirectPurchaseReceiptService;
+use Modules\Purchase\Services\ReceiptPriceApprovalService;
 use Modules\Shift\Models\CashierShift;
 use Modules\Shift\Models\ShiftSalesBreakdown;
 
@@ -40,9 +44,11 @@ use Modules\Shift\Models\ShiftSalesBreakdown;
  *  - Item selling price ....... branch_item.price (branch-specific)
  *
  * PRODUCTION COST:
- *  - Real: the item's most recent positive purchase unit price
- *    (purchase_order_items.unit_price, latest by created_at), even when it exceeds
- *    the selling price.
+ *  - Approved invoice / received cost: latest closed-order receipt movements
+ *    (including approved INVOICE_VALUE_ADJUSTMENT) or authorized direct invoice
+ *    line price, even when it exceeds the selling price.
+ *  - PO-price proxy: purchase_order_items.unit_price when no finalized invoice
+ *    cost is available on the closed order.
  *  - Estimate: branch_item.price * self::COST_RATIO only when no positive purchase
  *    cost is available. Consumers expose the estimate's provenance.
  *
@@ -541,13 +547,26 @@ class FinancialDataService
     }
 
     /**
-     * Latest real purchase unit price per item id, from purchase_order_items.
-     * Ordered ascending so keyBy keeps the most recent row per item.
+     * Latest purchase unit cost per item id, preferring approved invoice /
+     * received movement cost over the original PO unit price.
      *
      * @param  array<int, string|null>  $itemIds
      * @return array<string, float> item_id => unit_price
      */
     public function latestPurchaseUnitCosts(array $itemIds, ?string $branchId = null): array
+    {
+        return collect($this->latestPurchaseCostDetails($itemIds, $branchId))
+            ->map(fn (array $details) => $details['cost'])
+            ->all();
+    }
+
+    /**
+     * Latest purchase unit cost and provenance per item id for a branch.
+     *
+     * @param  array<int, string|null>  $itemIds
+     * @return array<string, array{cost: float, is_estimated: bool, source: string}>
+     */
+    public function latestPurchaseCostDetails(array $itemIds, ?string $branchId = null): array
     {
         $itemIds = array_values(array_unique(array_filter($itemIds)));
 
@@ -555,17 +574,114 @@ class FinancialDataService
             return [];
         }
 
-        return PurchaseOrderItem::query()
+        $latestPoItems = PurchaseOrderItem::query()
             ->whereIn('item_id', $itemIds)
             ->where('quantity_received', '>', 0)
             ->whereHas('purchaseOrder', fn (Builder $query) => $query
                 ->where('branch_id', $branchId)
                 ->where('status', OrderStatus::CLOSED->value))
-            ->orderBy('created_at')
-            ->get(['item_id', 'unit_price'])
-            ->keyBy('item_id')
-            ->map(fn (PurchaseOrderItem $r) => (float) $r->unit_price)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
+            ->get(['id', 'item_id', 'unit_price'])
+            ->unique('item_id')
+            ->keyBy('item_id');
+
+        if ($latestPoItems->isEmpty()) {
+            return [];
+        }
+
+        $poItemIds = $latestPoItems->pluck('id')->all();
+        $latestReceiptItems = GoodsReceiptItem::query()
+            ->with(['goodsReceipt.invoice', 'goodsReceipt.purchaseOrder.branch'])
+            ->whereIn('purchase_order_item_id', $poItemIds)
+            ->where('quantity_received', '>', 0)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
+            ->get()
+            ->unique('purchase_order_item_id')
+            ->keyBy('purchase_order_item_id');
+
+        $receiptIds = $latestReceiptItems
+            ->pluck('goods_receipt_id')
+            ->filter()
+            ->unique()
+            ->values()
             ->all();
+
+        $movementsByReceiptAndItem = $receiptIds === []
+            ? collect()
+            : InventoryStockMovement::query()
+                ->where('branch_id', $branchId)
+                ->whereIn('item_id', $itemIds)
+                ->whereIn('source_type', ['goods_receipt', 'goods_receipt_excess_release'])
+                ->whereIn('source_id', $receiptIds)
+                ->whereIn('movement_type', ['purchase_in', 'purchase_cost_adjustment'])
+                ->get(['source_id', 'item_id', 'movement_type', 'qty_delta', 'total_cost_halalas', 'cost_source', 'meta'])
+                ->groupBy(fn (InventoryStockMovement $m) => $m->source_id.'|'.$m->item_id);
+
+        $directService = app(DirectPurchaseReceiptService::class);
+        $priceApprovalService = app(ReceiptPriceApprovalService::class);
+
+        $details = [];
+        foreach ($latestPoItems as $itemId => $poItem) {
+            /** @var GoodsReceiptItem|null $receiptItem */
+            $receiptItem = $latestReceiptItems->get($poItem->id);
+            $receipt = $receiptItem?->goodsReceipt;
+
+            if ($receiptItem !== null && $receipt !== null) {
+                $movements = $movementsByReceiptAndItem
+                    ->get($receipt->id.'|'.$itemId, collect())
+                    ->filter(function (InventoryStockMovement $m) use ($receiptItem): bool {
+                        $lineId = $m->meta['goods_receipt_item_id'] ?? null;
+
+                        return $lineId === null || (string) $lineId === (string) $receiptItem->id;
+                    });
+
+                $postedQty = (float) $movements->where('movement_type', 'purchase_in')->sum('qty_delta');
+                $totalCostHalalas = (int) $movements->sum('total_cost_halalas');
+                $meta = is_array($receipt->cost_adjustment_meta) ? $receipt->cost_adjustment_meta : [];
+                $hasInvoiceAdjustment = $movements->contains('cost_source', 'INVOICE_VALUE_ADJUSTMENT');
+                $hasCleanInvoice = $receipt->invoice !== null
+                    && empty($meta['pending_price_deltas'])
+                    && empty($meta['awaiting_corrected_document']);
+
+                if ($postedQty > 0 && $totalCostHalalas > 0) {
+                    $details[$itemId] = [
+                        'cost' => round(($totalCostHalalas / 100) / $postedQty, 2),
+                        'is_estimated' => false,
+                        'source' => ($hasInvoiceAdjustment || $hasCleanInvoice)
+                            ? 'latest_approved_invoice_cost'
+                            : 'latest_purchase_order_item',
+                    ];
+
+                    continue;
+                }
+
+                if ($receipt->invoice !== null && $directService->supports($receipt)) {
+                    $directPrice = $directService->priceFor($receipt, $receiptItem);
+                    $authorizedLines = $priceApprovalService->authorizedLines($receipt, $receipt->invoice);
+                    if ($directPrice !== null && $directPrice->isPositive() && in_array((string) $receiptItem->id, $authorizedLines, true)) {
+                        $details[$itemId] = [
+                            'cost' => round((float) (string) $directPrice, 2),
+                            'is_estimated' => false,
+                            'source' => 'latest_approved_invoice_cost',
+                        ];
+
+                        continue;
+                    }
+                }
+            }
+
+            if ((float) $poItem->unit_price > 0) {
+                $details[$itemId] = [
+                    'cost' => round((float) $poItem->unit_price, 2),
+                    'is_estimated' => false,
+                    'source' => 'latest_purchase_order_item',
+                ];
+            }
+        }
+
+        return $details;
     }
 
     /**
@@ -577,13 +693,22 @@ class FinancialDataService
     }
 
     /**
+     * @param  array{cost: float, is_estimated: bool, source: string}|float|null  $purchaseCost
      * @return array{cost: float, is_estimated: bool, source: string}
      */
-    public function resolveItemCostDetails(float $price, ?float $purchaseCost): array
+    public function resolveItemCostDetails(float $price, float|array|null $purchaseCost): array
     {
-        if ($purchaseCost !== null && $purchaseCost > 0) {
+        if (is_array($purchaseCost) && ($purchaseCost['cost'] ?? 0) > 0) {
             return [
-                'cost' => round($purchaseCost, 2),
+                'cost' => round((float) $purchaseCost['cost'], 2),
+                'is_estimated' => (bool) ($purchaseCost['is_estimated'] ?? false),
+                'source' => (string) ($purchaseCost['source'] ?? 'latest_purchase_order_item'),
+            ];
+        }
+
+        if (is_numeric($purchaseCost) && $purchaseCost > 0) {
+            return [
+                'cost' => round((float) $purchaseCost, 2),
                 'is_estimated' => false,
                 'source' => 'latest_purchase_order_item',
             ];
