@@ -3,6 +3,7 @@
 namespace Modules\BrandOwner\Services\Financial;
 
 use Illuminate\Support\Collection;
+use Modules\Admin\Services\MobileBranchScopeService;
 
 /**
  * Menu-engineering (BCG-style quadrant) report.
@@ -39,8 +40,12 @@ class MenuEngineeringService
             ? $this->data->resolvePeriod($comparedYear, $comparedMonth)
             : $this->data->previousMonth($period['year'], $period['month']);
 
-        // branch_id is optional: fall back to the first branch (DB default).
-        $branch = $this->data->resolveBranchRef($branchId);
+        // Resolve optional/default branch within the authenticated brand scope.
+        $allowedBranchIds = app(MobileBranchScopeService::class)->visibleBranchIds(auth()->user());
+        abort_if($allowedBranchIds === [], 403);
+        abort_if($branchId !== null && ! in_array($branchId, $allowedBranchIds, true), 403);
+
+        $branch = $this->data->resolveBranchRef($branchId ?? $allowedBranchIds[0]);
         $branchId = $branch['id'];
 
         $items = $this->classify($branchId);
@@ -63,6 +68,12 @@ class MenuEngineeringService
             'compared_month_name' => $compared['month_name'],
             'branch_id' => $branch['id'],
             'branch_name' => $branch['name'],
+            'popularity_basis' => 'branch_item_quantity_proxy',
+            'profitability_basis' => 'estimated_unit_margin_proxy',
+            'costs_include_estimates' => $items->contains('cost_is_estimated', true),
+            'estimated_cost_items_count' => $items->where('cost_is_estimated', true)->count(),
+            'po_proxy_cost_items_count' => $items->where('cost_source', 'latest_purchase_order_item')->count(),
+            'approved_invoice_cost_items_count' => $items->where('cost_source', 'latest_approved_invoice_cost')->count(),
 
             // is_high_profitability follows the doc formula: (q is stars || workhorses).
             'puzzles' => $this->overview($puzzles, $total, false),
@@ -86,19 +97,22 @@ class MenuEngineeringService
     {
         $branchItems = $this->data->branchItems($branchId);
 
-        // Real production cost per item (latest purchase price), fetched in one
-        // query to avoid an N+1; falls back to the ratio estimate per item.
-        $costMap = $this->data->latestPurchaseUnitCosts($branchItems->pluck('item_id')->all());
+        // Real production cost per item (approved invoice / received cost, or PO-price proxy),
+        // fetched in one query to avoid an N+1; falls back to the ratio estimate per item.
+        $costMap = $this->data->latestPurchaseCostDetails($branchItems->pluck('item_id')->all(), $branchId);
 
         $items = $branchItems->map(function ($bi) use ($costMap) {
             $price = (float) $bi->price;
-            $cost = $this->data->resolveItemCost($price, $costMap[$bi->item_id] ?? null);
+            $costDetails = $this->data->resolveItemCostDetails($price, $costMap[$bi->item_id] ?? null);
+            $cost = $costDetails['cost'];
             $unitMargin = $price - $cost;
             $qty = (float) $bi->quantity;
 
             return [
                 'price' => $price,
                 'cost' => $cost,
+                'cost_is_estimated' => $costDetails['is_estimated'],
+                'cost_source' => $costDetails['source'],
                 'unit_margin' => $unitMargin,
                 'qty' => $qty,
                 'amount' => $price * $qty,
@@ -290,9 +304,20 @@ class MenuEngineeringService
             ];
         }
 
+        $costBasis = $this->costBasisDescription($payload);
+
         $sections = [[
             'heading' => 'Quadrant Overview',
-            'rows' => $quadrantRows,
+            'rows' => [
+                ['label' => 'Cost Basis', 'value' => $costBasis],
+                ['label' => 'Popularity Basis', 'value' => 'Branch stock quantity proxy; not recorded unit sales.'],
+                ['label' => 'Profitability Basis', 'value' => 'Estimated unit margin proxy; not realised item profit.'],
+                ...$quadrantRows,
+            ],
+            'note' => sprintf(
+                '%s Popularity uses branch stock quantity as a proxy for units sold. Profitability is an estimated margin proxy.',
+                $costBasis,
+            ),
         ]];
 
         foreach (['stars', 'puzzles', 'workhorses', 'dogs'] as $key) {
@@ -321,5 +346,25 @@ class MenuEngineeringService
         }
 
         return $sections;
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function costBasisDescription(array $payload): string
+    {
+        $estimatedCount = (int) ($payload['estimated_cost_items_count'] ?? 0);
+        $poProxyCount = (int) ($payload['po_proxy_cost_items_count'] ?? 0);
+        $parts = [];
+
+        if ($estimatedCount > 0) {
+            $parts[] = sprintf('%d item costs use the 40%% selling-price estimate.', $estimatedCount);
+        }
+        if ($poProxyCount > 0) {
+            $parts[] = sprintf('%d item costs use the purchase-order unit price proxy (final invoice cost unavailable).', $poProxyCount);
+        }
+        if ($parts === []) {
+            return 'Approved invoice purchase costs from closed orders.';
+        }
+
+        return implode(' ', $parts);
     }
 }

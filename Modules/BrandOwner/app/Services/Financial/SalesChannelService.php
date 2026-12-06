@@ -12,7 +12,8 @@ use Illuminate\Support\Collection;
  * live on the aggregator, exposed through FinancialDataService::channelSales().
  * Every figure is computed through the shared FinancialDataService so the numbers
  * match the rest of the financial suite exactly. All returned values are plain
- * PHP scalars/arrays (no Eloquent models, no null numerics).
+ * PHP scalars/arrays. P&L-derived fields remain null when confirmed COGS is
+ * unavailable for the selected period.
  */
 class SalesChannelService
 {
@@ -57,8 +58,10 @@ class SalesChannelService
                 'total_sales' => $mainValue,
                 'total_profitability' => $totalProfitability,
                 'total_profitability_percentage' => $this->data->ratio($totalProfitability, $mainValue),
-                'net_profit_percentage' => (float) $pnl['profit_margin'],
-                'profit_margin_percentage' => (float) $pnl['profit_margin'],
+                'net_profit_percentage' => $pnl['profit_margin'],
+                'profit_margin_percentage' => $pnl['profit_margin'],
+                'cogs_status' => $pnl['cogs_status'],
+                'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
             ],
             'chart_data' => [
                 'main_month' => $period['month'],
@@ -97,8 +100,10 @@ class SalesChannelService
                     ['label' => 'Total Sales', 'value' => $mainValue],
                     ['label' => 'Total Profitability', 'value' => $totalProfitability],
                     ['label' => 'Total Profitability %', 'value' => $this->data->ratio($totalProfitability, $mainValue)],
-                    ['label' => 'Net Profit %', 'value' => (float) $pnl['profit_margin']],
-                    ['label' => 'Profit Margin %', 'value' => (float) $pnl['profit_margin']],
+                    ['label' => 'Net Profit %', 'value' => $pnl['profit_margin']],
+                    ['label' => 'Profit Margin %', 'value' => $pnl['profit_margin']],
+                    ['label' => 'COGS Status', 'value' => $pnl['cogs_status']],
+                    ['label' => 'COGS Availability', 'value' => $pnl['cogs_unavailable_reason']],
                 ],
             ],
             $this->channelsTable($channels),

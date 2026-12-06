@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Modules\Aggregator\Models\Aggregator;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
@@ -12,8 +13,15 @@ use Modules\BrandOwner\Mail\FinancialReportMail;
 use Modules\BrandOwner\Models\BrandOwner;
 use Modules\Cashier\Models\Cashier;
 use Modules\Expense\Models\Expense;
+use Modules\Inventory\Models\ConsumptionDailyCoverage;
+use Modules\Inventory\Models\ConsumptionDailyLine;
+use Modules\Inventory\Models\InventoryMonthlyCost;
+use Modules\Inventory\Models\InventoryStockMovement;
 use Modules\Purchase\Models\BranchItem;
+use Modules\Purchase\Models\GoodsReceipt;
+use Modules\Purchase\Models\GoodsReceiptItem;
 use Modules\Purchase\Models\Item;
+use Modules\Purchase\Models\PurchaseInvoice;
 use Modules\Purchase\Models\PurchaseOrder;
 use Modules\Purchase\Models\PurchaseOrderItem;
 use Modules\Shift\Enums\ShiftStatus;
@@ -61,6 +69,8 @@ class BrandOwnerFinancialReportingTest extends TestCase
         $this->seedRevenue();
         $this->seedCosts();
         $this->seedMenu();
+        $this->seedConfirmedMonthlyConsumption();
+        $this->allowFinancialBranch($this->branch->id);
     }
 
     // ----------------------------------------------------------------
@@ -140,9 +150,70 @@ class BrandOwnerFinancialReportingTest extends TestCase
         }
     }
 
+    /** Import complete daily coverage and an approved cost for 100,000 SAR COGS. */
+    private function seedConfirmedMonthlyConsumption(): void
+    {
+        $companyId = (string) Str::uuid();
+        $this->branch->update(['asab_company_id' => $companyId]);
+        $item = Item::query()->where('name', 'Beef Burger')->firstOrFail();
+        $period = now()->startOfMonth();
+        $days = $period->daysInMonth;
+
+        InventoryMonthlyCost::create([
+            'company_id' => $companyId,
+            'branch_id' => $this->branch->id,
+            'item_id' => $item->id,
+            'year_month' => $period->format('Y-m'),
+            'unit_cost_halalas' => 10000,
+            'status' => InventoryMonthlyCost::STATUS_APPROVED,
+        ]);
+
+        for ($day = 1; $day <= $days; $day++) {
+            $businessDate = $period->copy()->day($day)->toDateString();
+            $coverage = ConsumptionDailyCoverage::create([
+                'company_id' => $companyId,
+                'source_system' => 'external_pos',
+                'branch_id' => $this->branch->id,
+                'branch_code' => 'FINANCIAL-TEST',
+                'business_date' => $businessDate,
+                'revision' => 1,
+                'day_status' => 'COMPLETE',
+                'includes_waste' => false,
+                'source_ref' => 'financial-test-'.$day,
+                'content_hash' => hash('sha256', $businessDate.$item->id),
+                'status' => 'CONFIRMED',
+                'batch_id' => (string) Str::uuid(),
+                'confirmed_by_id' => $this->owner->id,
+                'confirmed_at' => now(),
+            ]);
+
+            if ($day === 1) {
+                ConsumptionDailyLine::create([
+                    'coverage_id' => $coverage->id,
+                    'company_id' => $companyId,
+                    'branch_id' => $this->branch->id,
+                    'business_date' => $businessDate,
+                    'item_id' => $item->id,
+                    'item_code' => 'BEEF-BURGER',
+                    'unit_code' => 'EA',
+                    'consumed_qty' => 1000,
+                    'included_waste_qty' => 0,
+                    'normal_consumed_qty' => 1000,
+                ]);
+            }
+        }
+    }
+
     private function actingAsOwner()
     {
         return $this->actingAs($this->owner, 'sanctum');
+    }
+
+    private function allowFinancialBranch(string $branchId): void
+    {
+        $scope = \Mockery::mock(\Modules\Admin\Services\MobileBranchScopeService::class)->makePartial();
+        $scope->shouldReceive('visibleBranchIds')->andReturn([$branchId]);
+        app()->instance(\Modules\Admin\Services\MobileBranchScopeService::class, $scope);
     }
 
     // ----------------------------------------------------------------
@@ -160,27 +231,80 @@ class BrandOwnerFinancialReportingTest extends TestCase
             ->assertJsonStructure([
                 'data' => [
                     'year', 'month', 'branch_id', 'branch_name',
-                    'summary' => ['total_revenue', 'total_expenses', 'net_profit', 'profit_margin_percentage', 'is_profit'],
-                    'chart' => ['turnover_total', 'direct_cost_total', 'gross_profit', 'grand_total_cost', 'profitability_amount', 'g_and_a_expenses', 'other_income_expenses', 'net_profit_and_loss'],
+                    'summary' => ['total_revenue', 'total_expenses', 'net_profit', 'profit_margin_percentage', 'is_profit', 'cogs_status', 'cogs_unavailable_reason'],
+                    'chart' => ['turnover_total', 'direct_cost_total', 'gross_profit', 'grand_total_cost', 'profitability_amount', 'g_and_a_expenses', 'other_income_expenses', 'net_profit_and_loss', 'cogs_status', 'cogs_unavailable_reason'],
                 ],
             ]);
 
         $this->assertEquals($this->branch->id, $res->json('data.branch_id'));
         $this->assertEquals($this->branch->name, $res->json('data.branch_name'));
 
-        // turnover 500k; direct 200k; operating 80k => gross 300k, total cost 280k, net 220k, margin 44%.
+        // Turnover 500k; imported COGS 100k; operating 80k => gross 400k, net 320k.
         $this->assertEquals(500000.0, $res->json('data.summary.total_revenue'));
-        $this->assertEquals(280000.0, $res->json('data.summary.total_expenses'));
-        $this->assertEquals(220000.0, $res->json('data.summary.net_profit'));
-        $this->assertEquals(44.0, $res->json('data.summary.profit_margin_percentage'));
+        $this->assertEquals(180000.0, $res->json('data.summary.total_expenses'));
+        $this->assertEquals(320000.0, $res->json('data.summary.net_profit'));
+        $this->assertEquals(64.0, $res->json('data.summary.profit_margin_percentage'));
+        $this->assertSame('available', $res->json('data.summary.cogs_status'));
         $this->assertTrue($res->json('data.summary.is_profit'));
-        $this->assertEquals(300000.0, $res->json('data.chart.gross_profit'));
-        $this->assertEquals(200000.0, $res->json('data.chart.direct_cost_total'));
+        $this->assertEquals(400000.0, $res->json('data.chart.gross_profit'));
+        $this->assertEquals(100000.0, $res->json('data.chart.direct_cost_total'));
         $this->assertEquals(80000.0, $res->json('data.chart.g_and_a_expenses'));
         $this->assertEquals(0.0, $res->json('data.chart.other_income_expenses'));
         // profitability_amount = turnover − grand_total_cost = net profit.
-        $this->assertEquals(220000.0, $res->json('data.chart.profitability_amount'));
-        $this->assertEquals(220000.0, $res->json('data.chart.net_profit_and_loss'));
+        $this->assertEquals(320000.0, $res->json('data.chart.profitability_amount'));
+        $this->assertEquals(320000.0, $res->json('data.chart.net_profit_and_loss'));
+    }
+
+    public function test_profit_and_loss_does_not_use_purchase_invoices_without_confirmed_consumption(): void
+    {
+        ConsumptionDailyLine::query()->where('branch_id', $this->branch->id)->delete();
+        ConsumptionDailyCoverage::query()->where('branch_id', $this->branch->id)->delete();
+
+        $response = $this->actingAsOwner()->getJson(
+            '/api/brand-owner/financial/profit-and-loss?branch_id='.$this->branch->id
+        )->assertStatus(200);
+
+        $response->assertJsonPath('data.summary.cogs_status', 'unavailable')
+            ->assertJsonPath('data.summary.net_profit', null)
+            ->assertJsonPath('data.chart.direct_cost_total', null)
+            ->assertJsonPath('data.chart.gross_profit', null);
+    }
+
+    public function test_brand_owner_cogs_delegates_only_authorized_company_branch_pairs(): void
+    {
+        $companyId = (string) \Illuminate\Support\Str::uuid();
+        $this->branch->update(['asab_company_id' => $companyId]);
+        $otherBranch = Branch::factory()->create([
+            'name' => 'Other Brand Branch',
+            'asab_company_id' => (string) \Illuminate\Support\Str::uuid(),
+        ]);
+        $this->allowFinancialBranch($this->branch->id);
+
+        $scopePair = [[
+            'companyId' => $companyId,
+            'branchId' => (string) $this->branch->id,
+        ]];
+        $costService = \Mockery::mock(\Modules\Inventory\Services\ConsumptionCostService::class);
+        $costService->shouldReceive('calculate')
+            ->twice()
+            ->with($scopePair, now()->startOfMonth()->toDateString(), now()->endOfMonth()->toDateString())
+            ->andReturn(['amount' => 30000, 'status' => 'available', 'reason' => null]);
+        app()->instance(\Modules\Inventory\Services\ConsumptionCostService::class, $costService);
+
+        $start = now()->startOfMonth();
+        $end = now()->endOfMonth();
+        $this->actingAsOwner();
+        $cogs = app(\Modules\BrandOwner\Services\Financial\FinancialDataService::class)
+            ->consumptionCostOfGoodsSold(null, $start, $end);
+        $this->assertEquals(300.0, $cogs['amount']);
+        $this->assertSame('available', $cogs['status']);
+        $this->assertNotSame($this->branch->id, $otherBranch->id);
+
+        $this->actingAsOwner()->getJson(
+            '/api/brand-owner/financial/profit-and-loss?branch_id='.$this->branch->id
+        )->assertStatus(200)
+            ->assertJsonPath('data.summary.cogs_status', 'available')
+            ->assertJsonPath('data.chart.direct_cost_total', 300);
     }
 
     public function test_profit_and_loss_defaults_to_first_branch_when_branch_id_omitted(): void
@@ -414,8 +538,13 @@ class BrandOwnerFinancialReportingTest extends TestCase
             ]);
 
         $this->assertContains($res->json('data.status'), ['very_safe', 'safe', 'at_break_even', 'risk', 'high_risk']);
-        // variable costs = direct cost 200k; contribution ratio 0.6.
-        $this->assertEquals(200000.0, $res->json('data.contribution_margin.variable_costs'));
+        // Variable costs come from imported consumption, not the 200k invoice spend.
+        $this->assertEquals(100000.0, $res->json('data.contribution_margin.variable_costs'));
+        $this->assertTrue($res->json('data.fixed_costs.is_estimated'));
+        $this->assertSame('quick_cash_expenses_apportioned_40_50_10', $res->json('data.fixed_costs.source'));
+        $this->assertEquals(32000.0, $res->json('data.fixed_costs.rent_and_utilities'));
+        $this->assertEquals(40000.0, $res->json('data.fixed_costs.salaries'));
+        $this->assertEquals(8000.0, $res->json('data.fixed_costs.insurance_and_licenses'));
     }
 
     public function test_break_even_analysis_defaults_to_first_branch_when_branch_id_omitted(): void
@@ -425,7 +554,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
         $res->assertStatus(200)->assertJsonPath('success', true);
         $this->assertEquals($this->branch->id, $res->json('data.branch_id'));
         $this->assertEquals('Riyadh Branch', $res->json('data.branch_name'));
-        $this->assertEquals(200000.0, $res->json('data.contribution_margin.variable_costs'));
+        $this->assertEquals(100000.0, $res->json('data.contribution_margin.variable_costs'));
     }
 
     // ----------------------------------------------------------------
@@ -499,6 +628,10 @@ class BrandOwnerFinancialReportingTest extends TestCase
             + $res->json('data.dogs.items_count')
             + $res->json('data.workhorses.items_count');
         $this->assertEquals(4, $total);
+        $this->assertTrue($res->json('data.costs_include_estimates'));
+        $this->assertEquals(4, $res->json('data.estimated_cost_items_count'));
+        $this->assertSame('branch_item_quantity_proxy', $res->json('data.popularity_basis'));
+        $this->assertSame('estimated_unit_margin_proxy', $res->json('data.profitability_basis'));
         $this->assertTrue($res->json('data.stars.is_high_profitability'));
         $this->assertFalse($res->json('data.dogs.is_high_profitability'));
     }
@@ -515,6 +648,14 @@ class BrandOwnerFinancialReportingTest extends TestCase
             + $res->json('data.dogs.items_count')
             + $res->json('data.workhorses.items_count');
         $this->assertEquals(4, $total);
+    }
+
+    public function test_menu_engineering_rejects_branch_outside_owner_scope(): void
+    {
+        $otherBranch = Branch::factory()->create(['name' => 'Other Brand Branch']);
+
+        $this->actingAsOwner()->getJson('/api/brand-owner/financial/menu-engineering?branch_id='.$otherBranch->id)
+            ->assertForbidden();
     }
 
     public function test_menu_engineering_export_and_email_without_period_or_branch(): void
@@ -588,6 +729,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
 
     public function test_price_simulator_flow(): void
     {
+        $this->allowFinancialBranch($this->branch->id);
         $item = Item::query()->where('name', 'Beef Burger')->first();
 
         $this->actingAsOwner()->getJson('/api/brand-owner/financial/price-simulator/items')
@@ -598,7 +740,8 @@ class BrandOwnerFinancialReportingTest extends TestCase
             '/api/brand-owner/financial/price-simulator/item-info?branch_id='.$this->branch->id.'&item_id='.$item->id
         );
         $info->assertStatus(200)
-            ->assertJsonStructure(['data' => ['item_id', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'expected_growth_percentage']]);
+            ->assertJsonStructure(['data' => ['item_id', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'current_monthly_sales_basis', 'expected_growth_percentage']])
+            ->assertJsonPath('data.current_monthly_sales_basis', 'branch_item_quantity_proxy');
         $this->assertEquals(45.0, $info->json('data.current_selling_price'));
 
         $sim = $this->actingAsOwner()->postJson('/api/brand-owner/financial/price-simulator/simulate', [
@@ -609,8 +752,9 @@ class BrandOwnerFinancialReportingTest extends TestCase
         ]);
         $sim->assertStatus(201)
             ->assertJsonStructure([
-                'data' => ['new_price', 'expected_sales', 'expected_sales_change_percentage', 'new_unit_profit', 'new_unit_profit_change_percentage', 'new_monthly_profit', 'profit_change', 'profit_change_percentage', 'date', 'branch_name', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'expected_growth_percentage'],
-            ]);
+                'data' => ['new_price', 'expected_sales', 'expected_sales_change_percentage', 'new_unit_profit', 'new_unit_profit_change_percentage', 'new_monthly_profit', 'profit_change', 'profit_change_percentage', 'date', 'branch_name', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'current_monthly_sales_basis', 'expected_growth_percentage'],
+            ])
+            ->assertJsonPath('data.current_monthly_sales_basis', 'branch_item_quantity_proxy');
         $this->assertEquals(50.0, $sim->json('data.new_price'));
 
         $saved = $this->actingAsOwner()->getJson('/api/brand-owner/financial/price-simulator/saved-scenarios')
@@ -619,31 +763,36 @@ class BrandOwnerFinancialReportingTest extends TestCase
             ->assertJsonStructure([
                 'data' => [[
                     'id',
-                    'details' => ['new_price', 'expected_sales', 'new_unit_profit', 'new_monthly_profit', 'profit_change', 'date', 'branch_name', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'expected_growth_percentage'],
+                    'details' => ['new_price', 'expected_sales', 'new_unit_profit', 'new_monthly_profit', 'profit_change', 'date', 'branch_name', 'item_name', 'current_selling_price', 'production_cost', 'current_monthly_sales', 'current_monthly_sales_basis', 'expected_growth_percentage'],
                 ]],
             ]);
         // The scenario id is exposed so the frontend can export/email a saved scenario.
         $this->assertNotEmpty($saved->json('data.0.id'));
         $this->assertEquals(50.0, $saved->json('data.0.details.new_price'));
+        $this->assertSame('not_recorded_for_saved_scenario', $saved->json('data.0.details.current_monthly_sales_basis'));
     }
 
     public function test_item_info_uses_real_latest_purchase_cost(): void
     {
+        $this->allowFinancialBranch($this->branch->id);
         // Beef Burger sells at 45; ratio fallback would be 18.0 (45 * 0.40).
         $item = Item::query()->where('name', 'Beef Burger')->first();
 
         $po = PurchaseOrder::factory()->create(['branch_id' => $this->branch->id]);
+        $po->update(['status' => \Modules\Purchase\Enums\OrderStatus::CLOSED]);
         // Older purchase at 20, newer at 12 — the latest (12) must win.
         PurchaseOrderItem::factory()->create([
             'purchase_order_id' => $po->id,
             'item_id' => $item->id,
             'unit_price' => 20.0,
+            'quantity_received' => 1,
             'created_at' => now()->subDays(10),
         ]);
         PurchaseOrderItem::factory()->create([
             'purchase_order_id' => $po->id,
             'item_id' => $item->id,
             'unit_price' => 12.0,
+            'quantity_received' => 1,
             'created_at' => now()->subDay(),
         ]);
 
@@ -654,6 +803,205 @@ class BrandOwnerFinancialReportingTest extends TestCase
         $info->assertStatus(200);
         // Real cost (latest purchase 12.0), not the 18.0 ratio estimate.
         $this->assertEquals(12.0, $info->json('data.production_cost'));
+    }
+
+    public function test_actual_item_cost_above_selling_price_is_preserved_as_a_loss(): void
+    {
+        $this->allowFinancialBranch($this->branch->id);
+        $item = Item::query()->where('name', 'Beef Burger')->firstOrFail();
+        $po = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branch->id,
+            'status' => \Modules\Purchase\Enums\OrderStatus::CLOSED,
+        ]);
+        PurchaseOrderItem::factory()->create([
+            'purchase_order_id' => $po->id,
+            'item_id' => $item->id,
+            'unit_price' => 60.0,
+            'quantity_received' => 1,
+        ]);
+
+        $this->actingAsOwner()->getJson(
+            '/api/brand-owner/financial/price-simulator/item-info?branch_id='.$this->branch->id.'&item_id='.$item->id
+        )->assertStatus(200)
+            ->assertJsonPath('data.production_cost', 60)
+            ->assertJsonPath('data.production_cost_is_estimated', false)
+            ->assertJsonPath('data.production_cost_source', 'latest_purchase_order_item')
+            ->assertJsonPath('data.current_monthly_sales_basis', 'branch_item_quantity_proxy');
+    }
+
+    public function test_bi_reports_use_approved_invoice_cost_over_original_po_price_and_preserve_loss(): void
+    {
+        $this->allowFinancialBranch($this->branch->id);
+        $item = Item::query()->where('name', 'Beef Burger')->firstOrFail();
+
+        BranchItem::query()
+            ->where('branch_id', $this->branch->id)
+            ->where('item_id', $item->id)
+            ->update(['price' => 46.00, 'quantity' => 10]);
+
+        $po = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branch->id,
+            'status' => \Modules\Purchase\Enums\OrderStatus::CLOSED,
+        ]);
+        $poItem = PurchaseOrderItem::factory()->create([
+            'purchase_order_id' => $po->id,
+            'item_id' => $item->id,
+            'unit_price' => 45.00,
+            'quantity_ordered' => 1,
+            'quantity_confirmed' => 1,
+            'quantity_received' => 1,
+        ]);
+
+        $receipt = GoodsReceipt::create([
+            'receipt_number' => 'GR-BI-4725',
+            'purchase_order_id' => $po->id,
+            'branch_id' => $this->branch->id,
+            'received_by' => $this->manager->id,
+            'status' => 'completed',
+            'cost_adjustment_status' => 'adjusted',
+        ]);
+        $receiptItem = GoodsReceiptItem::create([
+            'goods_receipt_id' => $receipt->id,
+            'purchase_order_item_id' => $poItem->id,
+            'item_id' => $item->id,
+            'item_name' => $item->name,
+            'unit_of_measurement' => 'unit',
+            'quantity_ordered' => 1,
+            'quantity_received' => 1,
+            'quantity_available_posted' => 1,
+            'unit_price' => 45.00,
+            'expected_total' => 45.00,
+            'received_total' => 45.00,
+        ]);
+        $invoice = PurchaseInvoice::create([
+            'invoice_number' => 'INV-BI-4725',
+            'goods_receipt_id' => $receipt->id,
+            'purchase_order_id' => $po->id,
+            'supplier_id' => $po->supplier_id,
+            'invoice_date' => today()->toDateString(),
+            'amount_before_tax' => 47.25,
+            'tax_rate' => 15.00,
+            'tax_amount' => 7.09,
+            'total_amount' => 54.34,
+            'final_amount' => 54.34,
+            'status' => 'pending',
+        ]);
+
+        InventoryStockMovement::create([
+            'idempotency_key' => 'bi-test-purchase-in-'.$receiptItem->id,
+            'company_id' => (string) $this->branch->asab_company_id,
+            'branch_id' => $this->branch->id,
+            'item_id' => $item->id,
+            'movement_type' => 'purchase_in',
+            'qty_delta' => 1.000,
+            'unit_cost_halalas' => 4500,
+            'total_cost_halalas' => 4500,
+            'source_type' => 'goods_receipt',
+            'source_id' => $receipt->id,
+            'revision' => 1,
+            'cost_source' => 'PO_UNIT_PRICE_PROVISIONAL',
+            'posted_at' => now(),
+            'created_by_id' => $this->manager->id,
+            'meta' => ['goods_receipt_item_id' => $receiptItem->id, 'purchase_order_item_id' => $poItem->id],
+        ]);
+        InventoryStockMovement::create([
+            'idempotency_key' => 'bi-test-invoice-adj-'.$receiptItem->id,
+            'company_id' => (string) $this->branch->asab_company_id,
+            'branch_id' => $this->branch->id,
+            'item_id' => $item->id,
+            'movement_type' => 'purchase_cost_adjustment',
+            'qty_delta' => 0.000,
+            'unit_cost_halalas' => 0,
+            'total_cost_halalas' => 225,
+            'source_type' => 'goods_receipt',
+            'source_id' => $receipt->id,
+            'revision' => 2,
+            'cost_source' => 'INVOICE_VALUE_ADJUSTMENT',
+            'posted_at' => now(),
+            'created_by_id' => $this->manager->id,
+            'meta' => [
+                'goods_receipt_item_id' => $receiptItem->id,
+                'purchase_invoice_id' => $invoice->id,
+                'approved_item_target_halalas' => 4725,
+            ],
+        ]);
+
+        $this->actingAsOwner()->getJson(
+            '/api/brand-owner/financial/price-simulator/item-info?branch_id='.$this->branch->id.'&item_id='.$item->id
+        )->assertStatus(200)
+            ->assertJsonPath('data.current_selling_price', 46)
+            ->assertJsonPath('data.production_cost', 47.25)
+            ->assertJsonPath('data.production_cost_is_estimated', false)
+            ->assertJsonPath('data.production_cost_source', 'latest_approved_invoice_cost');
+
+        $this->actingAsOwner()->postJson('/api/brand-owner/financial/price-simulator/simulate', [
+            'branch_id' => $this->branch->id,
+            'item_id' => $item->id,
+            'change_price' => 46.00,
+            'expected_growth_decline' => 0.0,
+        ])->assertStatus(201)
+            ->assertJsonPath('data.production_cost', 47.25)
+            ->assertJsonPath('data.production_cost_source', 'latest_approved_invoice_cost')
+            ->assertJsonPath('data.new_unit_profit', -1.25)
+            ->assertJsonPath('data.new_monthly_profit', -12.5);
+
+        $this->actingAsOwner()->getJson('/api/brand-owner/financial/menu-engineering?branch_id='.$this->branch->id)
+            ->assertStatus(200)
+            ->assertJsonPath('data.approved_invoice_cost_items_count', 1)
+            ->assertJsonPath('data.po_proxy_cost_items_count', 0)
+            ->assertJsonPath('data.estimated_cost_items_count', 3);
+    }
+
+    public function test_menu_engineering_export_labels_po_proxy_separately_from_approved_invoice_cost(): void
+    {
+        Storage::fake('public');
+        $this->allowFinancialBranch($this->branch->id);
+        $item = Item::query()->where('name', 'Beef Burger')->firstOrFail();
+
+        $po = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branch->id,
+            'status' => \Modules\Purchase\Enums\OrderStatus::CLOSED,
+        ]);
+        PurchaseOrderItem::factory()->create([
+            'purchase_order_id' => $po->id,
+            'item_id' => $item->id,
+            'unit_price' => 45.00,
+            'quantity_received' => 1,
+        ]);
+
+        $this->actingAsOwner()->getJson('/api/brand-owner/financial/menu-engineering?branch_id='.$this->branch->id)
+            ->assertStatus(200)
+            ->assertJsonPath('data.po_proxy_cost_items_count', 1)
+            ->assertJsonPath('data.approved_invoice_cost_items_count', 0);
+
+        $export = $this->actingAsOwner()->postJson('/api/brand-owner/financial/menu-engineering/export', [
+            'branch_id' => $this->branch->id,
+            'format_type' => 'excel',
+        ])->assertStatus(200);
+
+        $path = parse_url($export->json('data.file_url'), PHP_URL_PATH);
+        $relativePath = ltrim(str_replace('/storage/', '', (string) $path), '/');
+        $csv = Storage::disk('public')->get($relativePath);
+        $this->assertStringContainsString('purchase-order unit price proxy (final invoice cost unavailable)', $csv);
+        $this->assertStringNotContainsString('Received purchase prices from closed orders', $csv);
+    }
+
+    public function test_profit_vs_cash_does_not_claim_pending_supplier_invoices_are_unpaid_debts(): void
+    {
+        Expense::factory()->create([
+            'branch_manager_id' => $this->manager->id,
+            'origin_branch_id' => $this->branch->id,
+            'expense_type' => 'single_invoice',
+            'status' => 'pending',
+            'payment_method' => 'supplier',
+            'total_amount' => 1250,
+        ]);
+
+        $this->actingAsOwner()->getJson('/api/brand-owner/financial/profit-vs-cash-reconciliation')
+            ->assertStatus(200)
+            ->assertJsonPath('data.supplier_obligations.total', 1250)
+            ->assertJsonPath('data.supplier_obligations.payment_status_confirmed', false)
+            ->assertJsonPath('data.supplier_obligations.reason', 'Pending supplier invoices recorded in Assab. Payment status is tracked in the external accounting system.');
     }
 
     // ----------------------------------------------------------------

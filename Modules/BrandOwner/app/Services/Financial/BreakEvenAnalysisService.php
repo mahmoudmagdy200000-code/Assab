@@ -75,17 +75,26 @@ class BreakEvenAnalysisService
         $pnl = $this->data->profitAndLoss($branchId, $period['start'], $period['end']);
         $fixed = $this->data->fixedCosts($branchId, $period['start'], $period['end']);
 
-        $variableCosts = (float) $pnl['direct_cost'];
+        $variableCosts = $pnl['direct_cost'];
         $turnover = (float) $pnl['turnover'];
 
-        $contributionRatio = $turnover > 0 ? ($turnover - $variableCosts) / $turnover : 0.0;
-        $breakEven = $contributionRatio > 0 ? $fixed['total_fixed'] / $contributionRatio : 0.0;
+        $available = $variableCosts !== null;
+        $contributionRatio = $available
+            ? ($turnover > 0 ? ($turnover - $variableCosts) / $turnover : 0.0)
+            : null;
+        $breakEven = $contributionRatio !== null && $contributionRatio > 0
+            ? $fixed['total_fixed'] / $contributionRatio
+            : ($available ? 0.0 : null);
 
-        $r = $breakEven > 0 ? $turnover / $breakEven : ($turnover > 0 ? 2.0 : 0.0);
-        $status = $this->status($r);
-        $currentPointPosition = round(min(100, $r * 50), 2);
+        $r = $breakEven !== null
+            ? ($breakEven > 0 ? $turnover / $breakEven : ($turnover > 0 ? 2.0 : 0.0))
+            : null;
+        $status = $r === null ? 'data_unavailable' : $this->status($r);
+        $currentPointPosition = $r === null ? null : round(min(100, $r * 50), 2);
 
-        $grossProfitMarginPct = $this->data->ratio($turnover - $variableCosts, $turnover);
+        $grossProfitMarginPct = $variableCosts === null
+            ? null
+            : $this->data->ratio($turnover - $variableCosts, $turnover);
 
         return [
             'year' => $period['year'],
@@ -95,11 +104,13 @@ class BreakEvenAnalysisService
             'branch_id' => $branch['id'],
             'branch_name' => $branch['name'],
             'status' => $status,
+            'data_available' => $available,
+            'unavailable_reason' => $pnl['cogs_unavailable_reason'],
             'current_point_position' => $currentPointPosition,
             'metrics' => [
                 'current_point_x' => $turnover,
-                'current_point_y' => (float) $pnl['net_profit'],
-                'fixed_cost_x' => round($breakEven, 2),
+                'current_point_y' => $pnl['net_profit'],
+                'fixed_cost_x' => $breakEven === null ? null : round($breakEven, 2),
                 'fixed_cost_y' => 0.0,
             ],
             'fixed_costs' => [
@@ -107,6 +118,8 @@ class BreakEvenAnalysisService
                 'salaries' => (float) $fixed['salaries'],
                 'insurance_and_licenses' => (float) $fixed['insurance_and_licenses'],
                 'total_fixed' => (float) $fixed['total_fixed'],
+                'is_estimated' => $fixed['is_estimated'],
+                'source' => $fixed['source'],
             ],
             'contribution_margin' => [
                 'gross_profit_margin' => $grossProfitMarginPct,
@@ -114,8 +127,8 @@ class BreakEvenAnalysisService
             ],
             'formula' => [
                 'fixed_costs' => (float) $fixed['total_fixed'],
-                'contribution_margin' => round($contributionRatio, 4),
-                'result' => round($breakEven, 2),
+                'contribution_margin' => $contributionRatio === null ? null : round($contributionRatio, 4),
+                'result' => $breakEven === null ? null : round($breakEven, 2),
             ],
         ];
     }
@@ -167,6 +180,7 @@ class BreakEvenAnalysisService
                     ['label' => 'Salaries', 'value' => $payload['fixed_costs']['salaries']],
                     ['label' => 'Insurance & Licenses', 'value' => $payload['fixed_costs']['insurance_and_licenses']],
                     ['label' => 'Total Fixed', 'value' => $payload['fixed_costs']['total_fixed']],
+                    ['label' => 'Estimate Basis', 'value' => 'Apportioned from quick-cash expenses using a 40/50/10 split'],
                 ],
             ],
             [

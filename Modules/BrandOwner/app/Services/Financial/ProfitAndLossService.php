@@ -42,6 +42,8 @@ class ProfitAndLossService
                 'net_profit' => $pnl['net_profit'],
                 'profit_margin_percentage' => $pnl['profit_margin'],
                 'is_profit' => $pnl['is_profit'],
+                'cogs_status' => $pnl['cogs_status'],
+                'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
             ],
             'chart' => [
                 'turnover_total' => $pnl['turnover'],
@@ -53,6 +55,8 @@ class ProfitAndLossService
                 'g_and_a_expenses' => $pnl['operating_expenses'],
                 'other_income_expenses' => 0.0,
                 'net_profit_and_loss' => $pnl['net_profit'],
+                'cogs_status' => $pnl['cogs_status'],
+                'cogs_unavailable_reason' => $pnl['cogs_unavailable_reason'],
             ],
         ];
     }
@@ -128,7 +132,9 @@ class ProfitAndLossService
                     ['label' => 'Total Expenses', 'value' => $summary['total_expenses']],
                     ['label' => 'Net Profit', 'value' => $summary['net_profit']],
                     ['label' => 'Profit Margin (%)', 'value' => $summary['profit_margin_percentage']],
-                    ['label' => 'Is Profit', 'value' => $summary['is_profit'] ? 'Yes' : 'No'],
+                    ['label' => 'Is Profit', 'value' => $summary['is_profit'] === null ? 'Unavailable' : ($summary['is_profit'] ? 'Yes' : 'No')],
+                    ['label' => 'COGS Status', 'value' => $summary['cogs_status']],
+                    ['label' => 'COGS Availability', 'value' => $summary['cogs_unavailable_reason']],
                 ],
             ],
             [
@@ -137,6 +143,8 @@ class ProfitAndLossService
                     ['label' => 'Turnover Total', 'value' => $chart['turnover_total']],
                     ['label' => 'Direct Cost Total', 'value' => $chart['direct_cost_total']],
                     ['label' => 'Gross Profit', 'value' => $chart['gross_profit']],
+                    ['label' => 'COGS Status', 'value' => $chart['cogs_status']],
+                    ['label' => 'COGS Availability', 'value' => $chart['cogs_unavailable_reason']],
                     ['label' => 'Grand Total Cost', 'value' => $chart['grand_total_cost']],
                     ['label' => 'Profitability Amount', 'value' => $chart['profitability_amount']],
                     ['label' => 'G&A Expenses', 'value' => $chart['g_and_a_expenses']],

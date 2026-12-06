@@ -6,11 +6,14 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabBrand;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\Attachment;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\ErpBatchService;
 use Modules\Admin\Services\HeadMetricsService;
+use Modules\Admin\Services\TenantBranchResolver;
+use Modules\Admin\Support\TenantContext;
 use Modules\Branch\Models\Branch;
 
 /**
@@ -206,7 +209,24 @@ class HeadController extends AsabController
     public function reportsOwner(Request $request): JsonResponse
     {
         return $this->run(function () {
-            $posted = Operation::where('erp_posted', true);
+            $tenant = app(TenantContext::class);
+            $companyIds = $tenant->hasTenant() ? $tenant->companyIds() : [];
+            if ($companyIds === [] && $tenant->isGlobalAdmin()) {
+                $companyIds = AsabCompany::query()->pluck('id')->all();
+            }
+            $branches = Branch::query()->whereIn('asab_company_id', $companyIds);
+            $allowedBranchIds = app(TenantBranchResolver::class)->legacyBranchIds($tenant);
+            if ($allowedBranchIds !== null) {
+                $branches->whereIn('id', $allowedBranchIds);
+            }
+            $branchIds = $branches->pluck('id')->all();
+            $periodEnd = now();
+            $periodStart = $periodEnd->copy()->startOfMonth();
+
+            $posted = Operation::where('erp_posted', true)
+                ->where('status', Operation::STATUS_FINAL)
+                ->whereIn('branch_id', $branchIds)
+                ->whereBetween('erp_posted_at', [$periodStart, $periodEnd]);
             $sales = (int) (clone $posted)->where('module_key', 'sales')->sum('amount');
             $expenses = (int) (clone $posted)->where('module_key', 'expenses')->sum('amount');
             $purchases = (int) (clone $posted)->where('module_key', 'purchases')->sum('amount');
@@ -214,13 +234,14 @@ class HeadController extends AsabController
 
             // Real baseline (B-H5): net position posted this month vs last month,
             // so the FE drops its hardcoded September constants.
-            $thisMonthNet = $this->postedNet(now()->startOfMonth(), now());
-            $prevStart = now()->subMonthNoOverflow()->startOfMonth();
-            $prevNet = $this->postedNet($prevStart, now()->startOfMonth()->subSecond());
+            $thisMonthNet = $this->postedNet($periodStart, $periodEnd, $branchIds);
+            $prevStart = $periodStart->copy()->subMonthNoOverflow();
+            $prevEnd = $periodStart->copy()->subSecond();
+            $prevNet = $this->postedNet($prevStart, $prevEnd, $branchIds);
             $netPctChange = $prevNet !== 0 ? round((($thisMonthNet - $prevNet) / abs($prevNet)) * 100, 1) : null;
 
             return $this->ok([
-                'period' => ['label' => now()->format('Y-m'), 'from' => now()->startOfMonth()->toIso8601String(), 'to' => now()->toIso8601String()],
+                'period' => ['label' => $periodEnd->format('Y-m'), 'from' => $periodStart->toIso8601String(), 'to' => $periodEnd->toIso8601String()],
                 'headline' => [
                     'netPosition' => $net,
                     'salesPosted' => $sales,
@@ -240,9 +261,11 @@ class HeadController extends AsabController
     }
 
     /** Net (sales − expenses − purchases) of ERP-posted ops within a window. */
-    private function postedNet(\Carbon\CarbonInterface $from, \Carbon\CarbonInterface $to): int
+    private function postedNet(\Carbon\CarbonInterface $from, \Carbon\CarbonInterface $to, array $branchIds): int
     {
         $sumFor = fn (string $module) => (int) Operation::where('erp_posted', true)
+            ->where('status', Operation::STATUS_FINAL)
+            ->whereIn('branch_id', $branchIds)
             ->where('module_key', $module)
             ->whereBetween('erp_posted_at', [$from, $to])->sum('amount');
 
