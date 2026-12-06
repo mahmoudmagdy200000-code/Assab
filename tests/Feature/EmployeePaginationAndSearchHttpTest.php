@@ -181,7 +181,7 @@ class EmployeePaginationAndSearchHttpTest extends TestCase
         $this->assertSame(2, $body['meta']['totalPages'], 'meta.totalPages correctly computes 2 pages for 120 items at pageSize 100');
     }
 
-    public function test_cor_05_03_name_search_q_searches_only_names_not_emp_number(): void
+    public function test_cor_05_03_q_searches_names_and_formatted_employee_numbers(): void
     {
         // 1. Search for 'Ahmed' in Branch A -> exactly 60 employees
         $resAhmed = $this->actingAs($this->accountantA, 'sanctum')
@@ -195,13 +195,13 @@ class EmployeePaginationAndSearchHttpTest extends TestCase
             $this->assertStringContainsString('Ahmed', $emp['name']);
         }
 
-        // 2. Search by employee number using 'q' filter -> returns ZERO matches because 'q' searches 'name'
+        // 2. Search by employee number using 'q' filter while preserving branch scope
         $resEmpNumViaQ = $this->actingAs($this->accountantA, 'sanctum')
             ->getJson("/api/v1/company/me/employees?branchId={$this->branchA->id}&q=EMP-A001&pageSize=100")
             ->assertOk();
 
-        $this->assertSame(0, $resEmpNumViaQ->json('meta.total'), "Backend 'q' searches only 'name' and does not match 'emp_number'");
-        $this->assertEmpty($resEmpNumViaQ->json('data'));
+        $this->assertSame(1, $resEmpNumViaQ->json('meta.total'));
+        $this->assertSame('EMP-A001', $resEmpNumViaQ->json('data.0.empNumber'));
 
         // 3. Search by employee number using dedicated 'empNumber' filter -> returns exactly 1 match
         $resExactNum = $this->actingAs($this->accountantA, 'sanctum')

@@ -68,7 +68,20 @@ class EmployeeController extends AsabController
             $rawNeedle = $request->query('q');
             if ($rawNeedle !== null && trim((string) $rawNeedle) !== '') {
                 $needle = trim((string) $rawNeedle);
-                $q->where('name', 'like', '%'.$needle.'%');
+                $q->where(function ($w) use ($needle) {
+                    $w->where('name', 'like', '%'.$needle.'%');
+
+                    if (preg_match('/^(?:EMP-?)?(\d+)$/i', $needle, $matches)) {
+                        $digits = (int) $matches[1];
+                        $w->orWhereIn('emp_number', array_unique([
+                            $needle,
+                            'EMP-'.str_pad((string) $digits, 4, '0', STR_PAD_LEFT),
+                            (string) $digits,
+                        ]));
+                    } else {
+                        $w->orWhere('emp_number', 'like', '%'.$needle.'%');
+                    }
+                });
             }
             $p = $q->orderBy('name')->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
 
