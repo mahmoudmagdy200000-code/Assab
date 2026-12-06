@@ -236,10 +236,24 @@ class PurchaseStage4FiltersExportAndAttachmentSecurityTest extends TestCase
         $this->assertStringNotContainsString('Whole Milk', $csvContent);
         $this->assertStringNotContainsString('GR-FOREIGN-999', $csvContent);
 
-        // Filtered XLSX export succeeds
-        $this->actingAs($this->accountantA, 'sanctum')
+        $xlsx = $this->actingAs($this->accountantA, 'sanctum')
             ->get("/api/v1/company/me/purchases/export?format=xlsx&supplierId={$this->supplierA1->id}")
             ->assertOk()
             ->assertHeader('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+
+        $workbook = \PhpOffice\PhpSpreadsheet\IOFactory::load($xlsx->baseResponse->getFile()->getPathname());
+        try {
+            $rows = $workbook->getActiveSheet()->toArray();
+            $this->assertCount(2, $rows, 'The selection contains one authorized invoice line plus headings.');
+            $cells = array_combine($rows[0], $rows[1]);
+            $this->assertSame('Fresh Farms', $cells['المورد']);
+            $this->assertSame('GR-STAGE4-001', $cells['معرف الاستلام']);
+            $this->assertSame('INV-1234', $cells['رقم الفاتورة']);
+            $this->assertSame('Organic Tomatoes', $cells['اسم الصنف']);
+            $this->assertSame('kg', $cells['الوحدة']);
+            $this->assertSame('12.34', (string) $cells['الإجمالي (ر.س)']);
+        } finally {
+            $workbook->disconnectWorksheets();
+        }
     }
 }
