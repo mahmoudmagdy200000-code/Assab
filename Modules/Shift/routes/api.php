@@ -40,7 +40,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // CASH-16 / BE-16: Cashier debt repayment handover without shift reopening
     Route::post('shifts/repayments', [\Modules\Shift\Http\Controllers\HandoverSettlementController::class, 'submitRepayment'])
-        ->name('shifts.repayments.submit');
+        ->name('shifts.repayments.submit')
+        ->middleware('asab.idempotency:optional,transaction,legacy');
     Route::post('shifts/repayments/{repayment}/confirm', [\Modules\Shift\Http\Controllers\HandoverSettlementController::class, 'confirmRepayment'])
         ->name('shifts.repayments.confirm');
 });

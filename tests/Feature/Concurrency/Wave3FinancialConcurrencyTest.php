@@ -30,6 +30,7 @@ use Modules\Shift\Models\ShiftReportAggregate;
 use Modules\Shift\Models\ShiftReportManagerReview;
 use Modules\Shift\Models\ShiftReportRevision;
 use Symfony\Component\Process\Process;
+use Tests\Support\ApprovesCashierShortages;
 use Tests\TestCase;
 
 /**
@@ -60,6 +61,8 @@ use Tests\TestCase;
  */
 class Wave3FinancialConcurrencyTest extends TestCase
 {
+    use ApprovesCashierShortages;
+
     private array $workers = [];
     private ?string $barriersDir = null;
     private array $createdCompanyIds = [];
@@ -168,6 +171,23 @@ class Wave3FinancialConcurrencyTest extends TestCase
         } catch (\Throwable) {}
 
         parent::tearDown();
+    }
+
+    private function postRepayableCashierShortage(Cashier $cashier, BranchManager $manager): void
+    {
+        $template = Shift::factory()->create(['branch_id' => $cashier->branch_id]);
+        $shift = CashierShift::create([
+            'cashier_id' => $cashier->id,
+            'shift_id' => $template->id,
+            'branch_id' => $cashier->branch_id,
+            'shift_date' => today(),
+            'status' => 'not_started',
+            'opening_balance' => '0.00',
+        ]);
+        $this->approveCashierShortage($shift, $cashier, $manager);
+        $posting = ShiftLiabilityPosting::where('cashier_shift_id', $shift->id)->sole();
+        $this->assertSame(2000, $posting->delta_halalas);
+        $this->assertFixtureVisibleFromIndependentConnection('cashier_custody_transactions', 'id', $posting->ledger_id);
     }
 
     /**
@@ -835,14 +855,7 @@ PHP;
         $this->createdManagerIds[] = $manager->id;
         $this->createdCashierIds[] = $cashier->id;
 
-        // Cashier has exactly 20.00 SAR (2,000 halalas) custody debt
-        CashierCustodyTransaction::create([
-            'cashier_id' => $cashier->id,
-            'transaction_type' => 'Shortage Liability',
-            'amount' => 20.00,
-            'is_cash_in' => true,
-            'transaction_date' => now()->subDay(),
-        ]);
+        $this->postRepayableCashierShortage($cashier, $manager);
 
         $this->assertFixtureVisibleFromIndependentConnection('cashiers', 'id', $cashier->id);
 
@@ -934,14 +947,7 @@ PHP;
         $this->createdManagerIds[] = $manager->id;
         $this->createdCashierIds[] = $cashier->id;
 
-        // Cashier has exactly 20.00 SAR (2,000 halalas) custody debt
-        CashierCustodyTransaction::create([
-            'cashier_id' => $cashier->id,
-            'transaction_type' => 'Shortage Liability',
-            'amount' => 20.00,
-            'is_cash_in' => true,
-            'transaction_date' => now()->subDay(),
-        ]);
+        $this->postRepayableCashierShortage($cashier, $manager);
 
         // Two competing repayment requests of 1,500 halalas each (Total 3,000 > 2,000 debt)
         $repayment1 = ShiftDebtRepayment::create([
@@ -999,7 +1005,7 @@ PHP;
         // Assert remaining debt cannot be negative
         $in = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', true)->sum('amount');
         $out = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', false)->sum('amount');
-        $remainingDebt = (int) round(max(0.0, round($in - $out, 2)) * 100);
+        $remainingDebt = (int) round(max(0.0, round($out - $in, 2)) * 100);
 
         $this->assertSame(500, $remainingDebt, 'Cashier debt must be exactly 500 halalas and NEVER negative.');
         $this->assertGreaterThanOrEqual(0, $remainingDebt, 'Debt balance must never become negative under concurrent confirmations.');
@@ -1024,14 +1030,7 @@ PHP;
         $this->createdManagerIds[] = $manager->id;
         $this->createdCashierIds[] = $cashier->id;
 
-        // Cashier has exactly 20.00 SAR (2,000 halalas) custody debt
-        CashierCustodyTransaction::create([
-            'cashier_id' => $cashier->id,
-            'transaction_type' => 'Shortage Liability',
-            'amount' => 20.00,
-            'is_cash_in' => true,
-            'transaction_date' => now()->subDay(),
-        ]);
+        $this->postRepayableCashierShortage($cashier, $manager);
 
         // Existing pending repayment of 1,000 halalas
         $repayment = ShiftDebtRepayment::create([
@@ -1096,7 +1095,7 @@ PHP;
         // Debt balance is exactly 1,000 halalas (2000 initial - 1000 confirmed)
         $in = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', true)->sum('amount');
         $out = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', false)->sum('amount');
-        $remainingDebt = (int) round(max(0.0, round($in - $out, 2)) * 100);
+        $remainingDebt = (int) round(max(0.0, round($out - $in, 2)) * 100);
         $this->assertSame(1000, $remainingDebt, 'Cashier debt is exactly 1000 halalas after confirmation.');
     }
 }

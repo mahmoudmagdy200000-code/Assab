@@ -636,11 +636,7 @@ class HandoverSettlementService
             $branchId = (string) $cashier->branch_id;
             $companyId = DB::table('branches')->where('id', $branchId)->value('asab_company_id');
 
-            // Re-read current debt liability of cashier under row lock
-            $in = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', true)->sum('amount');
-            $out = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', false)->sum('amount');
-            $currentDebtSar = max(0.0, round($in - $out, 2));
-            $currentDebtHalalas = (int) round($currentDebtSar * 100);
+            $currentDebtHalalas = $this->outstandingDebtHalalas($cashier->id);
 
             if ($currentDebtHalalas <= 0) {
                 throw ValidationException::withMessages(['amountHalalas' => 'Cashier has no outstanding debt liability to repay.']);
@@ -650,22 +646,20 @@ class HandoverSettlementService
                 throw ValidationException::withMessages(['amountHalalas' => 'Repayment amount exceeds outstanding debt balance.']);
             }
 
-            // Check if an identical pending repayment already exists (idempotency / prevent submission replay)
-            // Note: Since Cashier row is exclusively locked, pending submissions for this cashier are serialized
-            $existing = ShiftDebtRepayment::where('cashier_id', (string) $cashier->id)
-                ->where('manager_id', (string) $manager->id)
+            $pending = ShiftDebtRepayment::where('cashier_id', $cashier->id)
                 ->where('status', 'pending_manager_confirmation')
-                ->where('amount_halalas', $amountHalalas)
-                ->first();
+                ->lockForUpdate()
+                ->get();
 
+            // Requests without an idempotency key still replay an identical pending handover.
+            $existing = $pending->first(fn (ShiftDebtRepayment $repayment) =>
+                $repayment->manager_id === (string) $manager->id && $repayment->amount_halalas === $amountHalalas
+            );
             if ($existing) {
                 return $existing;
             }
 
-            // Prevent pending submissions from cumulatively exceeding outstanding debt
-            $pendingAmountHalalas = (int) ShiftDebtRepayment::where('cashier_id', (string) $cashier->id)
-                ->where('status', 'pending_manager_confirmation')
-                ->sum('amount_halalas');
+            $pendingAmountHalalas = $pending->sum('amount_halalas');
 
             if (($amountHalalas + $pendingAmountHalalas) > $currentDebtHalalas) {
                 throw ValidationException::withMessages(['amountHalalas' => 'Total pending repayments exceed remaining outstanding debt balance.']);
@@ -699,25 +693,22 @@ class HandoverSettlementService
             $cashier = Cashier::whereKey($repayment->cashier_id)->lockForUpdate()->firstOrFail();
             $repayment = ShiftDebtRepayment::whereKey($repayment->id)->lockForUpdate()->firstOrFail();
 
-            if ($repayment->status !== 'pending_manager_confirmation') {
-                throw new ConflictHttpException('REPAYMENT_ALREADY_RESOLVED');
-            }
-
             if (! ($actor instanceof BranchManager) || (string) $actor->id !== (string) $repayment->manager_id) {
                 throw new AccessDeniedHttpException('ONLY_ASSIGNED_MANAGER_MAY_CONFIRM_REPAYMENT');
             }
 
-            if ((string) $actor->branch_id !== (string) $repayment->branch_id) {
+            if ((string) $actor->branch_id !== (string) $repayment->branch_id
+                || (string) $cashier->branch_id !== (string) $repayment->branch_id) {
                 throw new AccessDeniedHttpException('BRANCH_MANAGER_BRANCH_MISMATCH');
+            }
+
+            if ($repayment->status !== 'pending_manager_confirmation') {
+                throw new ConflictHttpException('REPAYMENT_ALREADY_RESOLVED');
             }
 
             $manager = BranchManager::findOrFail($repayment->manager_id);
 
-            // Re-verify current debt balance under lock to guarantee no overpayment
-            $in = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', true)->sum('amount');
-            $out = (float) CashierCustodyTransaction::where('cashier_id', $cashier->id)->where('is_cash_in', false)->sum('amount');
-            $currentDebtSar = max(0.0, round($in - $out, 2));
-            $currentDebtHalalas = (int) round($currentDebtSar * 100);
+            $currentDebtHalalas = $this->outstandingDebtHalalas($cashier->id);
 
             if ($currentDebtHalalas <= 0 || $repayment->amount_halalas > $currentDebtHalalas) {
                 throw new ConflictHttpException('REPAYMENT_EXCEEDS_CURRENT_DEBT');
@@ -727,13 +718,13 @@ class HandoverSettlementService
             $sarFraction = abs($repayment->amount_halalas % 100);
             $amountSar = sprintf('%d.%02d', $sarUnits, $sarFraction);
 
-            // 1. Cashier custody row: Debt Repayment (Cash Out, reduces debt liability)
+            // 1. Credit the cashier liability. Physical cash is received by the manager.
             CashierCustodyTransaction::create([
                 'cashier_id' => $cashier->id,
                 'debt_repayment_id' => $repayment->id,
                 'transaction_type' => 'Debt Repayment',
                 'amount' => $amountSar,
-                'is_cash_in' => false,
+                'is_cash_in' => true,
                 'counterpart_name' => $manager->name,
                 'transaction_date' => now(),
                 'category' => 'debt_repayment',
@@ -765,5 +756,84 @@ class HandoverSettlementService
                 'remaining_debt_halalas' => $remainingDebtHalalas,
             ];
         });
+    }
+
+    /**
+     * Project CASH-16 liability from posted shortage and repayment entries under
+     * the cashier owner lock. Ordinary cash receipts and custody transfers are excluded.
+     */
+    private function outstandingDebtHalalas(string $cashierId): int
+    {
+        $entries = CashierCustodyTransaction::withTrashed()
+            ->from('cashier_custody_transactions as entry')
+            ->leftJoin('shift_liability_legacy_posting_links as legacy', function ($join) {
+                $join->on('legacy.ledger_id', '=', 'entry.id')
+                    ->on('legacy.responsible_id', '=', 'entry.cashier_id')
+                    ->where('legacy.ledger_table', 'cashier_custody_transactions')
+                    ->where('legacy.responsible_type', 'cashier')
+                    ->where('entry.transaction_type', 'Variance')
+                    ->whereNull('entry.posting_id')
+                    ->whereNull('entry.lineage_key');
+            })
+            ->where('entry.cashier_id', $cashierId)
+            ->where(function ($query) {
+                // A verified legacy link remains effective after its original row is soft-deleted.
+                $query->whereNotNull('legacy.id')->orWhere(function ($live) {
+                    $live->whereNull('entry.deleted_at')->where(function ($eligible) {
+                        $eligible->where(function ($modern) {
+                            $modern->where('entry.transaction_type', 'Variance')
+                                ->where('entry.category', 'cash_variance')
+                                ->whereNotNull('entry.posting_id')
+                                ->whereNotNull('entry.lineage_key');
+                        })->orWhere(function ($historical) {
+                            $historical->where('entry.transaction_type', 'Variance')
+                                ->whereNull('entry.posting_id')
+                                ->whereNull('entry.lineage_key')
+                                ->whereNotNull('entry.related_shift_id')
+                                ->where('entry.is_cash_in', false)
+                                ->where(fn ($category) => $category->whereNull('entry.category')
+                                    ->orWhere('entry.category', 'cash_variance'));
+                        })->orWhere(fn ($repayment) => $repayment->where('entry.transaction_type', 'Debt Repayment')
+                            ->where('entry.category', 'debt_repayment'));
+                    });
+                });
+            })
+            ->orderBy('entry.transaction_date')
+            ->orderBy('entry.created_at')
+            ->orderBy('entry.id')
+            ->lockForUpdate()
+            ->get([
+                'entry.related_shift_id', 'entry.transaction_type', 'entry.posting_id',
+                'entry.amount', 'entry.is_cash_in', 'legacy.signed_halalas as linked_halalas',
+            ]);
+
+        // The old replacement writer did not retain enough evidence to add two unlinked
+        // rows or to decide if an unlinked row replaces one that was already verified.
+        $legacyByShift = $entries->filter(fn ($entry) =>
+            $entry->transaction_type === 'Variance' && $entry->posting_id === null
+        )
+            ->groupBy('related_shift_id');
+        foreach ($legacyByShift as $candidates) {
+            if ($candidates->count() > 1 && $candidates->contains(fn ($entry) => $entry->linked_halalas === null)) {
+                throw new ConflictHttpException('LEGACY_LIABILITY_RECONCILIATION_REQUIRED');
+            }
+        }
+
+        $debt = 0;
+        foreach ($entries as $entry) {
+            if ($entry->linked_halalas !== null) {
+                $delta = (int) $entry->linked_halalas;
+            } else {
+                $amount = ShiftCashAvailabilityService::minor($entry->amount);
+                // The old endpoint could record cash-out against ordinary cash. Credit a
+                // repayment only against shortage debt that existed when it was posted.
+                $delta = $entry->transaction_type === 'Debt Repayment'
+                    ? -min(max(0, $debt), $amount)
+                    : ($entry->is_cash_in ? -$amount : $amount);
+            }
+            $debt = ShiftCashAvailabilityService::add($debt, $delta);
+        }
+
+        return max(0, $debt);
     }
 }
