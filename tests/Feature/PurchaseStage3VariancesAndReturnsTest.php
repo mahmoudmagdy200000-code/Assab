@@ -565,6 +565,40 @@ class PurchaseStage3VariancesAndReturnsTest extends TestCase
         $this->assertEquals(5.0, (float) BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $this->itemA->id)->value('available_quantity'));
     }
 
+    public function test_supplier_refuses_return_and_branch_accepts_refusal_without_ledger_or_stock_change(): void
+    {
+        [$order, $line] = $this->createOrder(OrderType::DIRECT_SUPPLIER, 4, 45.00);
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/orders/{$order->id}/start", [
+            'items' => [['item_id' => $line->id, 'quantity_received' => 4, 'quality' => 'normal']],
+            'document_type' => 'delivery_note',
+        ])->assertCreated();
+        $return = app(ReturnManagementService::class)->createReturn($order, [
+            'created_by' => $this->manager->id,
+            'required_action' => ReturnRequiredAction::CASH_REFUND->value,
+            'items' => [['purchase_order_item_id' => $line->id, 'return_quantity' => 1, 'quality_reason' => InspectionQuality::POOR->value]],
+        ]);
+        $inventory = BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $this->itemA->id)->sole();
+        $this->assertEquals(4, $inventory->available_quantity);
+        $stockRows = InventoryStockMovement::count();
+        $this->actingAs($this->supplier, 'sanctum')->postJson("/api/v1/supplier/returns/{$return->id}/reject", [
+            'reason' => 'Synthetic return rejected by supplier',
+        ])->assertOk();
+        $this->assertSame(ReturnStatus::REJECTED, $return->fresh()->status);
+        $this->assertSame('Synthetic return rejected by supplier', $return->fresh()->rejection_reason);
+        $this->assertEquals(4, $inventory->fresh()->available_quantity);
+        $this->assertSame($stockRows, InventoryStockMovement::count());
+
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/returns/{$return->id}/accept-rejection")->assertOk();
+        $return->refresh();
+        $this->assertSame(ReturnStatus::CLOSED, $return->status);
+        $this->assertNotNull($return->closed_at);
+        $this->assertNull($return->handed_over_at);
+        $this->assertSame('pending_review', $return->financial_status);
+        $this->assertEquals(4, $inventory->fresh()->available_quantity);
+        $this->assertSame($stockRows, InventoryStockMovement::count());
+        $this->assertDatabaseMissing('asab_operations', ['source_module' => 'purchase_return', 'source_id' => $return->id]);
+    }
+
     /**
      * PUR-E2E-16 (T3.5):
      * Return financial review sequence:
