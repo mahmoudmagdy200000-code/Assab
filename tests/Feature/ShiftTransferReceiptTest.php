@@ -729,6 +729,21 @@ class ShiftTransferReceiptTest extends TestCase
         $this->assertFalse($workday->fresh()->canEnd());
     }
 
+    public function test_workday_handoffs_read_accepts_a_presented_transfer_attempt(): void
+    {
+        [, $manager, $sender, , , $handover] = $this->managerHandoverFixture('10.00');
+        $attempt = $this->presentAttempt($handover, $sender, 1000);
+
+        $response = $this->actingAs($manager, 'sanctum')
+            ->getJson('/api/v1/branch-manager/workday/handoffs');
+
+        $response->assertOk();
+        $this->assertSame($attempt->id, $handover->fresh()->current_transfer_attempt_id);
+        $this->assertSame(0, app(\Modules\Shift\Services\ShiftTransferAttemptService::class)->retained($attempt));
+        $this->assertSame(0, CashierShiftHandoverReceipt::count());
+        $this->assertSame(0, CashierCustodyTransaction::count());
+    }
+
     public function test_manager_can_end_blocks_rejected_final_handover(): void
     {
         [$branch, $manager, , , , $handover] = $this->managerHandoverFixture('10.00');
