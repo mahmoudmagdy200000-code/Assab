@@ -38,6 +38,7 @@ use Modules\Purchase\Services\PurchaseDecisionReminders;
 use Modules\Purchase\Services\PurchaseTolerancePolicy;
 use Modules\Purchase\Services\ReturnManagementService;
 use Modules\Supplier\Models\Supplier;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Tests\TestCase;
 
 class PurchaseReceiptPriceApprovalTest extends TestCase
@@ -385,6 +386,141 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         }
     }
 
+    public function test_final_approved_supplier_invoice_price_is_exported_without_rewriting_po_or_audit(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 1, 'price' => '45.00']]);
+        $operation = app(PurchaseOrderBridgeService::class)->sync($order);
+        $this->assertNotNull($operation);
+        $this->assertSame(4500, $operation->payload['purchaseItems'][0]['unitPriceHalalas']);
+
+        $receipt = $this->directReceive($order, $source, 1);
+        $this->directInvoice($receipt, $source, '47.25');
+        $invoice = $receipt->fresh('invoice')->invoice;
+        $this->assertSame('47.25', $invoice->amount_before_tax);
+        $this->assertSame('7.09', $invoice->tax_amount);
+        $this->assertSame('54.34', $invoice->total_amount);
+        $unapprovedExport = $this->exportedFirstPurchaseLine();
+        $this->assertSame('45.00', $unapprovedExport['سعر الوحدة (ر.س)'], 'An unapproved invoice price must not change the export.');
+        $this->assertSame('45.00', $unapprovedExport['الإجمالي (ر.س)']);
+
+        $priceApprover = $this->directActor('branch-manager');
+        $priceReview = $this->actingAs($priceApprover, 'sanctum')
+            ->getJson("/api/v1/purchase/receiving/{$receipt->id}/decisions/price")
+            ->assertOk()->json();
+        $receiptItem = $receipt->items()->firstOrFail();
+        $decision = $this->postJson("/api/v1/purchase/receiving/{$receipt->id}/decisions/price/approve", [
+            'context_hash' => $priceReview['context_hash'],
+            'receipt_item_ids' => [$receiptItem->id],
+            'reason' => 'Approved supplier invoice line price',
+        ])->assertOk()->json();
+        $this->assertSame(Operation::STATUS_APPROVED, $decision['status']);
+        $this->assertSame('47.25', $receipt->fresh()->cost_adjustment_meta['invoice_line_prices'][$receiptItem->id]);
+
+        $this->actingAs($this->accountant, 'sanctum')
+            ->postJson("/api/v1/operations/{$operation->id}/approve")
+            ->assertOk();
+        $head = $this->directActor('head');
+        $this->actingAs($head, 'sanctum')
+            ->postJson("/api/v1/operations/{$operation->id}/final-approve")
+            ->assertOk();
+
+        $final = $operation->fresh();
+        $this->assertSame(Operation::STATUS_FINAL, $final->status);
+        $this->assertSame(5434, (int) $final->amount);
+        $this->assertSame(4500, $final->payload['purchaseItems'][0]['unitPriceHalalas']);
+        $this->assertEquals(45.00, (float) $source->fresh()->unit_price);
+
+        $approvedExport = $this->exportedFirstPurchaseLine();
+        $this->assertSame('47.25', $approvedExport['سعر الوحدة (ر.س)']);
+        $this->assertSame('47.25', $approvedExport['الإجمالي (ر.س)']);
+
+        $this->assertSame(4500, $operation->fresh()->payload['purchaseItems'][0]['unitPriceHalalas']);
+        $this->assertDatabaseHas('asab_approval_steps', [
+            'operation_id' => $operation->id,
+            'stage_id' => 'final',
+            'actor_user_id' => $head->id,
+        ]);
+    }
+
+    public function test_mixed_final_receipt_prices_export_authoritative_approved_totals_and_vat(): void
+    {
+        [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 2, 'price' => '45.00']]);
+        $operation = app(PurchaseOrderBridgeService::class)->sync($order);
+        $this->assertNotNull($operation);
+
+        $changedReceipt = $this->directReceive($order, $source, 1);
+        $this->directInvoice($changedReceipt, $source, '47.25');
+        $unchangedReceipt = $this->directReceive($order, $source, 1);
+        $this->directInvoice($unchangedReceipt, $source, '45.00');
+
+        $priceApprover = $this->directActor('branch-manager');
+        $priceReview = $this->actingAs($priceApprover, 'sanctum')
+            ->getJson("/api/v1/purchase/receiving/{$changedReceipt->id}/decisions/price")
+            ->assertOk()->json();
+        $changedReceiptItem = $changedReceipt->items()->firstOrFail();
+        $this->postJson("/api/v1/purchase/receiving/{$changedReceipt->id}/decisions/price/approve", [
+            'context_hash' => $priceReview['context_hash'],
+            'receipt_item_ids' => [$changedReceiptItem->id],
+            'reason' => 'Approved supplier invoice line price',
+        ])->assertOk();
+
+        $this->actingAs($this->accountant, 'sanctum')
+            ->postJson("/api/v1/operations/{$operation->id}/approve")
+            ->assertOk();
+        $head = $this->directActor('head');
+        $this->actingAs($head, 'sanctum')
+            ->postJson("/api/v1/operations/{$operation->id}/final-approve")
+            ->assertOk();
+
+        $final = $operation->fresh();
+        $this->assertSame(Operation::STATUS_FINAL, $final->status);
+        $this->assertSame(10609, (int) $final->amount);
+        $this->assertSame(4500, $final->payload['purchaseItems'][0]['unitPriceHalalas']);
+        $this->assertEquals(45.00, (float) $source->fresh()->unit_price);
+
+        $board = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/company/me/purchases')
+            ->assertOk()
+            ->json();
+        $invoice = $board['data'][0]['invoices'][0];
+        $this->assertSame(9225, $invoice['linesTotalHalalas']);
+        $this->assertEquals(92.25, $invoice['linesTotalSar']);
+        $this->assertSame(1384, $invoice['vatHalalas']);
+        $this->assertEquals(13.84, $invoice['vatSar']);
+        $this->assertSame(10609, $invoice['totalHalalas']);
+        $this->assertEquals(106.09, $invoice['totalSar']);
+        $this->assertSame('diff', $invoice['match']);
+        $this->assertNull($invoice['lines'][0]['unitPriceHalalas']);
+        $this->assertNull($invoice['lines'][0]['unitPriceSar']);
+        $this->assertSame(9225, $invoice['lines'][0]['totalHalalas']);
+        $this->assertSame('diff', $invoice['lines'][0]['lineMatch']['key']);
+
+        $exportRows = array_values(array_filter(
+            $this->exportedPurchaseLines(),
+            fn (array $row): bool => $row['رقم الفاتورة'] === $invoice['invoiceNumber'],
+        ));
+        $this->assertCount(2, $exportRows);
+        $this->assertSame('47.25', $exportRows[0]['سعر الوحدة (ر.س)']);
+        $this->assertSame('1', $exportRows[0]['الكمية']);
+        $this->assertSame('47.25', $exportRows[0]['الإجمالي (ر.س)']);
+        $this->assertSame('فرق في الكمية', $exportRows[0]['المطابقة']);
+        $this->assertSame('45.00', $exportRows[1]['سعر الوحدة (ر.س)']);
+        $this->assertSame('1', $exportRows[1]['الكمية']);
+        $this->assertSame('45.00', $exportRows[1]['الإجمالي (ر.س)']);
+        $this->assertSame('فرق في الكمية', $exportRows[1]['المطابقة']);
+        $this->assertSame(92.25, round(array_sum(array_map('floatval', array_column($exportRows, 'الإجمالي (ر.س)'))), 2));
+        $this->assertSame(2.0, array_sum(array_map('floatval', array_column($exportRows, 'الكمية'))));
+
+        // Original PO, approval history, and inventory balance remain intact.
+        $this->assertSame(4500, $operation->fresh()->payload['purchaseItems'][0]['unitPriceHalalas']);
+        $this->assertDatabaseHas('asab_approval_steps', [
+            'operation_id' => $operation->id,
+            'stage_id' => 'final',
+            'actor_user_id' => $head->id,
+        ]);
+        $this->assertEquals(2.0, (float) BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $this->itemA->id)->value('available_quantity'));
+    }
+
     public function test_direct_excess_is_reserved_until_scoped_owner_decides_combined_price_and_quantity(): void
     {
         [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 10, 'price' => 100]]);
@@ -626,6 +762,32 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         CompanyUser::create(['company_id' => $actor->company_id, 'user_id' => $actor->id, 'role_key' => $role, 'status' => 'active']);
 
         return $actor;
+    }
+
+    private function exportedFirstPurchaseLine(): array
+    {
+        return $this->exportedPurchaseLines()[0];
+    }
+
+    /** @return array<int, array<string, string>> */
+    private function exportedPurchaseLines(): array
+    {
+        $export = $this->actingAs($this->accountant, 'sanctum')
+            ->get('/api/v1/company/me/purchases/export?format=xlsx')
+            ->assertOk();
+        $workbook = IOFactory::load($export->baseResponse->getFile()->getPathname());
+        try {
+            $rows = $workbook->getActiveSheet()->toArray();
+            $headings = $rows[0];
+            $out = [];
+            foreach (array_slice($rows, 1) as $row) {
+                $out[] = array_map('strval', array_combine($headings, $row));
+            }
+
+            return $out;
+        } finally {
+            $workbook->disconnectWorksheets();
+        }
     }
 
     private function directReceive(PurchaseOrder $order, PurchaseOrderItem $line, float $quantity): GoodsReceipt

@@ -513,6 +513,33 @@ class ExportService
                     continue;
                 }
                 foreach ($lines as $line) {
+                    $segments = $line['priceSegments'] ?? [];
+                    if (is_array($segments) && count($segments) > 1) {
+                        foreach ($segments as $segment) {
+                            $segPrice = (int) $segment['unitPriceHalalas'];
+                            $lastPrice = $line['lastArrivalPriceHalalas'] ?? null;
+                            $rows[] = [
+                                $invoice['supplierName'] ?? '—',
+                                $invoice['branchName'] ?? '—',
+                                $invoice['invoiceNumber'] ?? '—',
+                                $receiptRef,
+                                $invoice['date'] ?? '—',
+                                $invoice['statusLabelAr'] ?? '—',
+                                $invoice['matchLabelAr'] ?? '—',
+                                $line['item'] ?? '—',
+                                $line['unit'] ?? '—',
+                                $this->sar($segPrice),
+                                $lastPrice === null ? '—' : $this->sar($lastPrice),
+                                $lastPrice === null ? '—' : $this->sar($segPrice - $lastPrice),
+                                (string) ($segment['qty'] ?? 0),
+                                $this->sar($segment['totalHalalas'] ?? 0),
+                                ($line['documented'] ?? false) ? 'نعم' : 'لا',
+                            ];
+                        }
+
+                        continue;
+                    }
+
                     $rows[] = [
                         $invoice['supplierName'] ?? '—',
                         $invoice['branchName'] ?? '—',
@@ -523,7 +550,7 @@ class ExportService
                         $invoice['matchLabelAr'] ?? '—',
                         $line['item'] ?? '—',
                         $line['unit'] ?? '—',
-                        $this->sar($line['unitPriceHalalas'] ?? 0),
+                        $line['unitPriceHalalas'] === null ? '—' : $this->sar($line['unitPriceHalalas']),
                         $line['lastArrivalPriceHalalas'] === null ? '—' : $this->sar($line['lastArrivalPriceHalalas']),
                         $line['priceDeltaHalalas'] === null ? '—' : $this->sar($line['priceDeltaHalalas']),
                         (string) ($line['qty'] ?? 0),
