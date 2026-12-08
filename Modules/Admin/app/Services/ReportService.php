@@ -3,6 +3,7 @@
 namespace Modules\Admin\Services;
 
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Models\Operation;
@@ -10,6 +11,7 @@ use Modules\Admin\Services\TenantBranchResolver;
 use Modules\Admin\Support\TenantContext;
 use Modules\Branch\Models\Branch;
 use Modules\Inventory\Services\ConsumptionCostService;
+use Modules\Purchase\Models\ReturnOrder;
 
 /**
  * Computes the admin report payloads (BACKEND_API_SPEC.md §6.1.8) from the
@@ -321,34 +323,227 @@ class ReportService
     }
 
     /**
-     * §7.5 supplier performance — purchase spend + order count per supplier,
-     * ranked by spend. Reads the purchases operations' `payload.supplierId`.
+     * Supplier invoice value is based on final-approved purchase operations
+     * linked to real invoice records. Pending, interim-approved and rejected
+     * orders remain separately visible; these workflow values are not payment
+     * status. Final-approved return ledger operations adjust the supplier once.
      *
      * @return array<string, mixed>
      */
     public function supplierPerformance(?string $from, ?string $to, ?array $branchIds): array
     {
-        $ops = (clone $this->scope($from, $to, $branchIds))->where('module_key', 'purchases')->get(['amount', 'payload']);
         $agg = [];
-        foreach ($ops as $op) {
-            $sid = $op->payload['supplierId'] ?? null;
-            if ($sid === null) {
-                continue;
-            }
-            $agg[$sid] ??= ['supplierId' => $sid, 'orderCount' => 0, 'totalHalalas' => 0];
-            $agg[$sid]['orderCount']++;
-            $agg[$sid]['totalHalalas'] += (int) $op->amount;
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $supplierExpression = $grammar->wrap('payload->supplierId');
+        $operationsTable = (new Operation())->getTable();
+        $invoiceIdLinkExpression = match (DB::connection()->getDriverName()) {
+            'mysql' => "(
+                JSON_UNQUOTE(JSON_EXTRACT({$operationsTable}.payload, '$.invoiceId')) = report_invoice.id
+                OR JSON_SEARCH({$operationsTable}.payload, 'one', report_invoice.id, NULL, '$.purchaseFinancialReview.evidence[*].invoiceId') IS NOT NULL
+            )",
+            'sqlite' => "(
+                json_extract({$operationsTable}.payload, '$.invoiceId') = report_invoice.id
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(json_extract({$operationsTable}.payload, '$.purchaseFinancialReview.evidence')) AS report_evidence
+                    WHERE json_extract(report_evidence.value, '$.invoiceId') = report_invoice.id
+                )
+            )",
+            default => "report_invoice.id = {$grammar->wrap('payload->invoiceId')}",
+        };
+        $purchases = (clone $this->scope($from, $to, $branchIds))
+            ->where("{$operationsTable}.module_key", 'purchases')
+            ->where("{$operationsTable}.source_module", 'purchase')
+            ->whereIn("{$operationsTable}.status", [
+                Operation::STATUS_PENDING,
+                Operation::STATUS_APPROVED,
+                Operation::STATUS_REJECTED,
+                Operation::STATUS_FINAL,
+            ])
+            ->whereRaw("{$supplierExpression} IS NOT NULL AND {$supplierExpression} <> ''")
+            ->selectRaw("{$supplierExpression} AS supplier_id")
+            ->selectRaw("COUNT(DISTINCT {$operationsTable}.source_id) AS order_count")
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS pending_order_count", [Operation::STATUS_PENDING])
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS pending_order_halalas", [Operation::STATUS_PENDING])
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS awaiting_final_approval_order_count", [Operation::STATUS_APPROVED])
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS awaiting_final_approval_order_halalas", [Operation::STATUS_APPROVED])
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS rejected_order_count", [Operation::STATUS_REJECTED])
+            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS rejected_order_halalas", [Operation::STATUS_REJECTED])
+            ->groupByRaw($supplierExpression)
+            ->get();
+
+        foreach ($purchases as $row) {
+            $sid = (string) $row->supplier_id;
+            $agg[$sid] = [
+                'supplierId' => $sid,
+                'invoiceCount' => 0,
+                'netValueOfApprovedInvoicesHalalas' => 0,
+                'orderCount' => (int) $row->order_count,
+                'pendingOrderCount' => (int) $row->pending_order_count,
+                'pendingOrderValueHalalas' => (int) $row->pending_order_halalas,
+                'awaitingFinalApprovalOrderCount' => (int) $row->awaiting_final_approval_order_count,
+                'awaitingFinalApprovalOrderValueHalalas' => (int) $row->awaiting_final_approval_order_halalas,
+                'rejectedOrderCount' => (int) $row->rejected_order_count,
+                'rejectedOrderValueHalalas' => (int) $row->rejected_order_halalas,
+            ];
         }
 
-        $names = AsabSupplier::whereIn('id', array_keys($agg))->pluck('name', 'id');
+        $approvedInvoiceExists = function ($query) use ($supplierExpression, $operationsTable, $invoiceIdLinkExpression): void {
+            $query->selectRaw('1')
+                ->from('purchase_orders as report_order')
+                ->join('purchase_invoices as report_invoice', 'report_invoice.purchase_order_id', '=', 'report_order.id')
+                ->join('branches as report_branch', 'report_branch.id', '=', 'report_order.branch_id')
+                ->whereColumn('report_order.id', "{$operationsTable}.source_id")
+                ->whereColumn('report_order.branch_id', "{$operationsTable}.branch_id")
+                ->whereColumn('report_branch.asab_company_id', "{$operationsTable}.company_id")
+                ->whereColumn('report_invoice.supplier_id', DB::raw($supplierExpression))
+                ->whereRaw($invoiceIdLinkExpression)
+                ->whereNull('report_order.deleted_at')
+                ->whereNull('report_invoice.deleted_at');
+        };
+
+        // The bridge keeps one live operation per purchase source. Group here by
+        // source_id as an additional safeguard so a duplicate final ledger row
+        // cannot double-count an invoice value.
+        $approvedPurchaseOrders = (clone $this->scope($from, $to, $branchIds))
+            ->where("{$operationsTable}.module_key", 'purchases')
+            ->where("{$operationsTable}.source_module", 'purchase')
+            ->where("{$operationsTable}.status", Operation::STATUS_FINAL)
+            ->whereNotNull("{$operationsTable}.source_id")
+            ->whereRaw("{$supplierExpression} IS NOT NULL AND {$supplierExpression} <> ''")
+            ->whereExists($approvedInvoiceExists)
+            ->selectRaw("{$operationsTable}.source_id AS source_id")
+            ->selectRaw("{$supplierExpression} AS supplier_id")
+            ->selectRaw("MAX({$operationsTable}.amount) AS amount")
+            ->groupBy("{$operationsTable}.source_id")
+            ->groupByRaw($supplierExpression);
+
+        $approvedInvoiceTotals = DB::query()
+            ->fromSub($approvedPurchaseOrders, 'approved_purchase_orders')
+            ->select('supplier_id')
+            ->selectRaw('SUM(amount) AS approved_invoice_halalas')
+            ->groupBy('supplier_id')
+            ->get();
+
+        foreach ($approvedInvoiceTotals as $row) {
+            $sid = (string) $row->supplier_id;
+            $agg[$sid] ??= [
+                'supplierId' => $sid,
+                'invoiceCount' => 0,
+                'netValueOfApprovedInvoicesHalalas' => 0,
+                'orderCount' => 0,
+                'pendingOrderCount' => 0,
+                'pendingOrderValueHalalas' => 0,
+                'awaitingFinalApprovalOrderCount' => 0,
+                'awaitingFinalApprovalOrderValueHalalas' => 0,
+                'rejectedOrderCount' => 0,
+                'rejectedOrderValueHalalas' => 0,
+            ];
+            $agg[$sid]['netValueOfApprovedInvoicesHalalas'] = (int) $row->approved_invoice_halalas;
+        }
+
+        $approvedInvoiceCountQuery = clone $this->scope($from, $to, null);
+        if ($branchIds !== null) {
+            $approvedInvoiceCountQuery->whereIn("{$operationsTable}.branch_id", $branchIds);
+        }
+
+        $approvedInvoiceCounts = $approvedInvoiceCountQuery
+            ->where("{$operationsTable}.module_key", 'purchases')
+            ->where("{$operationsTable}.source_module", 'purchase')
+            ->where("{$operationsTable}.status", Operation::STATUS_FINAL)
+            ->whereRaw("{$supplierExpression} IS NOT NULL AND {$supplierExpression} <> ''")
+            ->join('purchase_orders as report_order', 'report_order.id', '=', "{$operationsTable}.source_id")
+            ->join('branches as report_branch', 'report_branch.id', '=', 'report_order.branch_id')
+            ->join('purchase_invoices as report_invoice', 'report_invoice.purchase_order_id', '=', 'report_order.id')
+            ->whereColumn('report_order.branch_id', "{$operationsTable}.branch_id")
+            ->whereColumn('report_branch.asab_company_id', "{$operationsTable}.company_id")
+            ->whereColumn('report_invoice.supplier_id', DB::raw($supplierExpression))
+            ->whereRaw($invoiceIdLinkExpression)
+            ->whereNull('report_order.deleted_at')
+            ->whereNull('report_invoice.deleted_at')
+            ->selectRaw("{$supplierExpression} AS supplier_id")
+            ->selectRaw('COUNT(DISTINCT report_invoice.id) AS invoice_count')
+            ->groupByRaw($supplierExpression)
+            ->get();
+
+        foreach ($approvedInvoiceCounts as $row) {
+            $sid = (string) $row->supplier_id;
+            if (isset($agg[$sid])) {
+                $agg[$sid]['invoiceCount'] = (int) $row->invoice_count;
+            }
+        }
+
+        $returnOperations = (clone $this->scope($from, $to, $branchIds))
+            ->where('module_key', 'purchases')
+            ->where('source_module', 'purchase_return')
+            ->where('status', Operation::STATUS_FINAL)
+            ->whereNotNull('source_id')
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->get(['source_id', 'company_id', 'branch_id', 'amount'])
+            ->unique('source_id');
+
+        if ($returnOperations->isNotEmpty()) {
+            $returnOrders = ReturnOrder::query()
+                ->whereIn('id', $returnOperations->pluck('source_id')->all())
+                ->get(['id', 'supplier_id', 'branch_id', 'financial_status'])
+                ->keyBy('id');
+            $branchCompanies = Branch::query()
+                ->whereIn('id', $returnOperations->pluck('branch_id')->unique()->all())
+                ->pluck('asab_company_id', 'id');
+
+            foreach ($returnOperations as $operation) {
+                $return = $returnOrders->get((string) $operation->source_id);
+                if (! $return
+                    || (string) $return->branch_id !== (string) $operation->branch_id
+                    || (string) ($branchCompanies[$return->branch_id] ?? '') !== (string) $operation->company_id
+                    || $return->financial_status !== 'approved_by_head'
+                    || ! $return->supplier_id) {
+                    continue;
+                }
+
+                $sid = (string) $return->supplier_id;
+                $agg[$sid] ??= [
+                    'supplierId' => $sid,
+                    'invoiceCount' => 0,
+                    'netValueOfApprovedInvoicesHalalas' => 0,
+                    'pendingOrderCount' => 0,
+                    'pendingOrderValueHalalas' => 0,
+                    'awaitingFinalApprovalOrderCount' => 0,
+                    'awaitingFinalApprovalOrderValueHalalas' => 0,
+                    'rejectedOrderCount' => 0,
+                    'rejectedOrderValueHalalas' => 0,
+                ];
+                $agg[$sid]['netValueOfApprovedInvoicesHalalas'] += (int) $operation->amount;
+            }
+        }
+
+        $supplierIds = array_keys($agg);
+        $supplierRecords = $supplierIds === [] ? collect() : AsabSupplier::query()
+            ->where(fn ($query) => $query->whereIn('id', $supplierIds)->orWhereIn('legacy_supplier_id', $supplierIds))
+            ->get(['id', 'legacy_supplier_id', 'name']);
+        $names = [];
+        foreach ($supplierRecords as $supplier) {
+            if (in_array((string) $supplier->id, $supplierIds, true)) {
+                $names[(string) $supplier->id] = $supplier->name;
+            }
+        }
+        foreach ($supplierRecords as $supplier) {
+            if ($supplier->legacy_supplier_id && in_array((string) $supplier->legacy_supplier_id, $supplierIds, true)) {
+                $names[(string) $supplier->legacy_supplier_id] ??= $supplier->name;
+            }
+        }
+
         $suppliers = array_map(function ($row) use ($names) {
             $row['supplierName'] = $names[$row['supplierId']] ?? null;
+            $row['totalHalalas'] = $row['netValueOfApprovedInvoicesHalalas']; // compatibility alias; now uses the approved-invoice definition
 
             return $row;
         }, array_values($agg));
-        usort($suppliers, fn ($a, $b) => $b['totalHalalas'] <=> $a['totalHalalas']);
+        usort($suppliers, fn ($a, $b) => $b['netValueOfApprovedInvoicesHalalas'] <=> $a['netValueOfApprovedInvoicesHalalas']);
 
-        return ['suppliers' => $suppliers];
+        return ['metricName' => 'Net Value of Approved Invoices', 'suppliers' => $suppliers];
     }
 
     /** @return array<string, mixed> */

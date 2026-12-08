@@ -28,7 +28,11 @@
 Body (all optional): `{ "from": "2026-07-01", "to": "2026-07-31", "branchIds": ["…"] }`. Response: `{ reportId, generatedAt, data: {…}, downloadUrl: null }`.
 
 - **Role-gated (NFR-2):** branch / procurement / supplier tokens → **403**. Unauth → 401.
-- `supplier-performance` → `data.suppliers[] = { supplierId, supplierName, orderCount, totalHalalas }` (ranked by spend).
+- `supplier-performance` → `data.metricName = "Net Value of Approved Invoices"`; `data.suppliers[]` includes `{ supplierId, supplierName, invoiceCount, netValueOfApprovedInvoicesHalalas, orderCount, totalHalalas, pendingOrderCount, pendingOrderValueHalalas, awaitingFinalApprovalOrderCount, awaitingFinalApprovalOrderValueHalalas, rejectedOrderCount, rejectedOrderValueHalalas }` (ranked by net approved-invoice value).
+  - Net value includes only final-approved purchase operations linked to existing supplier invoices, with each purchase source counted once, plus each head-approved return/credit ledger operation once. Monetary values are integer halalas.
+  - `orderCount` counts purchase-order sources in the selected scope and period. `totalHalalas` remains as a compatibility alias for `netValueOfApprovedInvoicesHalalas`.
+  - `pending` and `rejected` reflect their own operation states. `approved` is an interim state shown separately as `awaitingFinalApproval` and is not included in the approved-invoice metric.
+  - Invoice payment/debt tracking stays in the external accounting system under PUR-02; an invoice's payment status is not interpreted as approval or unpaid supplier debt here.
 - `menu-engineering` → `data.items[] = { name, qty, revenue }` (from sales `payload.items`).
 - `breakeven` → `data = { revenue, fixedCosts, variableCosts, contributionMarginPct, breakevenRevenue, marginOfSafety }`.
 - `payroll` → `data = { totalPayroll, headcount }`; honors `branchIds` and `to` (staff hired on/before period end).
