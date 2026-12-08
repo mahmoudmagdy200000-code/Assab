@@ -453,6 +453,44 @@ class AsabReportsDistributionTest extends TestCase
         $this->actingAs($this->branchUser, 'sanctum')->postJson('/api/v1/reports/supplier-performance', [])->assertStatus(403);
     }
 
+    public function test_supplier_performance_respects_assigned_branch_scope_for_default_and_explicit_requests(): void
+    {
+        $supplier = AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'name' => 'Scoped supplier',
+            'status' => 'active',
+        ]);
+        $scopedAccountant = $this->user('scoped-acc@rep.test', 'accountant');
+        AsabUserRole::query()->where('user_id', $scopedAccountant->id)->firstOrFail()->update([
+            'scope' => 'branch',
+            'branch_ids' => [$this->branchA->id],
+        ]);
+
+        $this->op('purchases', 1000, $this->branchA->id, [
+            'supplierId' => $supplier->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => (string) Str::uuid(),
+        ]);
+        $this->op('purchases', 5000, $this->branchB->id, [
+            'supplierId' => $supplier->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => (string) Str::uuid(),
+        ]);
+
+        $defaultScope = $this->actingAs($scopedAccountant, 'sanctum')
+            ->postJson('/api/v1/reports/supplier-performance', []);
+        $defaultScope->assertOk();
+        $this->assertSame(1, $defaultScope->json('data.suppliers.0.orderCount'));
+        $this->assertCount(1, $defaultScope->json('data.suppliers'));
+
+        $requestedOutsideScope = $this->actingAs($scopedAccountant, 'sanctum')
+            ->postJson('/api/v1/reports/supplier-performance', ['branchIds' => [$this->branchB->id]]);
+        $requestedOutsideScope->assertOk();
+        $this->assertSame([], $requestedOutsideScope->json('data.suppliers'));
+    }
+
     // ---- T15.6 generate scope + download ----
 
     public function test_generate_honors_restaurant_scope(): void
