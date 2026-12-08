@@ -3,12 +3,14 @@
 namespace Modules\Shift\Http\Controllers;
 
 use App\Support\ShiftMoneyValidation;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use Modules\BranchManagers\Models\BranchManager;
 use Modules\Cashier\Models\Cashier;
 use Modules\Shift\Models\CashierShift;
 use Modules\Shift\Models\ShiftVarianceAlert;
@@ -160,11 +162,38 @@ class ShiftVarianceController extends Controller
     /**
      * Get variance details for a shift
      */
-    public function getVarianceDetails(string $shift): JsonResponse
+    public function getVarianceDetails(Request $request, string $shift): JsonResponse
     {
         try {
-            $shiftModel = CashierShift::with(['varianceDetails.responsibleCashier'])
+            $user = $request->user();
+            $shiftModel = CashierShift::with([
+                'shift:id,branch_id',
+                'varianceDetails.responsibleCashier',
+            ])
                 ->findOrFail($shift);
+
+            if ($user instanceof Cashier) {
+                $isShiftOwner = $shiftModel->cashier_id === $user->id;
+                $isResponsibleParty = $shiftModel->varianceDetails->contains('responsible_cashier_id', $user->id);
+                if (! $isShiftOwner && ! $isResponsibleParty) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Unauthorized: This shift does not belong to you',
+                    ], 403);
+                }
+            } elseif ($user instanceof BranchManager) {
+                if ($shiftModel->shift?->branch_id !== $user->branch_id) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Unauthorized: This shift is not in your branch',
+                    ], 403);
+                }
+            } else {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Unauthorized',
+                ], 403);
+            }
 
             if (! $shiftModel->hasVariance()) {
                 return response()->json([
@@ -188,6 +217,11 @@ class ShiftVarianceController extends Controller
                     'variance_recorded' => $shiftModel->varianceDetails->isNotEmpty(),
                 ],
             ]);
+        } catch (ModelNotFoundException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Shift not found',
+            ], 404);
         } catch (\Exception $e) {
             return response()->json([
                 'success' => false,
