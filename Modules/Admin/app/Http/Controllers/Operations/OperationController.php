@@ -63,18 +63,19 @@ class OperationController extends AsabController
             if ($supplierId = $request->query('supplierId')) {
                 $q->where('payload->supplierId', $supplierId);
             }
+            // ACC-3 source is derived from purchase payloads. Constrain the
+            // authorized query before pagination so pages and totals cover the
+            // complete filtered set.
+            if ($source = $request->query('source')) {
+                is_string($source)
+                    ? $this->purchases->constrainByOrderSource($q, $source)
+                    : $q->whereRaw('1 = 0');
+            }
 
             $p = $q->orderByDesc('operation_date')->orderByDesc('created_at')
                 ->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
 
             $items = $p->items();
-            // ACC-3 order-source filter is derived, so it is applied post-load on
-            // the page (documented FE caveat: filters a page, not the full set).
-            if ($source = $request->query('source')) {
-                $items = array_values(array_filter($items, fn ($o) => $o->module_key === 'purchases'
-                    && $this->purchases->orderSource($o)['key'] === $source));
-            }
-
             $supplierNames = $this->supplierNamesFor($p->items());
             $maps = $this->opDisplayMaps($items);
 

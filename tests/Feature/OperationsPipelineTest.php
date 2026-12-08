@@ -403,6 +403,101 @@ class OperationsPipelineTest extends TestCase
         $this->assertNotContains($old->id, array_column($rows, 'id'));
     }
 
+    public function test_purchase_source_filter_applies_before_pagination_and_preserves_scope(): void
+    {
+        $firstDay = now()->startOfDay()->setDate(2025, 1, 1);
+        $procurementByOrderType = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['orderType' => 'via_purchasing_officer'],
+            'operation_date' => $firstDay->copy(),
+        ]);
+        $procurementByOrigin = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'origin' => 'procurement',
+            'payload' => [],
+            'operation_date' => $firstDay->copy()->addDays(1),
+        ]);
+        $procurementByUnknownExplicitSource = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['orderSource' => 'unrecognized', 'orderType' => 'direct_supplier'],
+            'operation_date' => $firstDay->copy()->addDays(2),
+        ]);
+        $supplierByExplicitSource = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['orderSource' => 'supplier', 'orderType' => 'via_purchasing_officer'],
+            'operation_date' => $firstDay->copy()->addDays(3),
+        ]);
+        $supplierByNullExplicitSource = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['orderSource' => null, 'orderType' => 'direct_supplier'],
+            'operation_date' => $firstDay->copy()->addDays(4),
+        ]);
+        $supplierByOrderType = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['orderType' => 'direct_supplier'],
+            'operation_date' => $firstDay->copy()->addDays(5),
+        ]);
+        $supplierById = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['supplierId' => 'sup-1'],
+            'operation_date' => $firstDay->copy()->addDays(6),
+        ]);
+        $branchRequest = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'payload' => ['kind' => 'branch_request', 'orderSource' => 'supplier'],
+            'operation_date' => $firstDay->copy()->addDays(7),
+        ]);
+        $outsideAssignedBrand = $this->op([
+            'module_key' => 'purchases',
+            'public_id' => OperationSequence::next('PUR'),
+            'branch_id' => $this->branchB->id,
+            'payload' => ['orderType' => 'via_purchasing_officer'],
+            'operation_date' => $firstDay->copy()->addDays(8),
+        ]);
+
+        $firstProcurementPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=procurement&pageSize=1&page=1')->assertOk();
+        $this->assertSame([$procurementByUnknownExplicitSource->id], array_column($firstProcurementPage->json('data'), 'id'));
+        $this->assertSame(3, $firstProcurementPage->json('meta.total'));
+        $this->assertSame(3, $firstProcurementPage->json('meta.totalPages'));
+
+        $secondProcurementPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=procurement&pageSize=1&page=2')->assertOk();
+        $this->assertSame([$procurementByOrigin->id], array_column($secondProcurementPage->json('data'), 'id'));
+
+        $thirdProcurementPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=procurement&pageSize=1&page=3')->assertOk();
+        $this->assertSame([$procurementByOrderType->id], array_column($thirdProcurementPage->json('data'), 'id'));
+        $this->assertNotContains($outsideAssignedBrand->id, array_column($thirdProcurementPage->json('data'), 'id'));
+
+        $supplierFirstPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=supplier&pageSize=1&page=1')->assertOk();
+        $this->assertSame([$supplierById->id], array_column($supplierFirstPage->json('data'), 'id'));
+        $this->assertSame(4, $supplierFirstPage->json('meta.total'));
+        $supplierSecondPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=supplier&pageSize=1&page=2')->assertOk();
+        $this->assertSame([$supplierByOrderType->id], array_column($supplierSecondPage->json('data'), 'id'));
+        $supplierThirdPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=supplier&pageSize=1&page=3')->assertOk();
+        $this->assertSame([$supplierByNullExplicitSource->id], array_column($supplierThirdPage->json('data'), 'id'));
+        $supplierFourthPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=supplier&pageSize=1&page=4')->assertOk();
+        $this->assertSame([$supplierByExplicitSource->id], array_column($supplierFourthPage->json('data'), 'id'));
+
+        $branchPage = $this->actingAs($this->accountant, 'sanctum')
+            ->getJson('/api/v1/operations?source=branch&pageSize=1&page=1')->assertOk();
+        $this->assertSame([$branchRequest->id], array_column($branchPage->json('data'), 'id'));
+        $this->assertSame(1, $branchPage->json('meta.total'));
+    }
+
     public function test_procurement_orders_are_stamped_with_the_procurement_origin(): void
     {
         $procurementUser = $this->user('proc@asab.test', 'procurement', 'all');
