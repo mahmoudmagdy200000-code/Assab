@@ -101,6 +101,48 @@ class PurchaseStage1ReceivingAndInventoryTest extends TestCase
         return [$order, $orderItem];
     }
 
+    public function test_delivered_supplier_order_without_expected_delivery_date_is_listed_for_receiving(): void
+    {
+        [$datedOrder] = $this->createConfirmedOrder();
+        $datedOrder->update([
+            'status' => OrderStatus::DELIVERED,
+            'expected_delivery_at' => now()->addDay(),
+        ]);
+
+        [$undatedOrder] = $this->createConfirmedOrder();
+        $undatedOrder->update([
+            'status' => OrderStatus::DELIVERED,
+            'expected_delivery_at' => null,
+        ]);
+
+        [$confirmedUndatedOrder] = $this->createConfirmedOrder();
+
+        $otherBranch = Branch::factory()->create([
+            'asab_company_id' => $this->company->id,
+            'asab_brand_id' => AsabBrand::where('company_id', $this->company->id)->value('id'),
+        ]);
+        [$outOfScopeOrder] = $this->createConfirmedOrder();
+        $outOfScopeOrder->update([
+            'branch_id' => $otherBranch->id,
+            'status' => OrderStatus::DELIVERED,
+            'expected_delivery_at' => null,
+        ]);
+
+        $api = $this->actingAs($this->manager, 'sanctum');
+        foreach ([
+            '/api/v1/purchase/receiving/orders?type=direct_supplier',
+            '/api/v1/purchase/receiving/orders',
+        ] as $uri) {
+            $response = $api->getJson($uri)->assertOk();
+            $orderIds = collect($response->json('data'))->pluck('id')->all();
+
+            $this->assertContains($datedOrder->id, $orderIds);
+            $this->assertContains($undatedOrder->id, $orderIds);
+            $this->assertNotContains($confirmedUndatedOrder->id, $orderIds);
+            $this->assertNotContains($outOfScopeOrder->id, $orderIds);
+        }
+    }
+
     public function test_t1_1_invalid_items_do_not_close_order_or_create_receipt(): void
     {
         [$order] = $this->createConfirmedOrder(10, 30);

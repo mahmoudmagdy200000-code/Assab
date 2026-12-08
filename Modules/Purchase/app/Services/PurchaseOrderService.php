@@ -1003,7 +1003,7 @@ class PurchaseOrderService implements \Modules\Purchase\Services\Contracts\Purch
         }
 
         if ($orderType !== null) {
-            $query->byStatus(OrderStatus::DELIVERED)->whereNotNull('expected_delivery_at');
+            $query->byStatus(OrderStatus::DELIVERED);
 
             return;
         }
@@ -1015,8 +1015,7 @@ class PurchaseOrderService implements \Modules\Purchase\Services\Contracts\Purch
                     ->whereIn('status', $internalStatuses);
             })->orWhere(function ($sub) {
                 $sub->where('order_type', '!=', OrderType::INTERNAL_TRANSFER)
-                    ->where('status', OrderStatus::DELIVERED)
-                    ->whereNotNull('expected_delivery_at');
+                    ->where('status', OrderStatus::DELIVERED);
             });
         });
     }
