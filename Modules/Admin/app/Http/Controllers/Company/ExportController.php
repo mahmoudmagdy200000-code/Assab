@@ -88,7 +88,7 @@ class ExportController extends AsabController
     {
         // Zero-trust: an employee outside the caller's branches reads as absent.
         $employee = $this->scopeToAssignedBranches(Employee::query())->findOrFail($id);
-        $statement = $this->ledger->statement($employee, $request->query('month'), 1, 2000);
+        $statement = $this->ledger->statementForExport($employee, $request->query('month'));
 
         // `?format=pdf` is the «تحميل PDF» button on the statement screen.
         return $this->exports->employeeStatement($this->printableFormat($request), $statement);

@@ -3,6 +3,7 @@
 namespace Modules\Admin\Services;
 
 use Illuminate\Support\Carbon;
+use Illuminate\Support\LazyCollection;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Models\AsabUser;
@@ -39,7 +40,7 @@ class ExportService
     ) {}
 
     /** Write headings + rows to a temp file and return a self-deleting download response. */
-    public function make(string $format, string $filename, array $headings, array $rows): BinaryFileResponse
+    public function make(string $format, string $filename, array $headings, iterable $rows): BinaryFileResponse
     {
         $format = in_array($format, ['xlsx', 'csv'], true) ? $format : 'xlsx';
         $temporaryDirectory = storage_path('framework/cache');
@@ -398,7 +399,7 @@ class ExportService
 
         $emp = $statement['employee'];
         $headings = ['التاريخ', 'المرجع', 'التصنيف', 'الوصف', 'النوع', 'المبلغ (ر.س)', 'الرصيد الجاري (ر.س)'];
-        $rows = array_map(fn (array $m) => [
+        $rows = LazyCollection::make($statement['movements'])->map(fn (array $m) => [
             $m['movementDate'] ? Carbon::parse($m['movementDate'])->toDateString() : '—',
             $m['ref'] ?? '—',
             $m['categoryLabelAr'] ?? ($m['category'] ?? '—'),
@@ -409,7 +410,7 @@ class ExportService
         ], $statement['movements']);
 
         // Closing-balance footer.
-        $rows[] = ['', '', '', 'الرصيد الختامي', '', '', $this->sar($statement['closingBalanceHalalas'])];
+        $rows = $rows->concat([['', '', '', 'الرصيد الختامي', '', '', $this->sar($statement['closingBalanceHalalas'])]]);
 
         $label = 'statement-'.($emp['empNumber'] ?? $emp['id']).'-'.$statement['period']['month'];
 
@@ -422,41 +423,54 @@ class ExportService
         $emp = $statement['employee'];
         $period = $statement['period'];
         $e = fn ($v) => htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+        $chunks = (function () use ($statement, $emp, $period, $e) {
+            yield '<html dir="rtl"><head><style>'
+                .'body{font-family:dejavusans;font-size:11px;color:#222} h1{font-size:18px;margin:0 0 4px}'
+                .'table{width:100%;border-collapse:collapse;margin-top:10px} th,td{border:1px solid #ddd;padding:5px;text-align:right}'
+                .'th{background:#f3f4f6} .muted{color:#888} .tot{width:55%;margin-right:auto;margin-top:12px}'
+                .'</style></head><body>'
+                .'<h1>كشف حساب الموظف</h1>'
+                .'<p class="muted">'.$e($emp['name'] ?? '—').' — رقم الموظف: '.$e($emp['empNumber'] ?? '—').'</p>'
+                .'<p>الفترة: '.$e($period['from']).' → '.$e($period['to']).' ('.$e($period['month']).')</p>'
+                .'<table><thead><tr><th>التاريخ</th><th>المرجع</th><th>التصنيف</th><th>الوصف</th><th>النوع</th>'
+                .'<th>المبلغ (ر.س)</th><th>الرصيد الجاري (ر.س)</th></tr></thead><tbody>';
 
-        $body = '';
-        foreach ($statement['movements'] as $m) {
-            $body .= '<tr>'
-                .'<td>'.$e($m['movementDate'] ? Carbon::parse($m['movementDate'])->toDateString() : '—').'</td>'
-                .'<td>'.$e($m['ref'] ?? '—').'</td>'
-                .'<td>'.$e($m['categoryLabelAr'] ?? ($m['category'] ?? '—')).'</td>'
-                .'<td>'.$e($m['description'] ?? '—').'</td>'
-                .'<td>'.$e($m['movementTypeLabelAr'] ?? $m['movementType']).'</td>'
-                .'<td style="text-align:left">'.$this->sar($m['amountHalalas']).'</td>'
-                .'<td style="text-align:left">'.$this->sar($m['runningBalanceHalalas']).'</td>'
-                .'</tr>';
-        }
+            $buffer = '';
+            $count = 0;
+            $hasMovements = false;
+            foreach ($statement['movements'] as $m) {
+                $hasMovements = true;
+                $buffer .= '<tr>'
+                    .'<td>'.$e($m['movementDate'] ? Carbon::parse($m['movementDate'])->toDateString() : '—').'</td>'
+                    .'<td>'.$e($m['ref'] ?? '—').'</td>'
+                    .'<td>'.$e($m['categoryLabelAr'] ?? ($m['category'] ?? '—')).'</td>'
+                    .'<td>'.$e($m['description'] ?? '—').'</td>'
+                    .'<td>'.$e($m['movementTypeLabelAr'] ?? $m['movementType']).'</td>'
+                    .'<td style="text-align:left">'.$this->sar($m['amountHalalas']).'</td>'
+                    .'<td style="text-align:left">'.$this->sar($m['runningBalanceHalalas']).'</td>'
+                    .'</tr>';
+                if (++$count === 100) {
+                    yield $buffer;
+                    $buffer = '';
+                    $count = 0;
+                }
+            }
 
-        $html = '<html dir="rtl"><head><style>'
-            .'body{font-family:dejavusans;font-size:11px;color:#222} h1{font-size:18px;margin:0 0 4px}'
-            .'table{width:100%;border-collapse:collapse;margin-top:10px} th,td{border:1px solid #ddd;padding:5px;text-align:right}'
-            .'th{background:#f3f4f6} .muted{color:#888} .tot{width:55%;margin-right:auto;margin-top:12px}'
-            .'</style></head><body>'
-            .'<h1>كشف حساب الموظف</h1>'
-            .'<p class="muted">'.$e($emp['name'] ?? '—').' — رقم الموظف: '.$e($emp['empNumber'] ?? '—').'</p>'
-            .'<p>الفترة: '.$e($period['from']).' → '.$e($period['to']).' ('.$e($period['month']).')</p>'
-            .'<table><thead><tr><th>التاريخ</th><th>المرجع</th><th>التصنيف</th><th>الوصف</th><th>النوع</th>'
-            .'<th>المبلغ (ر.س)</th><th>الرصيد الجاري (ر.س)</th></tr></thead><tbody>'
-            .($body ?: '<tr><td colspan="7" class="muted">لا توجد حركات في هذه الفترة</td></tr>')
-            .'</tbody></table>'
-            .'<table class="tot">'
-            .'<tr><th>الرصيد الافتتاحي</th><td style="text-align:left">'.$this->sar($statement['openingBalanceHalalas']).'</td></tr>'
-            .'<tr><th>إجمالي الدائن</th><td style="text-align:left">'.$this->sar($statement['totalCredit'] ?? 0).'</td></tr>'
-            .'<tr><th>إجمالي المدين</th><td style="text-align:left">'.$this->sar($statement['totalDebit'] ?? 0).'</td></tr>'
-            .'<tr><th>الرصيد الختامي</th><td style="text-align:left">'.$this->sar($statement['closingBalanceHalalas']).'</td></tr>'
-            .'</table>'
-            .'</body></html>';
+            if ($count > 0) {
+                yield $buffer;
+            } elseif (! $hasMovements) {
+                yield '<tr><td colspan="7" class="muted">لا توجد حركات في هذه الفترة</td></tr>';
+            }
 
-        return $this->renderPdf($html, 'statement-'.($emp['empNumber'] ?? $emp['id']).'-'.$period['month']);
+            yield '</tbody></table><table class="tot">'
+                .'<tr><th>الرصيد الافتتاحي</th><td style="text-align:left">'.$this->sar($statement['openingBalanceHalalas']).'</td></tr>'
+                .'<tr><th>إجمالي الدائن</th><td style="text-align:left">'.$this->sar($statement['totalCredit'] ?? 0).'</td></tr>'
+                .'<tr><th>إجمالي المدين</th><td style="text-align:left">'.$this->sar($statement['totalDebit'] ?? 0).'</td></tr>'
+                .'<tr><th>الرصيد الختامي</th><td style="text-align:left">'.$this->sar($statement['closingBalanceHalalas']).'</td></tr>'
+                .'</table></body></html>';
+        })();
+
+        return $this->renderPdfChunks($chunks, 'statement-'.($emp['empNumber'] ?? $emp['id']).'-'.$period['month']);
     }
 
     /** ACC-8 custody summary, using the same selection and balance source as the register. */
@@ -962,6 +976,36 @@ class ExportService
             'Content-Type' => 'application/pdf',
             'Content-Disposition' => 'attachment; filename="'.$filename.'.pdf"',
         ]);
+    }
+
+    /** Render bounded HTML chunks so large employee statements avoid one giant HTML string. */
+    private function renderPdfChunks(iterable $chunks, string $filename): Response
+    {
+        $tmpDir = storage_path('app/mpdf-tmp');
+        if (! is_dir($tmpDir)) {
+            @mkdir($tmpDir, 0775, true);
+        }
+        $mpdf = new Mpdf([
+            'mode' => 'utf-8',
+            'format' => 'A4',
+            'tempDir' => $tmpDir,
+            'autoScriptToLang' => true,
+            'autoArabic' => true,
+            'autoLangToFont' => true,
+            'default_font' => 'dejavusans',
+        ]);
+        $mpdf->SetDirectionality('rtl');
+        foreach ($chunks as $chunk) {
+            $mpdf->WriteHTML($chunk);
+        }
+
+        $path = tempnam($tmpDir, 'asab_statement_pdf_');
+        if ($path === false) {
+            throw new \RuntimeException('Could not allocate the statement PDF.');
+        }
+        $mpdf->Output($path, Destination::FILE);
+
+        return response()->download($path, $filename.'.pdf', ['Content-Type' => 'application/pdf'])->deleteFileAfterSend(true);
     }
 
     public function invoicePdf(BillingInvoice $inv): Response
