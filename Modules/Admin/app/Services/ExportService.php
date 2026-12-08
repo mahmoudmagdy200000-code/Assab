@@ -594,7 +594,7 @@ class ExportService
 
         if ($module === 'purchases') {
             $supplierNames = $this->supplierNames($ops->map(fn (Operation $o) => $o->payload['supplierId'] ?? null));
-            $headings = ['رقم الطلب', 'المورد', 'الفرع', 'الإجمالي (ر.س)', 'عدد الأصناف', 'حالة الاعتماد', 'حالة الإرسال'];
+            $headings = ['رقم الطلب', 'المورد', 'الفرع', 'الإجمالي (ر.س)', 'عدد الأصناف', 'حالة الاعتماد', 'حالة الإرسال', 'حالة دفعة التصدير في ASSAB', 'معرّف دفعة ASSAB'];
             $rows = $ops->map(function (Operation $o) use ($branchNames, $supplierNames) {
                 $payload = $o->payload ?? [];
                 $items = $payload['items'] ?? [];
@@ -607,6 +607,10 @@ class ExportService
                     (string) (is_array($items) ? count($items) : 0),
                     $o->status,
                     ! empty($payload['sentAt']) ? 'مُرسل' : 'لم يُرسل',
+                    $o->erp_posted
+                        ? 'دفعة مسجلة في ASSAB؛ الاستيراد الخارجي غير مؤكد'
+                        : 'لا توجد دفعة تصدير مسجلة',
+                    $o->erp_batch_id ?: '—',
                 ];
             })->all();
 

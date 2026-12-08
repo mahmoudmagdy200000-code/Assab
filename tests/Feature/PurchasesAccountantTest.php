@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Modules\Admin\Models\ApprovalStep;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
@@ -389,6 +390,44 @@ class PurchasesAccountantTest extends TestCase
         $this->assertSame('مورد الخضار', $row['purchaseRow']['supplierName']);
         $this->assertSame(1, $row['purchaseRow']['itemCount']);
         $this->assertNotNull($row['purchaseRow']['receiveDate']);
+    }
+
+    public function test_purchase_excel_separates_supplier_send_from_assab_export_batch(): void
+    {
+        $recorded = $this->purchaseOp([$this->line('itm-erp', 1, 1250)], [
+            'status' => Operation::STATUS_FINAL,
+            'erp_posted' => true,
+            'erp_batch_id' => 'EXP-LOCAL-001',
+        ]);
+        $unrecorded = $this->purchaseOp([$this->line('itm-erp-2', 1, 500)], [
+            'status' => Operation::STATUS_FINAL,
+            'erp_posted' => false,
+        ]);
+
+        $response = $this->acc()
+            ->get('/api/v1/company/me/operations/export?moduleKey=purchases&format=xlsx')
+            ->assertOk();
+        $workbook = IOFactory::load($response->baseResponse->getFile()->getPathname());
+
+        try {
+            $rows = $workbook->getActiveSheet()->toArray();
+            $headerIndexes = array_flip(array_map('strval', $rows[0]));
+            $dataById = collect(array_slice($rows, 1))->keyBy(fn (array $row) => $row[$headerIndexes['رقم الطلب']]);
+            $recordedRow = $dataById[$recorded->public_id];
+            $unrecordedRow = $dataById[$unrecorded->public_id];
+
+            $this->assertArrayHasKey('حالة الإرسال', $headerIndexes);
+            $this->assertArrayHasKey('حالة دفعة التصدير في ASSAB', $headerIndexes);
+            $this->assertArrayHasKey('معرّف دفعة ASSAB', $headerIndexes);
+            $this->assertSame('لم يُرسل', $recordedRow[$headerIndexes['حالة الإرسال']]);
+            $this->assertSame('دفعة مسجلة في ASSAB؛ الاستيراد الخارجي غير مؤكد', $recordedRow[$headerIndexes['حالة دفعة التصدير في ASSAB']]);
+            $this->assertSame('EXP-LOCAL-001', $recordedRow[$headerIndexes['معرّف دفعة ASSAB']]);
+            $this->assertSame('لا توجد دفعة تصدير مسجلة', $unrecordedRow[$headerIndexes['حالة دفعة التصدير في ASSAB']]);
+            $this->assertSame('—', $unrecordedRow[$headerIndexes['معرّف دفعة ASSAB']]);
+            $this->assertSame('EXP-LOCAL-001', $recorded->fresh()->erp_batch_id);
+        } finally {
+            $workbook->disconnectWorksheets();
+        }
     }
 
     public function test_supplier_and_source_filters_narrow_the_list(): void
