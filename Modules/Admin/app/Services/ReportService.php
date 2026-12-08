@@ -328,6 +328,7 @@ class ReportService
      */
     public function supplierPerformance(?string $from, ?string $to, ?array $branchIds): array
     {
+        $branchIds = $this->effectiveBranchIds($branchIds);
         $ops = (clone $this->scope($from, $to, $branchIds))->where('module_key', 'purchases')->get(['amount', 'payload']);
         $agg = [];
         foreach ($ops as $op) {
