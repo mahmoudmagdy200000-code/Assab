@@ -535,7 +535,7 @@ class OperationsPipelineTest extends TestCase
             ->assertStatus(409);
     }
 
-    public function test_procurement_status_change_runs_through_the_pipeline(): void
+    public function test_procurement_cannot_financially_approve_through_legacy_status_patch(): void
     {
         $procurementUser = $this->user('proc3@asab.test', 'procurement', 'all');
         $order = $this->op([
@@ -551,12 +551,15 @@ class OperationsPipelineTest extends TestCase
 
         $this->actingAs($procurementUser, 'sanctum')
             ->patchJson("/api/v1/company/me/procurement/orders/{$order->id}", ['status' => Operation::STATUS_APPROVED])
-            ->assertOk();
+            ->assertStatus(403);
 
         $order->refresh();
-        $this->assertSame(Operation::STATUS_APPROVED, $order->status);
-        $this->assertNotNull($order->approved_at);
-        $this->assertDatabaseHas('asab_approval_steps', ['operation_id' => $order->id, 'stage_id' => 'approved']);
+        $this->assertSame(Operation::STATUS_PENDING, $order->status);
+        $this->assertNull($order->approved_at);
+        $this->assertNull($order->approved_by_id);
+        $this->assertNull($order->reviewed_at);
+        $this->assertNull($order->reviewed_by_id);
+        $this->assertDatabaseMissing('asab_approval_steps', ['operation_id' => $order->id, 'stage_id' => 'approved']);
     }
 
     // ── public_id allocation ─────────────────────────────────────────────────
