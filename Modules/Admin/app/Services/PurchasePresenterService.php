@@ -2,6 +2,7 @@
 
 namespace Modules\Admin\Services;
 
+use Illuminate\Database\Eloquent\Builder;
 use Modules\Admin\Models\AsabSupplier;
 use Modules\Admin\Models\Attachment;
 use Modules\Admin\Models\Operation;
@@ -163,6 +164,63 @@ class PurchasePresenterService
         };
 
         return PurchaseEnums::orderSource($key);
+    }
+
+    /**
+     * Apply the same derived ACC-3 source classification in SQL so pagination
+     * totals and pages describe the full authorized result set.
+     *
+     * @param  Builder<Operation>  $query
+     */
+    public function constrainByOrderSource(Builder $query, string $source): void
+    {
+        $model = $query->getModel();
+        $connection = $model->getConnection();
+        $grammar = $query->getQuery()->getGrammar();
+        $payload = $grammar->wrap($model->qualifyColumn('payload'));
+        $driver = $connection->getDriverName();
+
+        if ($driver === 'mysql') {
+            $jsonValue = static fn (string $key): string => "JSON_UNQUOTE(JSON_EXTRACT({$payload}, '$.{$key}'))";
+            $jsonType = static fn (string $key): string => "JSON_TYPE(JSON_EXTRACT({$payload}, '$.{$key}'))";
+            $jsonNullType = "'NULL'";
+        } elseif ($driver === 'sqlite') {
+            $jsonValue = static fn (string $key): string => "json_extract({$payload}, '$.{$key}')";
+            $jsonType = static fn (string $key): string => "json_type({$payload}, '$.{$key}')";
+            $jsonNullType = "'null'";
+        } elseif ($driver === 'pgsql') {
+            $jsonValue = static fn (string $key): string => "({$payload}::jsonb ->> '{$key}')";
+            $jsonType = static fn (string $key): string => "jsonb_typeof({$payload}::jsonb -> '{$key}')";
+            $jsonNullType = "'null'";
+        } else {
+            throw new \LogicException("ACC-3 source filtering is not supported for the [{$driver}] database driver.");
+        }
+
+        // JSON null is equivalent to a missing key in the PHP presenter. Keep
+        // string values such as "null" present; they normalize to procurement.
+        $hasJsonValue = static fn (string $key): string => "({$jsonType($key)} IS NOT NULL AND {$jsonType($key)} <> {$jsonNullType})";
+        $origin = $grammar->wrap($model->qualifyColumn('origin'));
+
+        $classification = "CASE
+            WHEN {$jsonValue('kind')} = 'branch_request' THEN 'branch'
+            WHEN {$hasJsonValue('orderSource')} THEN
+                CASE WHEN {$jsonValue('orderSource')} IN ('supplier', 'branch', 'procurement')
+                    THEN {$jsonValue('orderSource')} ELSE 'procurement' END
+            WHEN {$hasJsonValue('orderType')} THEN
+                CASE {$jsonValue('orderType')}
+                    WHEN 'direct_supplier' THEN 'supplier'
+                    WHEN 'internal_transfer' THEN 'branch'
+                    WHEN 'transfer_received' THEN 'branch'
+                    WHEN 'via_purchasing_officer' THEN 'procurement'
+                    WHEN 'multiple_sources' THEN 'procurement'
+                    ELSE 'procurement' END
+            WHEN {$origin} = 'procurement' OR {$jsonValue('origin')} = 'procurement' THEN 'procurement'
+            WHEN {$hasJsonValue('supplierId')} THEN 'supplier'
+            ELSE 'procurement'
+        END";
+
+        $query->where($model->qualifyColumn('module_key'), 'purchases')
+            ->whereRaw("({$classification}) = ?", [$source]);
     }
 
     /**
