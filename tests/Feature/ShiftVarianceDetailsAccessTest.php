@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\Cashier\Models\Cashier;
@@ -28,6 +29,28 @@ class ShiftVarianceDetailsAccessTest extends TestCase
             ->assertJsonPath('data.variance.responsibility_type', 'self')
             ->assertJsonPath('data.variance.current_cashier_amount', 10)
             ->assertJsonPath('data.variance.reason', 'counted cash exceeded expected cash');
+    }
+
+    public function test_same_branch_manager_can_read_nonzero_variance_when_no_responsibility_rows_exist(): void
+    {
+        [, $manager, , $shift] = $this->shiftWithVariance(recordDetails: false);
+
+        $this->actingAs($manager, 'sanctum')
+            ->getJson("/api/v1/branch-manager/shifts/{$shift->id}/variance")
+            ->assertOk()
+            ->assertJsonPath('data.has_variance', true)
+            ->assertJsonPath('data.variance_recorded', false)
+            ->assertJsonPath('data.variance', null);
+    }
+
+    public function test_missing_shift_variance_details_returns_not_found(): void
+    {
+        $branch = Branch::factory()->create();
+        $manager = BranchManager::factory()->create(['branch_id' => $branch->id]);
+
+        $this->actingAs($manager, 'sanctum')
+            ->getJson('/api/v1/branch-manager/shifts/'.Str::uuid().'/variance')
+            ->assertNotFound();
     }
 
     public function test_branch_manager_cannot_read_variance_details_from_another_branch(): void
@@ -73,7 +96,7 @@ class ShiftVarianceDetailsAccessTest extends TestCase
     }
 
     /** @return array{Branch, BranchManager, Cashier, CashierShift} */
-    private function shiftWithVariance(): array
+    private function shiftWithVariance(bool $recordDetails = true): array
     {
         $branch = Branch::factory()->create();
         $manager = BranchManager::factory()->create(['branch_id' => $branch->id]);
@@ -92,16 +115,18 @@ class ShiftVarianceDetailsAccessTest extends TestCase
             'card_payments' => 0,
             'variance' => 10,
         ]);
-        ShiftVarianceDetail::create([
-            'cashier_shift_id' => $shift->id,
-            'variance_amount' => 10,
-            'variance_type' => 'over',
-            'responsibility_type' => 'self',
-            'responsible_cashier_id' => $cashier->id,
-            'assigned_amount' => 10,
-            'reason' => 'counted cash exceeded expected cash',
-            'supporting_files' => [],
-        ]);
+        if ($recordDetails) {
+            ShiftVarianceDetail::create([
+                'cashier_shift_id' => $shift->id,
+                'variance_amount' => 10,
+                'variance_type' => 'over',
+                'responsibility_type' => 'self',
+                'responsible_cashier_id' => $cashier->id,
+                'assigned_amount' => 10,
+                'reason' => 'counted cash exceeded expected cash',
+                'supporting_files' => [],
+            ]);
+        }
 
         return [$branch, $manager, $cashier, $shift];
     }

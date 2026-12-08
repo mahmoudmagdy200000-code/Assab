@@ -3,6 +3,7 @@
 namespace Modules\Shift\Http\Controllers;
 
 use App\Support\ShiftMoneyValidation;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
@@ -216,6 +217,11 @@ class ShiftVarianceController extends Controller
                     'variance_recorded' => $shiftModel->varianceDetails->isNotEmpty(),
                 ],
             ]);
+        } catch (ModelNotFoundException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Shift not found',
+            ], 404);
         } catch (\Exception $e) {
             return response()->json([
                 'success' => false,
