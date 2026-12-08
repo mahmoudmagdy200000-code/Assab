@@ -352,9 +352,10 @@ class ReportService
             )",
             default => "report_invoice.id = {$grammar->wrap('payload->invoiceId')}",
         };
-        $purchases = (clone $this->scope($from, $to, $branchIds))
+        $purchaseStatusSources = (clone $this->scope($from, $to, $branchIds))
             ->where("{$operationsTable}.module_key", 'purchases')
             ->where("{$operationsTable}.source_module", 'purchase')
+            ->whereNotNull("{$operationsTable}.source_id")
             ->whereIn("{$operationsTable}.status", [
                 Operation::STATUS_PENDING,
                 Operation::STATUS_APPROVED,
@@ -362,15 +363,44 @@ class ReportService
                 Operation::STATUS_FINAL,
             ])
             ->whereRaw("{$supplierExpression} IS NOT NULL AND {$supplierExpression} <> ''")
+            // A rejected order is resubmitted as a new Operation with this link
+            // to the locked historical attempt. Report the live source state,
+            // while retaining the rejected row in the ledger and audit history.
+            ->whereNotExists(function ($superseding) use ($operationsTable, $grammar): void {
+                $supersedingAlias = 'report_superseding_purchase';
+                $superseding->selectRaw('1')
+                    ->from("{$operationsTable} AS {$supersedingAlias}")
+                    ->whereColumn("{$supersedingAlias}.company_id", "{$operationsTable}.company_id")
+                    ->whereColumn("{$supersedingAlias}.branch_id", "{$operationsTable}.branch_id")
+                    ->whereColumn("{$supersedingAlias}.source_id", "{$operationsTable}.source_id")
+                    ->where("{$supersedingAlias}.module_key", 'purchases')
+                    ->where("{$supersedingAlias}.source_module", 'purchase')
+                    ->whereNull("{$supersedingAlias}.deleted_at")
+                    ->whereRaw(
+                        $grammar->wrap("{$supersedingAlias}.payload->supersedesOperationId")
+                        .' = '.$grammar->wrap("{$operationsTable}.id")
+                    );
+            })
             ->selectRaw("{$supplierExpression} AS supplier_id")
-            ->selectRaw("COUNT(DISTINCT {$operationsTable}.source_id) AS order_count")
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS pending_order_count", [Operation::STATUS_PENDING])
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS pending_order_halalas", [Operation::STATUS_PENDING])
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS awaiting_final_approval_order_count", [Operation::STATUS_APPROVED])
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS awaiting_final_approval_order_halalas", [Operation::STATUS_APPROVED])
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN 1 ELSE 0 END) AS rejected_order_count", [Operation::STATUS_REJECTED])
-            ->selectRaw("SUM(CASE WHEN {$operationsTable}.status = ? THEN {$operationsTable}.amount ELSE 0 END) AS rejected_order_halalas", [Operation::STATUS_REJECTED])
+            ->addSelect("{$operationsTable}.source_id AS source_id")
+            ->addSelect("{$operationsTable}.status AS status")
+            ->selectRaw("MAX({$operationsTable}.amount) AS amount")
             ->groupByRaw($supplierExpression)
+            ->groupBy("{$operationsTable}.source_id", "{$operationsTable}.status");
+
+        // Collapse duplicate rows for a single source/status before adding
+        // order values. The source_id stays distinct across every status bucket.
+        $purchases = DB::query()
+            ->fromSub($purchaseStatusSources, 'purchase_status_sources')
+            ->select('supplier_id')
+            ->selectRaw('COUNT(DISTINCT source_id) AS order_count')
+            ->selectRaw('SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS pending_order_count', [Operation::STATUS_PENDING])
+            ->selectRaw('SUM(CASE WHEN status = ? THEN amount ELSE 0 END) AS pending_order_halalas', [Operation::STATUS_PENDING])
+            ->selectRaw('SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS awaiting_final_approval_order_count', [Operation::STATUS_APPROVED])
+            ->selectRaw('SUM(CASE WHEN status = ? THEN amount ELSE 0 END) AS awaiting_final_approval_order_halalas', [Operation::STATUS_APPROVED])
+            ->selectRaw('SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS rejected_order_count', [Operation::STATUS_REJECTED])
+            ->selectRaw('SUM(CASE WHEN status = ? THEN amount ELSE 0 END) AS rejected_order_halalas', [Operation::STATUS_REJECTED])
+            ->groupBy('supplier_id')
             ->get();
 
         foreach ($purchases as $row) {

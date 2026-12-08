@@ -386,6 +386,57 @@ class AsabReportsDistributionTest extends TestCase
         $this->assertSame(50000, $tenantRow['pendingOrderValueHalalas']);
     }
 
+    public function test_supplier_performance_reports_the_live_status_after_a_rejected_order_is_resubmitted(): void
+    {
+        $legacySupplier = Supplier::create([
+            'name' => 'Resubmission supplier',
+            'email' => 'resub-'.Str::lower(Str::random(10)).'@report.test',
+            'password' => 'secret-password',
+            'status' => 'offline',
+        ]);
+        AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'legacy_supplier_id' => $legacySupplier->id,
+            'name' => 'Resubmission supplier',
+            'status' => 'active',
+        ]);
+        $purchaseOrder = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'supplier_id' => $legacySupplier->id,
+        ]);
+
+        $rejectedAttempt = $this->op('purchases', 30000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => $purchaseOrder->id,
+            'status' => Operation::STATUS_REJECTED,
+        ]);
+        $this->op('purchases', 40000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'supersedesOperationId' => $rejectedAttempt->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => $purchaseOrder->id,
+            'status' => Operation::STATUS_PENDING,
+        ]);
+
+        $response = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/supplier-performance', [
+            'from' => now()->startOfMonth()->toDateString(),
+            'to' => now()->endOfMonth()->toDateString(),
+            'branchIds' => [$this->branchA->id],
+        ]);
+
+        $response->assertOk();
+        $row = collect($response->json('data.suppliers'))->firstWhere('supplierId', $legacySupplier->id);
+        $this->assertNotNull($row);
+        $this->assertSame(1, $row['orderCount']);
+        $this->assertSame(1, $row['pendingOrderCount']);
+        $this->assertSame(40000, $row['pendingOrderValueHalalas']);
+        $this->assertSame(0, $row['rejectedOrderCount']);
+        $this->assertSame(0, $row['rejectedOrderValueHalalas']);
+    }
+
     public function test_payroll_honors_branch_filter(): void
     {
         Employee::create(['company_id' => $this->company->id, 'branch_id' => $this->branchA->id, 'emp_number' => 'E-A1', 'name' => 'أ1', 'role' => 'cashier', 'monthly_salary' => 1000, 'status' => 'active', 'hire_date' => '2020-01-01']);
