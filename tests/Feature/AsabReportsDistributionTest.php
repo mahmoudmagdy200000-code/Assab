@@ -20,9 +20,15 @@ use Modules\Admin\Models\Operation;
 use Modules\Admin\Models\ReportDefinition;
 use Modules\Admin\Models\ReportDistribution;
 use Modules\Branch\Models\Branch;
+use Modules\BranchManagers\Models\BranchManager;
 use Modules\Inventory\Models\ConsumptionDailyCoverage;
 use Modules\Inventory\Models\ConsumptionDailyLine;
 use Modules\Inventory\Models\InventoryMonthlyCost;
+use Modules\Purchase\Models\GoodsReceipt;
+use Modules\Purchase\Models\PurchaseInvoice;
+use Modules\Purchase\Models\PurchaseOrder;
+use Modules\Purchase\Models\ReturnOrder;
+use Modules\Supplier\Models\Supplier;
 use Tests\TestCase;
 
 /**
@@ -108,8 +114,52 @@ class AsabReportsDistributionTest extends TestCase
 
     public function test_typed_reports_return_real_data_not_stubs(): void
     {
-        $supplier = AsabSupplier::create(['company_id' => $this->company->id, 'name' => 'مورد', 'status' => 'active']);
-        $this->op('purchases', 3000, null, ['supplierId' => $supplier->id]);
+        $legacySupplier = Supplier::create([
+            'name' => 'Legacy typed-report supplier',
+            'email' => 'typed-'.Str::lower(Str::random(10)).'@report.test',
+            'password' => 'secret-password',
+            'status' => 'offline',
+        ]);
+        AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'legacy_supplier_id' => $legacySupplier->id,
+            'name' => 'مورد',
+            'status' => 'active',
+        ]);
+        $manager = BranchManager::factory()->create(['branch_id' => $this->branchA->id]);
+        $purchaseOrder = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'supplier_id' => $legacySupplier->id,
+        ]);
+        $goodsReceipt = GoodsReceipt::create([
+            'receipt_number' => 'GR-'.Str::upper(Str::random(8)),
+            'purchase_order_id' => $purchaseOrder->id,
+            'branch_id' => $this->branchA->id,
+            'received_by' => $manager->id,
+            'status' => 'completed',
+            'total_items_expected' => 1,
+            'total_items_received' => 1,
+            'expected_amount' => 30.00,
+            'received_amount' => 30.00,
+        ]);
+        $invoice = PurchaseInvoice::create([
+            'invoice_number' => 'INV-'.Str::upper(Str::random(8)),
+            'goods_receipt_id' => $goodsReceipt->id,
+            'purchase_order_id' => $purchaseOrder->id,
+            'supplier_id' => $legacySupplier->id,
+            'invoice_date' => today()->toDateString(),
+            'due_date' => today()->addDays(30)->toDateString(),
+            'amount_before_tax' => 26.09,
+            'tax_rate' => 15.00,
+            'tax_amount' => 3.91,
+            'total_amount' => 30.00,
+            'final_amount' => 30.00,
+            'status' => 'pending',
+        ]);
+        $this->op('purchases', 3000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => $invoice->id,
+        ], ['source_module' => 'purchase', 'source_id' => $purchaseOrder->id]);
         $this->op('sales', 800, null, ['items' => [['name' => 'برجر', 'qty' => 2, 'revenue' => 500]]]);
         $this->op('sales', 10000);
         $this->op('expenses', 4000);
@@ -117,6 +167,7 @@ class AsabReportsDistributionTest extends TestCase
         $sup = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/supplier-performance', []);
         $sup->assertOk();
         $this->assertNotEmpty($sup->json('data.suppliers'));
+        $this->assertSame('Net Value of Approved Invoices', $sup->json('data.metricName'));
         $this->assertSame(3000, $sup->json('data.suppliers.0.totalHalalas'));
         $this->assertSame('مورد', $sup->json('data.suppliers.0.supplierName'));
 
@@ -129,6 +180,261 @@ class AsabReportsDistributionTest extends TestCase
         $be->assertOk();
         $this->assertArrayHasKey('breakevenRevenue', $be->json('data'));
         $this->assertArrayHasKey('contributionMarginPct', $be->json('data'));
+    }
+
+    public function test_supplier_performance_uses_final_approved_invoices_and_approved_returns_once(): void
+    {
+        $legacySupplier = Supplier::create([
+            'name' => 'Legacy supplier',
+            'email' => 'legacy-'.Str::lower(Str::random(10)).'@report.test',
+            'password' => 'secret-password',
+            'status' => 'offline',
+        ]);
+        $supplier = AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'legacy_supplier_id' => $legacySupplier->id,
+            'name' => 'Approved supplier',
+            'status' => 'active',
+        ]);
+
+        $manager = BranchManager::factory()->create(['branch_id' => $this->branchA->id]);
+        $purchaseOrder = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'supplier_id' => $legacySupplier->id,
+        ]);
+        $goodsReceipt = GoodsReceipt::create([
+            'receipt_number' => 'GR-'.Str::upper(Str::random(8)),
+            'purchase_order_id' => $purchaseOrder->id,
+            'branch_id' => $this->branchA->id,
+            'received_by' => $manager->id,
+            'status' => 'completed',
+            'total_items_expected' => 1,
+            'total_items_received' => 1,
+            'expected_amount' => 100.00,
+            'received_amount' => 100.00,
+        ]);
+        $invoice = PurchaseInvoice::create([
+            'invoice_number' => 'INV-'.Str::upper(Str::random(8)),
+            'goods_receipt_id' => $goodsReceipt->id,
+            'purchase_order_id' => $purchaseOrder->id,
+            'supplier_id' => $legacySupplier->id,
+            'invoice_date' => today()->toDateString(),
+            'due_date' => today()->addDays(30)->toDateString(),
+            'amount_before_tax' => 86.96,
+            'tax_rate' => 15.00,
+            'tax_amount' => 13.04,
+            'total_amount' => 100.00,
+            'final_amount' => 100.00,
+            'status' => 'pending',
+        ]);
+        $secondReceipt = GoodsReceipt::create([
+            'receipt_number' => 'GR-'.Str::upper(Str::random(8)),
+            'purchase_order_id' => $purchaseOrder->id,
+            'branch_id' => $this->branchA->id,
+            'received_by' => $manager->id,
+            'status' => 'completed',
+            'total_items_expected' => 1,
+            'total_items_received' => 1,
+            'expected_amount' => 20.00,
+            'received_amount' => 20.00,
+        ]);
+        $secondInvoice = PurchaseInvoice::create([
+            'invoice_number' => 'INV-'.Str::upper(Str::random(8)),
+            'goods_receipt_id' => $secondReceipt->id,
+            'purchase_order_id' => $purchaseOrder->id,
+            'supplier_id' => $legacySupplier->id,
+            'invoice_date' => today()->toDateString(),
+            'due_date' => today()->addDays(30)->toDateString(),
+            'amount_before_tax' => 17.39,
+            'tax_rate' => 15.00,
+            'tax_amount' => 2.61,
+            'total_amount' => 20.00,
+            'final_amount' => 20.00,
+            'status' => 'pending',
+        ]);
+        $returnOrder = ReturnOrder::create([
+            'return_number' => 'RET-'.Str::upper(Str::random(8)),
+            'purchase_order_id' => $purchaseOrder->id,
+            'supplier_id' => $legacySupplier->id,
+            'branch_id' => $this->branchA->id,
+            'created_by' => $manager->id,
+            'return_date' => now()->toDateString(),
+            'status' => 'approved',
+            'required_action' => 'cash_refund',
+            'total_return_amount' => 15.00,
+            'financial_status' => 'approved_by_head',
+        ]);
+        $unapprovedReturn = ReturnOrder::create([
+            'return_number' => 'RET-'.Str::upper(Str::random(8)),
+            'purchase_order_id' => $purchaseOrder->id,
+            'supplier_id' => $legacySupplier->id,
+            'branch_id' => $this->branchA->id,
+            'created_by' => $manager->id,
+            'return_date' => now()->toDateString(),
+            'status' => 'approved',
+            'required_action' => 'cash_refund',
+            'total_return_amount' => 99.00,
+            'financial_status' => 'reviewed_by_accountant',
+        ]);
+        $noInvoiceOrder = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'supplier_id' => $legacySupplier->id,
+        ]);
+
+        $financialReview = [
+            'evidence' => [
+                ['receiptId' => $goodsReceipt->id, 'invoiceId' => $invoice->id, 'invoiceRevision' => 0, 'priceDecisionIds' => []],
+                ['receiptId' => $secondReceipt->id, 'invoiceId' => $secondInvoice->id, 'invoiceRevision' => 0, 'priceDecisionIds' => []],
+            ],
+            'netHalalas' => 10435,
+            'taxHalalas' => 1565,
+            'payableHalalas' => 12000,
+        ];
+        $this->op('purchases', 12000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => $secondInvoice->id,
+            'purchaseFinancialReview' => $financialReview,
+        ], ['source_module' => 'purchase', 'source_id' => $purchaseOrder->id]);
+        $this->op('purchases', 12000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => $secondInvoice->id,
+            'purchaseFinancialReview' => $financialReview,
+        ], ['source_module' => 'purchase', 'source_id' => $purchaseOrder->id]);
+        $this->op('purchases', 40000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => (string) Str::uuid(),
+        ], ['source_module' => 'purchase', 'source_id' => $purchaseOrder->id]);
+        $this->op('purchases', 90000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => (string) Str::uuid(),
+        ], ['source_module' => 'purchase', 'source_id' => $noInvoiceOrder->id]);
+        $this->op('purchases', 50000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], ['source_module' => 'purchase', 'source_id' => (string) Str::uuid(), 'status' => 'pending']);
+        $this->op('purchases', 30000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], ['source_module' => 'purchase', 'source_id' => (string) Str::uuid(), 'status' => 'approved']);
+        $this->op('purchases', 20000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], ['source_module' => 'purchase', 'source_id' => (string) Str::uuid(), 'status' => 'rejected']);
+        $this->op('purchases', 45000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], ['source_module' => 'purchase_price_decision', 'source_id' => (string) Str::uuid()]);
+        $this->op('purchases', -1500, $this->branchA->id, [
+            'returnOrderId' => $returnOrder->id,
+        ], ['source_module' => 'purchase_return', 'source_id' => $returnOrder->id]);
+        $this->op('purchases', -1500, $this->branchA->id, [
+            'returnOrderId' => $returnOrder->id,
+        ], ['source_module' => 'purchase_return', 'source_id' => $returnOrder->id]);
+        $this->op('purchases', -9900, $this->branchA->id, [
+            'returnOrderId' => $unapprovedReturn->id,
+        ], ['source_module' => 'purchase_return', 'source_id' => $unapprovedReturn->id]);
+        $this->op('purchases', 70000, $this->branchB->id, [
+            'supplierId' => $legacySupplier->id,
+            'invoiceId' => (string) Str::uuid(),
+        ], ['source_module' => 'purchase', 'source_id' => (string) Str::uuid()]);
+        $this->op('purchases', 60000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => (string) Str::uuid(),
+            'status' => 'pending',
+            'operation_date' => now()->subMonths(2),
+        ]);
+
+        $otherCompany = AsabCompany::create(['name' => 'Other reports tenant', 'plan' => 'Professional', 'status' => 'active']);
+        $otherBranch = Branch::factory()->create(['asab_company_id' => $otherCompany->id]);
+        $this->op('purchases', 70000, $otherBranch->id, [
+            'supplierId' => $legacySupplier->id,
+        ], [
+            'company_id' => $otherCompany->id,
+            'source_module' => 'purchase',
+            'source_id' => (string) Str::uuid(),
+            'status' => 'pending',
+        ]);
+
+        $response = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/supplier-performance', [
+            'from' => now()->startOfMonth()->toDateString(),
+            'to' => now()->endOfMonth()->toDateString(),
+            'branchIds' => [$this->branchA->id],
+        ]);
+
+        $response->assertOk();
+        $this->assertSame('Net Value of Approved Invoices', $response->json('data.metricName'));
+        $row = collect($response->json('data.suppliers'))->firstWhere('supplierId', $legacySupplier->id);
+        $this->assertNotNull($row);
+        $this->assertSame('Approved supplier', $row['supplierName']);
+        $this->assertSame(2, $row['invoiceCount']);
+        $this->assertSame(5, $row['orderCount']);
+        $this->assertSame(10500, $row['netValueOfApprovedInvoicesHalalas']);
+        $this->assertSame(10500, $row['totalHalalas']);
+        $this->assertSame(1, $row['pendingOrderCount']);
+        $this->assertSame(50000, $row['pendingOrderValueHalalas']);
+        $this->assertSame(1, $row['awaitingFinalApprovalOrderCount']);
+        $this->assertSame(30000, $row['awaitingFinalApprovalOrderValueHalalas']);
+        $this->assertSame(1, $row['rejectedOrderCount']);
+        $this->assertSame(20000, $row['rejectedOrderValueHalalas']);
+
+        $tenantScope = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/supplier-performance', [
+            'from' => now()->startOfMonth()->toDateString(),
+            'to' => now()->endOfMonth()->toDateString(),
+        ]);
+        $tenantScope->assertOk();
+        $tenantRow = collect($tenantScope->json('data.suppliers'))->firstWhere('supplierId', $legacySupplier->id);
+        $this->assertNotNull($tenantRow);
+        $this->assertSame(1, $tenantRow['pendingOrderCount']);
+        $this->assertSame(50000, $tenantRow['pendingOrderValueHalalas']);
+    }
+
+    public function test_supplier_performance_reports_the_live_status_after_a_rejected_order_is_resubmitted(): void
+    {
+        $legacySupplier = Supplier::create([
+            'name' => 'Resubmission supplier',
+            'email' => 'resub-'.Str::lower(Str::random(10)).'@report.test',
+            'password' => 'secret-password',
+            'status' => 'offline',
+        ]);
+        AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'legacy_supplier_id' => $legacySupplier->id,
+            'name' => 'Resubmission supplier',
+            'status' => 'active',
+        ]);
+        $purchaseOrder = PurchaseOrder::factory()->create([
+            'branch_id' => $this->branchA->id,
+            'supplier_id' => $legacySupplier->id,
+        ]);
+
+        $rejectedAttempt = $this->op('purchases', 30000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => $purchaseOrder->id,
+            'status' => Operation::STATUS_REJECTED,
+        ]);
+        $this->op('purchases', 40000, $this->branchA->id, [
+            'supplierId' => $legacySupplier->id,
+            'supersedesOperationId' => $rejectedAttempt->id,
+        ], [
+            'source_module' => 'purchase',
+            'source_id' => $purchaseOrder->id,
+            'status' => Operation::STATUS_PENDING,
+        ]);
+
+        $response = $this->actingAs($this->accountant, 'sanctum')->postJson('/api/v1/reports/supplier-performance', [
+            'from' => now()->startOfMonth()->toDateString(),
+            'to' => now()->endOfMonth()->toDateString(),
+            'branchIds' => [$this->branchA->id],
+        ]);
+
+        $response->assertOk();
+        $row = collect($response->json('data.suppliers'))->firstWhere('supplierId', $legacySupplier->id);
+        $this->assertNotNull($row);
+        $this->assertSame(1, $row['orderCount']);
+        $this->assertSame(1, $row['pendingOrderCount']);
+        $this->assertSame(40000, $row['pendingOrderValueHalalas']);
+        $this->assertSame(0, $row['rejectedOrderCount']);
+        $this->assertSame(0, $row['rejectedOrderValueHalalas']);
     }
 
     public function test_payroll_honors_branch_filter(): void
