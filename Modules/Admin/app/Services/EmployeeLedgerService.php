@@ -3,7 +3,9 @@
 namespace Modules\Admin\Services;
 
 use Illuminate\Support\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Models\AsabUser;
@@ -87,90 +89,32 @@ class EmployeeLedgerService
     public function statement(Employee $employee, ?string $month, int $page = 1, int $pageSize = 50): array
     {
         $pageSize = max(1, min($pageSize, 200));
+        $page = max(1, $page);
         [$start, $end, $monthKey] = $this->period($month);
 
         $base = EmployeeMovement::where('employee_id', $employee->id);
+        $opening = $this->openingBalance($base, $month, $start);
+        $windowed = $this->movementsInPeriod($base, $month, $start, $end);
+        $summary = (clone $windowed)->selectRaw(
+            "COUNT(*) as movement_count, COALESCE(SUM(CASE WHEN movement_type = 'credit' THEN amount ELSE 0 END), 0) as total_credit, COALESCE(SUM(CASE WHEN movement_type = 'debit' THEN amount ELSE 0 END), 0) as total_debit"
+        )->first();
+        $total = (int) $summary->movement_count;
+        $totalCredit = (int) $summary->total_credit;
+        $totalDebit = (int) $summary->total_debit;
+        $closing = $opening + $totalCredit - $totalDebit;
 
-        // Opening balance = net of everything strictly before the period window.
-        $opening = $month
-            ? (int) (clone $base)->where('movement_date', '<', $start)
-                ->selectRaw("COALESCE(SUM(CASE WHEN movement_type = 'credit' THEN amount ELSE -amount END), 0) as bal")
-                ->value('bal')
-            : 0;
-
-        $windowed = (clone $base)
-            ->when($month, fn ($q) => $q->whereBetween('movement_date', [$start, $end]));
-
-        // Running balance is a full-period scan (small per month); compute it over
-        // the whole ascending set so every page carries the correct figure, then
-        // slice for display. Hard cap guards the unbounded case.
-        $asc = (clone $windowed)->orderBy('movement_date')->orderBy('id')->limit(2000)->get();
-        $total = $asc->count();
-
-        // Resolve review statuses for shortage/variance rows
-        $postingIds = $asc->pluck('posting_id')->filter()->unique()->all();
-        $postings = ! empty($postingIds)
-            ? DB::table('shift_liability_postings')->whereIn('id', $postingIds)->get()->keyBy('id')
+        // Pages are presented newest-first. Read only the corresponding slice
+        // from the oldest-first window so each row carries its full-period balance.
+        $endIndex = max(0, $total - (($page - 1) * $pageSize));
+        $startIndex = max(0, $endIndex - $pageSize);
+        $pageCount = $endIndex - $startIndex;
+        $pageRows = $pageCount > 0
+            ? $this->withRunningBalances($windowed, $opening)
+                ->orderBy('movement_date')->orderBy('id')
+                ->offset($startIndex)->limit($pageCount)->get()
+                ->reverse()->values()
             : collect();
-
-        $reviewIds = $postings->pluck('review_id')->filter()->unique()->all();
-        $reviews = ! empty($reviewIds)
-            ? DB::table('shift_report_manager_reviews')->whereIn('id', $reviewIds)->get()->keyBy('id')
-            : collect();
-
-        $opIds = $asc->pluck('ref_operation_id')->filter()->unique()->all();
-        $operations = ! empty($opIds)
-            ? DB::table('asab_operations')->whereIn('id', $opIds)->get()->keyBy('id')
-            : collect();
-
-        $running = $opening;
-        $all = [];
-        foreach ($asc as $m) {
-            $running += $m->movement_type === 'credit' ? (int) $m->amount : -(int) $m->amount;
-
-            $isShortage = $m->category !== 'fixed_asset_debt' && ($m->category === 'cash_variance'
-                || str_contains((string) $m->description, 'فرق كاش')
-                || ! empty($m->lineage_key)
-                || ! empty($m->posting_id));
-
-            $reviewStatus = null;
-            if ($isShortage) {
-                // STMT-01 / BE-14: Line-level review status 'under_review' vs 'approved'
-                $reviewStatus = 'under_review';
-                if (! empty($m->posting_id) && isset($postings[$m->posting_id])) {
-                    $posting = $postings[$m->posting_id];
-                    if (! empty($posting->review_id) && isset($reviews[$posting->review_id])) {
-                        $review = $reviews[$posting->review_id];
-                        $reviewStatus = ($review->status === 'approved') ? 'approved' : 'under_review';
-                    } elseif ($posting->status === 'posted') {
-                        $reviewStatus = 'approved';
-                    }
-                } elseif (! empty($m->ref_operation_id) && isset($operations[$m->ref_operation_id])) {
-                    $op = $operations[$m->ref_operation_id];
-                    $reviewStatus = in_array($op->status, ['approved', 'final-approved'], true) ? 'approved' : 'under_review';
-                }
-            }
-
-            $all[] = [
-                'id' => $m->id,
-                'movementDate' => optional($m->movement_date)->toIso8601String(),
-                'description' => $m->description,
-                'movementType' => $m->movement_type,
-                'movementTypeLabelAr' => $m->movement_type === 'credit' ? 'دائن' : 'مدين',
-                'category' => $m->category,
-                'categoryLabelAr' => Cat::labelAr($m->category),
-                'ref' => $m->ref,
-                'amountHalalas' => (int) $m->amount,
-                'amount' => (int) $m->amount, // legacy alias
-                'runningBalanceHalalas' => $running,
-                'reviewStatus' => $reviewStatus,
-                'lineageKey' => $m->lineage_key ?? null,
-                'fixedAssetIncidentId' => $m->fixed_asset_incident_id,
-            ];
-        }
-        $closing = $running;
-        // Newest-first for display, then paginate the slice.
-        $rows = array_slice(array_reverse($all), ($page - 1) * $pageSize, $pageSize);
+        $rows = $this->presentMovements($pageRows);
 
         $current = $this->currentBalance($employee->id);
 
@@ -203,8 +147,8 @@ class EmployeeLedgerService
             'hasDebitBalance' => $current < 0,
             'settlementStatus' => $settlementStatus,
             'settlementId' => $pendingSettlement?->id,
-            'totalCredit' => (int) (clone $windowed)->where('movement_type', 'credit')->sum('amount'),
-            'totalDebit' => (int) (clone $windowed)->where('movement_type', 'debit')->sum('amount'),
+            'totalCredit' => $totalCredit,
+            'totalDebit' => $totalDebit,
             'movementCount' => $total,
             'movements' => $rows,
             'meta' => [
@@ -212,6 +156,138 @@ class EmployeeLedgerService
                 'totalPages' => (int) ceil($total / $pageSize),
             ],
         ];
+    }
+
+    /**
+     * Export the full statement using bounded movement batches. CSV/XLSX writers
+     * consume the LazyCollection incrementally, while summary values come from
+     * the same full-period statement contract as the interactive endpoint.
+     *
+     * @return array<string,mixed>
+     */
+    public function statementForExport(Employee $employee, ?string $month): array
+    {
+        $statement = $this->statement($employee, $month, 1, 1);
+        $statement['movements'] = $this->movementsForExport($employee, $month);
+
+        return $statement;
+    }
+
+    /** @return LazyCollection<int,array<string,mixed>> */
+    private function movementsForExport(Employee $employee, ?string $month): LazyCollection
+    {
+        [$start, $end] = $this->period($month);
+        $base = EmployeeMovement::where('employee_id', $employee->id);
+        $opening = $this->openingBalance($base, $month, $start);
+        $windowed = $this->movementsInPeriod($base, $month, $start, $end);
+        $query = $this->withRunningBalances($windowed, $opening)
+            ->orderByDesc('movement_date')->orderByDesc('id');
+
+        return LazyCollection::make(function () use ($query) {
+            $offset = 0;
+            do {
+                $batch = (clone $query)->offset($offset)->limit(200)->get();
+                if ($batch->isEmpty()) {
+                    break;
+                }
+
+                foreach ($this->presentMovements($batch) as $movement) {
+                    yield $movement;
+                }
+
+                $offset += $batch->count();
+            } while ($batch->count() === 200);
+        });
+    }
+
+    private function openingBalance(Builder $base, ?string $month, Carbon $start): int
+    {
+        if (! $month) {
+            return 0;
+        }
+
+        return (int) (clone $base)->where('movement_date', '<', $start)
+            ->selectRaw("COALESCE(SUM(CASE WHEN movement_type = 'credit' THEN amount ELSE -amount END), 0) as bal")
+            ->value('bal');
+    }
+
+    private function movementsInPeriod(Builder $base, ?string $month, Carbon $start, Carbon $end): Builder
+    {
+        return (clone $base)->when($month, fn ($query) => $query->whereBetween('movement_date', [$start, $end]));
+    }
+
+    private function withRunningBalances(Builder $windowed, int $opening): Builder
+    {
+        return (clone $windowed)
+            ->select([
+                'id', 'movement_date', 'description', 'movement_type', 'category', 'ref',
+                'posting_id', 'ref_operation_id', 'lineage_key', 'fixed_asset_incident_id', 'amount',
+            ])
+            ->selectRaw(
+                "? + SUM(CASE WHEN movement_type = 'credit' THEN amount ELSE -amount END) OVER (ORDER BY movement_date ASC, id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) as period_running_balance",
+                [$opening]
+            );
+    }
+
+    /** @param \Illuminate\Support\Collection<int,EmployeeMovement> $movements
+     *  @return array<int,array<string,mixed>>
+     */
+    private function presentMovements($movements): array
+    {
+        $postingIds = $movements->pluck('posting_id')->filter()->unique()->all();
+        $postings = ! empty($postingIds)
+            ? DB::table('shift_liability_postings')->whereIn('id', $postingIds)->get()->keyBy('id')
+            : collect();
+        $reviewIds = $postings->pluck('review_id')->filter()->unique()->all();
+        $reviews = ! empty($reviewIds)
+            ? DB::table('shift_report_manager_reviews')->whereIn('id', $reviewIds)->get()->keyBy('id')
+            : collect();
+        $operationIds = $movements->pluck('ref_operation_id')->filter()->unique()->all();
+        $operations = ! empty($operationIds)
+            ? DB::table('asab_operations')->whereIn('id', $operationIds)->get()->keyBy('id')
+            : collect();
+
+        return $movements->map(function (EmployeeMovement $movement) use ($postings, $reviews, $operations) {
+            $isShortage = $movement->category !== 'fixed_asset_debt' && ($movement->category === 'cash_variance'
+                || str_contains((string) $movement->description, 'فرق كاش')
+                || ! empty($movement->lineage_key)
+                || ! empty($movement->posting_id));
+            $reviewStatus = null;
+
+            if ($isShortage) {
+                // STMT-01 / BE-14: Line-level review status 'under_review' vs 'approved'
+                $reviewStatus = 'under_review';
+                if (! empty($movement->posting_id) && isset($postings[$movement->posting_id])) {
+                    $posting = $postings[$movement->posting_id];
+                    if (! empty($posting->review_id) && isset($reviews[$posting->review_id])) {
+                        $review = $reviews[$posting->review_id];
+                        $reviewStatus = ($review->status === 'approved') ? 'approved' : 'under_review';
+                    } elseif ($posting->status === 'posted') {
+                        $reviewStatus = 'approved';
+                    }
+                } elseif (! empty($movement->ref_operation_id) && isset($operations[$movement->ref_operation_id])) {
+                    $operation = $operations[$movement->ref_operation_id];
+                    $reviewStatus = in_array($operation->status, ['approved', 'final-approved'], true) ? 'approved' : 'under_review';
+                }
+            }
+
+            return [
+                'id' => $movement->id,
+                'movementDate' => optional($movement->movement_date)->toIso8601String(),
+                'description' => $movement->description,
+                'movementType' => $movement->movement_type,
+                'movementTypeLabelAr' => $movement->movement_type === 'credit' ? 'دائن' : 'مدين',
+                'category' => $movement->category,
+                'categoryLabelAr' => Cat::labelAr($movement->category),
+                'ref' => $movement->ref,
+                'amountHalalas' => (int) $movement->amount,
+                'amount' => (int) $movement->amount, // legacy alias
+                'runningBalanceHalalas' => (int) $movement->period_running_balance,
+                'reviewStatus' => $reviewStatus,
+                'lineageKey' => $movement->lineage_key ?? null,
+                'fixedAssetIncidentId' => $movement->fixed_asset_incident_id,
+            ];
+        })->all();
     }
 
     /**

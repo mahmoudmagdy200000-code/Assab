@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabUser;
@@ -256,6 +258,63 @@ class T09EmployeeLedgerTest extends TestCase
         $this->assertSame(12000, $st2['closingBalanceHalalas']);
     }
 
+    public function test_statement_totals_and_running_balances_cover_all_pages_past_two_thousand_movements(): void
+    {
+        $periodStart = now()->startOfMonth();
+        $firstMovementAt = $periodStart->copy()->addDay();
+        $month = $periodStart->format('Y-m');
+        $this->move($this->empA, 'credit', 5000, 'bonus', $periodStart->copy()->subSecond());
+
+        $this->insertBoundaryMovements($this->empA, 0, 1999, $firstMovementAt);
+        $uri = "/api/v1/company/me/employees/{$this->empA->id}/movements?month={$month}&pageSize=50";
+
+        $at1999 = $this->acc()->getJson($uri)->assertOk()->json();
+        $this->assertSame(1999, $at1999['movementCount']);
+        $this->assertSame(100000, $at1999['totalCredit']);
+        $this->assertSame(39960, $at1999['totalDebit']);
+        $this->assertSame(5000, $at1999['openingBalanceHalalas']);
+        $this->assertSame(65040, $at1999['closingBalanceHalalas']);
+        $this->assertSame(40, $at1999['meta']['totalPages']);
+
+        $this->insertBoundaryMovements($this->empA, 1999, 1, $firstMovementAt);
+        $at2000 = $this->acc()->getJson($uri)->assertOk()->json();
+        $this->assertSame(2000, $at2000['movementCount']);
+        $this->assertSame(65000, $at2000['closingBalanceHalalas']);
+        $this->assertSame(40, $at2000['meta']['totalPages']);
+
+        $this->insertBoundaryMovements($this->empA, 2000, 1, $firstMovementAt);
+        $at2001 = $this->acc()->getJson($uri)->assertOk()->json();
+        $this->assertSame(2001, $at2001['movementCount']);
+        $this->assertSame(100100, $at2001['totalCredit']);
+        $this->assertSame(40000, $at2001['totalDebit']);
+        $this->assertSame(5000, $at2001['openingBalanceHalalas']);
+        $this->assertSame(65100, $at2001['closingBalanceHalalas']);
+        $this->assertSame(41, $at2001['meta']['totalPages']);
+        $this->assertSame(65100, $at2001['movements'][0]['runningBalanceHalalas']);
+
+        $pageTwo = $this->acc()->getJson($uri.'&page=2')->assertOk()->json();
+        $this->assertCount(50, $pageTwo['movements']);
+        $this->assertSame(63600, $pageTwo['movements'][0]['runningBalanceHalalas']);
+
+        $lastPage = $this->acc()->getJson($uri.'&page=41')->assertOk()->json();
+        $this->assertCount(1, $lastPage['movements']);
+        $this->assertSame($firstMovementAt->toIso8601String(), $lastPage['movements'][0]['movementDate']);
+        $this->assertSame(5100, $lastPage['movements'][0]['runningBalanceHalalas']);
+        $this->assertSame(2001, $lastPage['movementCount']);
+
+        $pastLastPage = $this->acc()->getJson($uri.'&page=42')->assertOk()->json();
+        $this->assertSame([], $pastLastPage['movements']);
+        $this->assertSame(65100, $pastLastPage['closingBalanceHalalas']);
+
+        $export = $this->acc()->get("/api/v1/company/me/employees/{$this->empA->id}/statement/export?format=csv&month={$month}")->assertOk();
+        $csv = $this->readCsv($export);
+        $exportRows = preg_split('/\r\n|\n|\r/', trim($csv));
+        $this->assertCount(2003, $exportRows); // header + all 2,001 movements + closing footer
+        $this->assertStringContainsString('boundary movement 0', $csv);
+        $this->assertStringContainsString('boundary movement 2000', $csv);
+        $this->assertStringContainsString('651.00', $csv);
+    }
+
     public function test_negative_balance_flags_auto_deduct(): void
     {
         $this->move($this->empA, 'debit', 4000, 'advance');
@@ -349,6 +408,78 @@ class T09EmployeeLedgerTest extends TestCase
     {
         $this->move($this->empA, 'debit', 3000, 'advance');
         $this->acc()->get("/api/v1/company/me/employees/{$this->empA->id}/statement/export?format=csv")->assertOk();
+    }
+
+    public function test_statement_export_includes_all_movements_past_one_page_and_closing_balance(): void
+    {
+        $periodStart = now()->startOfMonth();
+        $firstMovementAt = $periodStart->copy()->addDay();
+        $month = $periodStart->format('Y-m');
+        $this->move($this->empA, 'credit', 5000, 'bonus', $periodStart->copy()->subSecond());
+        $this->insertBoundaryMovements($this->empA, 0, 201, $firstMovementAt);
+
+        $response = $this->acc()->get("/api/v1/company/me/employees/{$this->empA->id}/statement/export?format=csv&month={$month}")->assertOk();
+        $csv = $this->readCsv($response);
+        $rows = preg_split('/\r\n|\n|\r/', trim($csv));
+
+        $this->assertCount(203, $rows); // header + 201 movements + closing-balance footer
+        $this->assertStringContainsString('boundary movement 200', $csv);
+        $this->assertStringContainsString('الرصيد الختامي', $csv);
+        $this->assertStringContainsString('111.00', $csv); // 50.00 opening + 101.00 credits - 40.00 debits
+
+        $pdf = $this->acc()->get("/api/v1/company/me/employees/{$this->empA->id}/statement/export?format=pdf&month={$month}")
+            ->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
+        $this->assertGreaterThan(0, filesize($pdf->getFile()->getPathname()));
+    }
+
+    public function test_statement_csv_export_includes_all_movements_past_two_thousand(): void
+    {
+        $periodStart = now()->startOfMonth();
+        $firstMovementAt = $periodStart->copy()->addDay();
+        $month = $periodStart->format('Y-m');
+        $this->move($this->empA, 'credit', 5000, 'bonus', $periodStart->copy()->subSecond());
+        $this->insertBoundaryMovements($this->empA, 0, 2001, $firstMovementAt);
+
+        $response = $this->acc()->get("/api/v1/company/me/employees/{$this->empA->id}/statement/export?format=csv&month={$month}")->assertOk();
+        $csv = $this->readCsv($response);
+        $rows = preg_split('/\r\n|\n|\r/', trim($csv));
+
+        $this->assertCount(2003, $rows); // header + 2,001 movements + closing-balance footer
+        $this->assertStringContainsString('boundary movement 0', $csv);
+        $this->assertStringContainsString('boundary movement 2000', $csv);
+        $this->assertStringContainsString('651.00', $csv);
+    }
+
+    private function insertBoundaryMovements(Employee $employee, int $startIndex, int $count, $firstMovementAt): void
+    {
+        $rows = [];
+        $now = now()->toDateTimeString();
+
+        for ($index = $startIndex; $index < $startIndex + $count; $index++) {
+            $type = $index % 2 === 0 ? 'credit' : 'debit';
+            $rows[] = [
+                'id' => (string) Str::uuid(),
+                'employee_id' => $employee->id,
+                'movement_date' => $firstMovementAt->copy()->addSeconds($index)->toDateTimeString(),
+                'description' => "boundary movement {$index}",
+                'movement_type' => $type,
+                'category' => $type === 'credit' ? 'bonus' : 'advance',
+                'ref' => null,
+                'amount' => $type === 'credit' ? 100 : 40,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+
+            if (count($rows) === 500) {
+                DB::table('asab_employee_movements')->insert($rows);
+                $rows = [];
+            }
+        }
+
+        if ($rows !== []) {
+            DB::table('asab_employee_movements')->insert($rows);
+        }
     }
 
     private function readCsv($binaryResponse): string
