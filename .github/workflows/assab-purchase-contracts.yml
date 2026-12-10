@@ -1,0 +1,50 @@
+name: Purchase contracts (Gate A)
+on:
+  pull_request:
+    branches: [review/v35-wave123-shiftsec-final-backend]
+    paths:
+      - '.github/workflows/assab-purchase-contracts.yml'
+      - 'tests/acceptance/purchase-*'
+      - 'tests/Feature/*Purchase*'
+      - 'tests/Feature/*Supplier*'
+      - 'tests/Unit/Purchase*'
+      - 'Modules/Purchase/**'
+      - 'Modules/Supplier/**'
+      - 'Modules/Admin/**'
+permissions:
+  contents: read
+jobs:
+  sqlite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APP_ENV: testing
+      APP_DEBUG: 'false'
+      APP_KEY: base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+      APP_URL: http://127.0.0.1
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ':memory:'
+      CACHE_STORE: array
+      MAIL_MAILER: array
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.4'
+          extensions: bcmath, curl, dom, fileinfo, gd, intl, mbstring, pdo_mysql, pdo_sqlite, tokenizer, xml, zip
+          coverage: none
+          tools: composer:v2
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: bash tests/acceptance/purchase-contracts.sh "${RUNNER_TEMP}/g2"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: purchase-contracts-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/g2/public/
+          if-no-files-found: error
+          retention-days: 14
