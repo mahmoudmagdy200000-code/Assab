@@ -562,6 +562,57 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         $this->assertSame(10000, app(PurchaseTolerancePolicy::class)->settings($other->id)['capHalalas']);
     }
 
+    public function test_pur_e2e_12_d_setting_change_preserves_approved_receipt_and_invalidates_open_review(): void
+    {
+        $manager = $this->directActor('branch-manager');
+        $owner = $this->directActor('brand-owner');
+        $admin = $this->directActor('company-admin');
+
+        [$firstOrder, [$firstItem]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 1, 'price' => '100.00']]);
+        $first = $this->directReceive($firstOrder, $firstItem, 1);
+        $this->directInvoice($first, $firstItem, '105.00');
+        $firstUrl = "/api/v1/purchase/receiving/{$first->id}/decisions/price";
+        $review = $this->actingAs($manager, 'sanctum')->getJson($firstUrl)->assertOk()->json();
+        $firstLine = $first->items()->sole()->id;
+        $firstDecision = $this->postJson($firstUrl.'/approve', [
+            'context_hash' => $review['context_hash'],
+            'receipt_item_ids' => [$firstLine],
+            'reason' => 'Approved within original five percent limit',
+        ])->assertOk()->json('id');
+
+        [$secondOrder, [$secondItem]] = $this->createOrderWithItems([['item' => $this->itemB, 'qty' => 1, 'price' => '100.00']]);
+        $second = $this->directReceive($secondOrder, $secondItem, 1);
+        $this->directInvoice($second, $secondItem, '105.00');
+        $secondUrl = "/api/v1/purchase/receiving/{$second->id}/decisions/price";
+        $pending = $this->actingAs($manager, 'sanctum')->getJson($secondUrl)->assertOk()->json();
+        $payload = [
+            'context_hash' => $pending['context_hash'],
+            'receipt_item_ids' => [$second->items()->sole()->id],
+            'reason' => 'Reviewed current supplier invoice',
+        ];
+
+        $this->actingAs($admin, 'sanctum')->patchJson('/api/v1/company/me/settings', [
+            'purchaseTolerance' => ['percentageBasisPoints' => 500, 'capHalalas' => 499],
+        ])->assertOk()->assertJsonPath('purchaseTolerance.revision', 1);
+
+        $historical = Operation::withoutGlobalScopes()->findOrFail($firstDecision);
+        $this->assertSame(Operation::STATUS_APPROVED, $historical->status);
+        $this->assertSame(0, $historical->payload['decisions'][$firstLine]['settings_revision']);
+        $this->assertSame(500, $historical->payload['decisions'][$firstLine]['limit_halalas']);
+        $this->assertValue($first, 10500, 0, 1);
+
+        $this->actingAs($manager, 'sanctum')->postJson($secondUrl.'/approve', $payload)
+            ->assertConflict()->assertJsonPath('error.code', 'STALE_PRICE_REVIEW');
+        $current = $this->getJson($secondUrl)->assertOk()
+            ->assertJsonPath('lines.0.assessment.settings_revision', 1)
+            ->assertJsonPath('lines.0.assessment.limit_halalas', 499)->json();
+        $payload['context_hash'] = $current['context_hash'];
+        $this->postJson($secondUrl.'/approve', $payload)->assertForbidden();
+        $this->assertValue($second, 10000, 500, 1);
+        $this->actingAs($owner, 'sanctum')->postJson($secondUrl.'/approve', $payload)->assertOk();
+        $this->assertValue($second, 10500, 0, 1);
+    }
+
     public function test_direct_invoice_vat_rounds_aggregate_actual_supplier_lines_once(): void
     {
         [$order, $lines] = $this->createOrderWithItems(array_map(
