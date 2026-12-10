@@ -1,0 +1,51 @@
+name: G3 stock and fixed assets
+on:
+  pull_request:
+    branches: [review/v35-wave123-shiftsec-final-backend]
+    paths:
+      - '.github/workflows/assab-g3-isolated.yml'
+      - 'tests/Feature/**'
+      - 'Modules/Inventory/**'
+      - 'Modules/FixedAssets/**'
+      - 'Modules/Purchase/**'
+      - 'Modules/Admin/**'
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      APP_ENV: testing
+      APP_DEBUG: 'false'
+      APP_KEY: base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+      APP_URL: http://127.0.0.1
+      CACHE_STORE: array
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+      MAIL_MAILER: array
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ':memory:'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.4'
+          extensions: bcmath, curl, dom, fileinfo, gd, intl, mbstring, pdo_sqlite, sqlite3, tokenizer, xml, zip
+          coverage: none
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Check Laravel isolation
+        run: php scripts/ci/assert_laravel_sqlite_memory.php
+      - name: Run domain tests with JUnit evidence
+        run: |
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/backend-sha.txt
+          vendor/bin/phpunit --testsuite Feature --filter 'InventoryV35ClosureTest|FixedAssetsStage1Test|FixedAssetsStage2TransferTest|FixedAssetsStage2R3Test|FixedAssetsImportStage3Test|FixedAssetIncidentTest|FixedAssetBrandIsolationStage5Test|MonthlyInventoryRealtimeParityTest|test_monthly_cost_closure_requires_head|PurchaseStage1ProvisionalCostTest' --fail-on-skipped --fail-on-incomplete --fail-on-empty-test-suite --log-junit artifacts/g3.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g3-backend-${{ github.event.pull_request.head.sha }}
+          path: artifacts/
