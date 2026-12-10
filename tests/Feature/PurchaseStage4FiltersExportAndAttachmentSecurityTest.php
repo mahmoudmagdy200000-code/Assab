@@ -15,6 +15,7 @@ use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\OperationSequence;
 use Modules\Branch\Models\Branch;
+use PhpOffice\PhpSpreadsheet\Reader\Xlsx;
 use Tests\TestCase;
 
 class PurchaseStage4FiltersExportAndAttachmentSecurityTest extends TestCase
@@ -236,10 +237,21 @@ class PurchaseStage4FiltersExportAndAttachmentSecurityTest extends TestCase
         $this->assertStringNotContainsString('Whole Milk', $csvContent);
         $this->assertStringNotContainsString('GR-FOREIGN-999', $csvContent);
 
-        // Filtered XLSX export succeeds
-        $this->actingAs($this->accountantA, 'sanctum')
+        // PUR-E2E-18: read actual workbook cells using the same tenant fixtures as the list.
+        $xlsxResponse = $this->actingAs($this->accountantA, 'sanctum')
             ->get("/api/v1/company/me/purchases/export?format=xlsx&supplierId={$this->supplierA1->id}")
             ->assertOk()
             ->assertHeader('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+
+        $book = (new Xlsx)->load($xlsxResponse->baseResponse->getFile()->getPathname());
+        $sheet = $book->getActiveSheet();
+        $this->assertSame(2, $sheet->getHighestDataRow());
+        $this->assertSame('معرف الاستلام', $sheet->getCell('D1')->getFormattedValue());
+        $this->assertSame('الإجمالي (ر.س)', $sheet->getCell('N1')->getFormattedValue());
+        $this->assertSame('Fresh Farms', $sheet->getCell('A2')->getFormattedValue());
+        $this->assertSame('GR-STAGE4-001', $sheet->getCell('D2')->getFormattedValue());
+        $this->assertSame('Organic Tomatoes', $sheet->getCell('H2')->getFormattedValue());
+        $this->assertSame('kg', $sheet->getCell('I2')->getFormattedValue());
+        $this->assertSame('12.34', $sheet->getCell('N2')->getFormattedValue());
     }
 }
