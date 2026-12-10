@@ -1,0 +1,79 @@
+name: G4 isolated backend acceptance
+on:
+  pull_request:
+    branches: [review/v35-wave123-shiftsec-final-backend]
+    paths:
+      - 'tests/Feature/**'
+      - 'Modules/Admin/**'
+      - '.github/workflows/g4-isolated-acceptance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  feature:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      APP_ENV: testing
+      APP_DEBUG: 'false'
+      APP_URL: http://127.0.0.1
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ':memory:'
+      SESSION_DRIVER: array
+      MAIL_MAILER: array
+      QUEUE_CONNECTION: sync
+      CACHE_STORE: array
+      SERVICES_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.3'
+          extensions: bcmath, curl, dom, fileinfo, gd, intl, mbstring, pdo_sqlite, xml, zip
+          tools: composer:v2
+          coverage: none
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Run admin, import, reporting, purchase workbook and ERP checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/backend-sha.txt
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          vendor/bin/phpunit --testsuite Feature --fail-on-skipped --fail-on-incomplete \
+            --filter '/(ErpBatchLifecycleTest|PurchaseStage4FiltersExportAndAttachmentSecurityTest|AdminUploadDataRoundTripTest|CompanyAdminOriginalGapsTest|AdminSubscriptionDateTest|AdminOnboardingUploadTest|AdminBrandUploadTest|AsabReportsDistributionTest)::/' \
+            --log-junit "$RUNNER_TEMP/g4.xml"
+      - name: Retain testcase identities and outcomes only
+        if: always()
+        shell: python
+        run: |
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          path = Path("evidence/g4.xml")
+          source = Path(os.environ["RUNNER_TEMP"]) / "g4.xml"
+          if not source.is_file():
+              raise SystemExit("PHPUnit did not produce JUnit evidence")
+          document = ET.parse(source)
+          for case in document.iter("testcase"):
+              for node in list(case):
+                  if node.tag in {"failure", "error", "skipped"}:
+                      node.clear()
+                  else:
+                      case.remove(node)
+          for parent in document.iter():
+              for node in list(parent):
+                  if node.tag in {"system-err", "system-out", "properties"}:
+                      parent.remove(node)
+          document.write(path, encoding="utf-8", xml_declaration=True)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: g4-backend-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence
+          if-no-files-found: error
