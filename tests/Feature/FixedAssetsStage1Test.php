@@ -756,6 +756,75 @@ class FixedAssetsStage1Test extends TestCase
             ->assertJsonPath('status', 'confirmed');
     }
 
+    public function test_branch_manager_cannot_register_duplicate_asset_serial_within_company(): void
+    {
+        $serial = 'FA-XT31-DUP-001';
+        $first = $this->actingAs($this->managerA, 'sanctum')->post('/api/v1/branch-manager/fixed-assets/register', [
+            'name' => 'XT-31 serial asset A',
+            'category' => 'equipment',
+            'assignedZoneId' => $this->zoneA->id,
+            'assetTypeId' => $this->assetType->id,
+            'costHalalas' => 125000,
+            'serial' => $serial,
+            'assetImage' => UploadedFile::fake()->image('xt31-asset-a.png'),
+            'invoiceImage' => UploadedFile::fake()->image('xt31-invoice-a.png'),
+        ]);
+        $first->assertCreated();
+        $assetId = $first->json('data.id');
+
+        $second = $this->actingAs($this->managerB, 'sanctum')->post('/api/v1/branch-manager/fixed-assets/register', [
+            'name' => 'XT-31 serial asset B',
+            'category' => 'equipment',
+            'assignedZoneId' => $this->zoneB->id,
+            'assetTypeId' => $this->assetType->id,
+            'costHalalas' => 125000,
+            'serial' => $serial,
+            'assetImage' => UploadedFile::fake()->image('xt31-asset-b.png'),
+            'invoiceImage' => UploadedFile::fake()->image('xt31-invoice-b.png'),
+        ]);
+        $second->assertUnprocessable();
+
+        $this->assertSame(1, Asset::withoutGlobalScope('tenant')
+            ->where('company_id', $this->company->id)
+            ->where('serial', $serial)
+            ->count());
+        $this->assertSame(1, FixedAsset::where('asab_asset_id', $assetId)->count());
+        $this->assertCount(2, \Illuminate\Support\Facades\Storage::disk('local')->allFiles('fixed-assets'));
+
+        $otherCompany = AsabCompany::create(['name' => 'XT-31 other company', 'plan' => 'Basic', 'status' => 'active']);
+        $otherBranch = Branch::factory()->create(['asab_company_id' => $otherCompany->id, 'name' => 'Other company branch']);
+        $otherManager = BranchManager::factory()->create(['branch_id' => $otherBranch->id]);
+        // Seed the second company's per-company FA sequence without a linked
+        // FixedAsset row. This isolates serial scope from the existing global
+        // unique constraint on fixed_assets.code.
+        Asset::withoutGlobalScope('tenant')->create([
+            'company_id' => $otherCompany->id,
+            'public_id' => 'FA-0001',
+            'name' => 'XT-31 other company sequence seed',
+            'category' => 'equipment',
+            'branch_id' => $otherBranch->id,
+            'cost' => 50000,
+            'book_value' => 50000,
+            'useful_life_months' => 60,
+            'case_type' => 'acc_register',
+            'status' => 'confirmed',
+        ]);
+
+        $this->actingAs($otherManager, 'sanctum')->post('/api/v1/branch-manager/fixed-assets/register', [
+            'name' => 'XT-31 same serial in other company',
+            'category' => 'equipment',
+            'costHalalas' => 125000,
+            'serial' => $serial,
+            'assetImage' => UploadedFile::fake()->image('xt31-other-asset.png'),
+            'invoiceImage' => UploadedFile::fake()->image('xt31-other-invoice.png'),
+        ])->assertCreated();
+
+        $this->assertSame(1, Asset::withoutGlobalScope('tenant')
+            ->where('company_id', $otherCompany->id)
+            ->where('serial', $serial)
+            ->count());
+    }
+
     public function test_aud_fa_s1_02_patch_and_legacy_branch_confirm_enforce_fr06(): void
     {
         $accountant = $this->userWithRole('accountant', 'branch', [$this->branchA->id]);

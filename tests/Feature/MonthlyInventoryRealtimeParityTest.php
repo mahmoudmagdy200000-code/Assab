@@ -161,4 +161,39 @@ class MonthlyInventoryRealtimeParityTest extends TestCase
             ], true);
         });
     }
+
+    public function test_xt21_monthly_cashier_delegation_preserves_fractional_9_5_count(): void
+    {
+        $branch = Branch::factory()->create();
+        $manager = BranchManager::factory()->create(['branch_id' => $branch->id]);
+        $cashier = Cashier::factory()->create([
+            'branch_id' => $branch->id,
+            'created_by' => $manager->id,
+            'status' => 'active',
+        ]);
+        $item = Item::create(['name' => 'XT21 Fractional Flour', 'code' => 'XT21-95', 'unit' => 'kg', 'is_active' => true]);
+        BranchItem::create(['branch_id' => $branch->id, 'item_id' => $item->id, 'price' => 20, 'quantity' => 30]);
+
+        $created = $this->actingAs($manager, 'sanctum')->postJson('/api/v1/inventory/monthly', [
+            'inventory_date' => now()->toDateString(),
+            'staff' => [$cashier->id],
+        ])->assertCreated();
+        $inventoryId = $created->json('data.id');
+        $productId = $this->actingAs($cashier, 'sanctum')
+            ->getJson("/api/v1/inventory/monthly/{$inventoryId}/products")
+            ->assertOk()->json('data.0.id');
+
+        $this->actingAs($cashier, 'sanctum')
+            ->postJson("/api/v1/inventory/monthly/{$inventoryId}/products/{$productId}/claim")
+            ->assertOk();
+        $this->actingAs($cashier, 'sanctum')
+            ->putJson("/api/v1/inventory/monthly/{$inventoryId}/products/{$productId}", [
+                'quantity_inventory' => 9.5,
+                'count_method' => 'simple',
+            ])->assertOk()->assertJsonPath('data.quantity_inventory', 9.5);
+
+        $product = \Modules\Inventory\Models\MonthlyInventoryProduct::findOrFail($productId);
+        $this->assertEquals(9.5, (float) $product->quantity_inventory);
+        $this->assertSame($cashier->id, $product->counted_by_id);
+    }
 }

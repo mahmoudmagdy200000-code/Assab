@@ -44,7 +44,7 @@ class InventoryBridgeTest extends TestCase
         $this->manager = BranchManager::factory()->create(['branch_id' => $this->branch->id]);
     }
 
-    private function submittedSession(): InventorySession
+    private function submittedSession(float $countedQuantity = 7.5): InventorySession
     {
         $item = Item::create(['name' => 'لحمة', 'unit' => 'kg', 'category' => 'لحوم', 'is_active' => true]);
         BranchItem::create(['branch_id' => $this->branch->id, 'item_id' => $item->id, 'price' => 50, 'quantity' => 10]);
@@ -60,7 +60,7 @@ class InventoryBridgeTest extends TestCase
             'branch_id' => $this->branch->id,
             'item_id' => $item->id,
             'item_name' => 'لحمة',
-            'quantity_inventory' => 7.5,
+            'quantity_inventory' => $countedQuantity,
         ]);
 
         $this->actingAs($this->manager, 'sanctum');
@@ -142,6 +142,20 @@ class InventoryBridgeTest extends TestCase
 
         event(new \Modules\Inventory\Events\InventorySessionSubmittedEvent($session->fresh()));
 
+        $this->assertSame(1, Operation::withoutGlobalScopes()
+            ->where('source_module', 'inventory')->where('source_id', $session->id)->count());
+    }
+
+    public function test_xt21_daily_fractional_count_9_5_bridges_once_on_retry(): void
+    {
+        $session = $this->submittedSession(9.5);
+        $operation = Operation::withoutGlobalScopes()
+            ->where('source_module', 'inventory')->where('source_id', $session->id)->sole();
+
+        $this->assertSame('daily', $operation->payload['countType']);
+        $this->assertEquals(9.5, (float) $operation->payload['items'][0]['actualQty']);
+
+        event(new \Modules\Inventory\Events\InventorySessionSubmittedEvent($session->fresh()));
         $this->assertSame(1, Operation::withoutGlobalScopes()
             ->where('source_module', 'inventory')->where('source_id', $session->id)->count());
     }

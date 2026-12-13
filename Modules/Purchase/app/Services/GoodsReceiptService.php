@@ -1078,7 +1078,9 @@ class GoodsReceiptService
                 }
                 app(DirectPurchaseFinancialReview::class)->assertReceiptEditable($receipt);
             } else {
-                $this->authorizeProcurementExcess($actor, $receipt);
+                // Procurement may document rejection/return of reserved standard-route
+                // excess. Approval continues to require the existing scoped reviewer.
+                $this->authorizeProcurementExcess($actor, $receipt, allowProcurementReject: true);
             }
 
             $rejectedCount = 0;
@@ -1124,12 +1126,16 @@ class GoodsReceiptService
         });
     }
 
-    private function authorizeProcurementExcess(mixed $actor, GoodsReceipt $receipt): void
+    private function authorizeProcurementExcess(mixed $actor, GoodsReceipt $receipt, bool $allowProcurementReject = false): void
     {
         if (! $actor instanceof AsabUser || $receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
             throw new AsabException('PURCHASE_VARIANCE_UNSUPPORTED', 'This receipt cannot enter procurement review.', status: 403);
         }
-        app(ReceiptPriceApprovalService::class)->authorize($actor, $receipt);
+        app(ReceiptPriceApprovalService::class)->authorize(
+            $actor,
+            $receipt,
+            allowProcurementReview: $allowProcurementReject,
+        );
     }
 
     /**

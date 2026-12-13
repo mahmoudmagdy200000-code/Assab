@@ -412,6 +412,120 @@ class InventoryV35ClosureTest extends TestCase
             ])->assertStatus(409);
     }
 
+    public function test_xt28_dispatches_ten_at_sender_cost_when_available_stock_timestamp_is_missing(): void
+    {
+        BranchInventory::where('branch_id', $this->branchB->id)->where('item_id', $this->flour->id)
+            ->update(['available_quantity' => 10, 'last_inventory_update' => null]);
+        BranchItem::where('branch_id', $this->branchB->id)->where('item_id', $this->flour->id)
+            ->update(['quantity' => 10]);
+
+        app(MonthlyWeightedCostService::class)->recalculate(
+            $this->company->id,
+            $this->branchB->id,
+            $this->flour->id,
+            '2026-11',
+            10,
+            12000,
+            0,
+            0,
+            0,
+            0,
+            InventoryMonthlyCost::STATUS_APPROVED,
+            $this->accountant->id
+        );
+
+        $order = PurchaseOrder::create([
+            'order_number' => 'IT-XT28-'.strtoupper(\Illuminate\Support\Str::random(8)),
+            'order_type' => OrderType::INTERNAL_TRANSFER,
+            'branch_id' => $this->branchA->id,
+            'from_branch_id' => $this->branchB->id,
+            'sourceable_type' => Branch::class,
+            'sourceable_id' => $this->branchB->id,
+            'requested_by' => $this->managerA->id,
+            'status' => OrderStatus::PENDING,
+            'total_amount' => 150,
+        ]);
+        $line = PurchaseOrderItem::create([
+            'purchase_order_id' => $order->id,
+            'item_id' => $this->flour->id,
+            'item_name' => 'دقيق',
+            'unit_of_measurement' => 'kg',
+            'quantity_ordered' => 10,
+            'quantity_confirmed' => 10,
+            'unit_price' => 15,
+            'total_price' => 150,
+            'status' => 'pending',
+        ]);
+
+        // Null inventory timestamp must not suppress the candidate; XT28 availability is 10.
+        $this->assertNull(BranchInventory::where('branch_id', $this->branchB->id)->where('item_id', $this->flour->id)->value('last_inventory_update'));
+        $this->assertEquals(10.0, (float) BranchInventory::where('branch_id', $this->branchB->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+
+        $this->actingAs($this->managerB, 'sanctum')
+            ->postJson("/api/v1/purchase/pending/{$order->id}/approve-transfer", [
+                'action' => 'approve_all',
+                'ready_time' => '1_hour',
+            ])->assertOk();
+
+        $movement = InventoryStockMovement::where('source_type', 'purchase_order')
+            ->where('source_id', $order->id)->where('movement_type', 'transfer_out')->sole();
+        $variance = InternalTransferVariance::where('purchase_order_item_id', $line->id)->sole();
+        $this->assertSame(1200, (int) $variance->sender_unit_cost_halalas);
+        $this->assertEquals(10.0, (float) $variance->in_transit_qty);
+        $this->assertSame(-10.0, (float) $movement->qty_delta);
+        $this->assertSame(1200, (int) $movement->unit_cost_halalas);
+        $this->assertSame(12000, (int) $movement->total_cost_halalas);
+        $this->assertEquals(0.0, (float) BranchInventory::where('branch_id', $this->branchB->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+
+        // Replaying the approval cannot create a second stock effect.
+        app(\Modules\Purchase\Services\PurchaseOrderService::class)->dispatchInternalTransferStock($order->fresh(['items', 'branch']));
+        $this->assertSame(1, InventoryStockMovement::where('source_type', 'purchase_order')
+            ->where('source_id', $order->id)->where('movement_type', 'transfer_out')->count());
+    }
+
+    public function test_xt21_daily_fractional_9_5_final_approval_posts_one_stock_effect(): void
+    {
+        BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->update(['available_quantity' => 0]);
+        BranchItem::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->update(['quantity' => 0]);
+        $operation = Operation::create([
+            'public_id' => OperationSequence::next('INV'),
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branchA->id,
+            'module_key' => 'inventory',
+            'amount' => 0,
+            'match' => 'exact',
+            'origin' => 'mobile',
+            'status' => Operation::STATUS_PENDING,
+            'operation_date' => '2026-11-13',
+            'payload' => [
+                'countType' => 'daily',
+                'items' => [[
+                    'itemId' => $this->flour->id,
+                    'name' => 'دقيق',
+                    'opening' => 0,
+                    'received' => 0,
+                    'consumed' => 0,
+                    'transfers' => 0,
+                    'actualQty' => 9.5,
+                    'unitPriceHalalas' => 2000,
+                ]],
+            ],
+        ]);
+
+        $this->actingAs($this->accountant, 'sanctum')
+            ->postJson("/api/v1/company/me/operations/{$operation->id}/approve")->assertOk();
+        $this->actingAs($this->head, 'sanctum')
+            ->postJson("/api/v1/company/me/operations/{$operation->id}/final-approve")->assertOk();
+
+        $this->assertEquals(9.5, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertSame(1, InventoryStockMovement::where('operation_id', $operation->id)->where('movement_type', 'stocktake_adjustment')->count());
+
+        $this->actingAs($this->head, 'sanctum')
+            ->postJson("/api/v1/company/me/operations/{$operation->id}/final-approve")->assertStatus(409);
+        $this->assertEquals(9.5, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertSame(1, InventoryStockMovement::where('operation_id', $operation->id)->where('movement_type', 'stocktake_adjustment')->count());
+    }
+
     public function test_g01_internal_transfer_rejects_invalid_per_line_receipts_without_side_effects(): void
     {
         $cases = ['missing', 'duplicate', 'foreign', 'negative', 'over_remaining', 'precision'];
@@ -1134,6 +1248,60 @@ class InventoryV35ClosureTest extends TestCase
         $this->assertSame($this->accountant->id, $res->json('correctionHistory.0.correctedById'));
         $this->assertEquals(9.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
         $this->assertSame(1, InventoryStockMovement::where('operation_id', $invOp->id)->where('movement_type', 'stocktake_correction')->count());
+    }
+
+    public function test_xt24_correction_5_to_4_audits_once_and_carries_weighted_cost_22_without_purchases(): void
+    {
+        BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->update(['available_quantity' => 5]);
+        $invOp = Operation::create([
+            'public_id' => OperationSequence::next('INV'),
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branchA->id,
+            'module_key' => 'inventory',
+            'amount' => 0,
+            'match' => 'exact',
+            'origin' => 'mobile',
+            'status' => Operation::STATUS_FINAL,
+            'operation_date' => '2026-11-12',
+            'payload' => [
+                'countType' => 'monthly',
+                'items' => [[
+                    'itemId' => $this->flour->id,
+                    'name' => 'دقيق',
+                    'opening' => 5,
+                    'received' => 0,
+                    'consumed' => 0,
+                    'transfers' => 0,
+                    'actualQty' => 5,
+                    'unitPriceHalalas' => 2000,
+                ]],
+            ],
+        ]);
+
+        $this->actingAs($this->accountant, 'sanctum')
+            ->postJson("/api/v1/accountant/inventory/operations/{$invOp->id}/correct", [
+                'items' => [['itemId' => $this->flour->id, 'actualQty' => 4, 'reason' => 'XT-24 synthetic correction']],
+            ])->assertOk()
+            ->assertJsonPath('correctionHistory.0.oldQty', 5)
+            ->assertJsonPath('correctionHistory.0.newQty', 4)
+            ->assertJsonPath('correctionHistory.0.correctedById', $this->accountant->id);
+
+        $this->assertEquals(4.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertSame(1, InventoryStockMovement::where('operation_id', $invOp->id)->where('movement_type', 'stocktake_correction')->count());
+
+        $costs = app(MonthlyWeightedCostService::class);
+        $november = $costs->recalculate(
+            $this->company->id, $this->branchA->id, $this->flour->id,
+            '2026-11', 10.0, 20000, 5.0, 13000, 0.0, 0,
+            InventoryMonthlyCost::STATUS_APPROVED, $this->accountant->id
+        );
+        $this->assertSame(2200, (int) $november->unit_cost_halalas, '10 @ 20 + 5 @ 26 must yield weighted cost 22');
+
+        $december = $costs->recalculate(
+            $this->company->id, $this->branchA->id, $this->flour->id,
+            '2026-12', 7.0, 15400, 0.0, 0
+        );
+        $this->assertSame(2200, (int) $december->unit_cost_halalas, 'next month with no purchases must carry cost 22');
     }
 
     public function test_mahmoud_review_point4_waste_freezes_weighted_cost_on_approval_and_employee_charge(): void

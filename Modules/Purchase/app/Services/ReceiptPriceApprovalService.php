@@ -28,7 +28,9 @@ class ReceiptPriceApprovalService
     {
         return DB::transaction(function () use ($receiptId, $actor) {
             $receipt = $this->direct->lockReceipt($receiptId);
-            $authorization = $this->authorize($actor, $receipt);
+            // Procurement may inspect a standard receipt, but only the scoped branch/brand
+            // decision makers can authorize a tolerance exception.
+            $authorization = $this->authorize($actor, $receipt, allowProcurementReview: true);
             $actor = $authorization['user'];
             $invoice = PurchaseInvoice::where('goods_receipt_id', $receiptId)->firstOrFail();
             return $this->reviewData($receipt, $invoice) + ['actor_roles' => $authorization['roles']];
@@ -56,14 +58,12 @@ class ReceiptPriceApprovalService
             $payload = ['context_hash' => $this->contextHash($receipt, $invoice), 'receipt_item_ids' => $ids, 'reason' => $data['reason'],
                 'receipt_hash' => $this->receiptHash($receipt),
                 'approved_targets' => array_column(array_filter($review['lines'], fn ($line) => in_array($line['receipt_item_id'], $ids, true)), 'invoice_available_halalas', 'receipt_item_id')];
-            if ($direct) {
-                $payload['decisions'] = $this->directDecisions($review, $authorization, $ids);
-                $payload['approved_quantities'] = array_column(
-                    array_filter($review['lines'], fn ($line) => in_array($line['receipt_item_id'], $ids, true)),
-                    'available_qty',
-                    'receipt_item_id',
-                );
-            }
+            $payload['decisions'] = $this->directDecisions($review, $authorization, $ids);
+            $payload['approved_quantities'] = array_column(
+                array_filter($review['lines'], fn ($line) => in_array($line['receipt_item_id'], $ids, true)),
+                'available_qty',
+                'receipt_item_id',
+            );
             $existing = $this->currentOperation($receipt, $direct ? $ids[0] : null);
             // Intrinsic replay suppression also covers callers without an HTTP idempotency key.
             if ($existing && $this->valid($existing, $receipt, $invoice) && $existing->payload == $payload
@@ -113,14 +113,12 @@ class ReceiptPriceApprovalService
                 ->where('company_id', $receipt->purchaseOrder->branch->asab_company_id)
                 ->where('branch_id', $receipt->purchaseOrder->branch_id)->whereNull('deleted_at')
                 ->lockForUpdate()->firstOrFail();
-            if ($this->direct->supports($receipt)) {
-                $decisions = $operation->payload['decisions'] ?? [];
-                if ($decisions === []) {
-                    throw new AsabException('INVALID_PRICE_DECISION', 'The decision has no verified direct purchase lines.', status: 409);
-                }
-                foreach ($decisions as $assessment) {
-                    app(PurchaseTolerancePolicy::class)->assertMayDecide($authorization, $assessment);
-                }
+            $decisions = $operation->payload['decisions'] ?? [];
+            if ($decisions === []) {
+                throw new AsabException('INVALID_PRICE_DECISION', 'The decision has no verified purchase tolerance lines.', status: 409);
+            }
+            foreach ($decisions as $assessment) {
+                app(PurchaseTolerancePolicy::class)->assertMayDecide($authorization, $assessment);
             }
             if ($operation->status !== Operation::STATUS_REJECTED) {
                 app(DirectPurchaseFinancialReview::class)->assertReceiptEditable($receipt);
@@ -141,7 +139,10 @@ class ReceiptPriceApprovalService
     {
         return DB::transaction(function () use ($receiptId, $actor, $reason, $data) {
             $receipt = $this->direct->lockReceipt($receiptId);
-            $authorization = $this->authorize($actor, $receipt);
+            // Procurement may reject a standard-route variance and request a corrected
+            // supplier document; this does not grant tolerance approval. Direct orders
+            // still enter the strict direct-actor branch in authorize().
+            $authorization = $this->authorize($actor, $receipt, allowProcurementReview: true);
             $actor = $authorization['user'];
 
             if ($this->direct->supports($receipt)) {
@@ -273,14 +274,12 @@ class ReceiptPriceApprovalService
         }
         try {
             $authorization = $this->authorize($actor, $receipt);
-            if ($this->direct->supports($receipt)) {
-                foreach ($op->payload['receipt_item_ids'] as $lineId) {
-                    $decision = $op->payload['decisions'][$lineId] ?? null;
-                    $line = $receipt->items->find($lineId);
-                    if (! $decision || ! $line || (float) $line->quantity_available_posted !== (float) ($op->payload['approved_quantities'][$lineId] ?? -1)
-                        || ! in_array($decision['actor_role'], $authorization['roles'], true)) {
-                        return false;
-                    }
+            foreach ($op->payload['receipt_item_ids'] as $lineId) {
+                $decision = $op->payload['decisions'][$lineId] ?? null;
+                $line = $receipt->items->find($lineId);
+                if (! $decision || ! $line || (float) $line->quantity_available_posted !== (float) ($op->payload['approved_quantities'][$lineId] ?? -1)
+                    || ! in_array($decision['actor_role'], $authorization['roles'], true)) {
+                    return false;
                 }
             }
         } catch (AsabException $e) {
@@ -309,7 +308,7 @@ class ReceiptPriceApprovalService
             $receipt->purchaseOrder->branch_id, $receipt->purchaseOrder->order_type->value,
             ($receipt->cost_adjustment_meta ?? [])['invoice_price_revision'] ?? 0,
             $this->invoiceFacts($invoice), $this->receiptHash($receipt),
-            ...($this->direct->supports($receipt) ? [$receipt->cost_adjustment_meta['invoice_line_prices'] ?? null] : []),
+            $receipt->cost_adjustment_meta['invoice_line_prices'] ?? null,
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -374,6 +373,7 @@ class ReceiptPriceApprovalService
         $total = (int) round((float) $invoice->amount_before_tax * 100);
         $allocated = 0;
         $lines = [];
+        $approvedIds = $this->authorizedLines($receipt, $invoice);
         foreach ($items as $index => $line) {
             $share = $index === $items->count() - 1 ? $total - $allocated
                 : (int) round($total * $weights[$index] / max(0.01, $weights->sum()));
@@ -382,15 +382,27 @@ class ReceiptPriceApprovalService
             $reserved = max(0, (float) $line->quantity_excess_reserved);
             $availableShare = $available <= 0 ? 0 : ($reserved > 0
                 ? (int) round($share * $available / max(0.001, $available + $reserved)) : $share);
+            $price = $this->direct->priceFor($receipt, $line);
+            $assessment = $price === null || $reserved > 0 || $available <= 0
+                ? null : $this->direct->assessment($receipt, $line, includeReserved: false);
+            $invoiceAvailableHalalas = $price !== null
+                ? $price->multipliedBy((string) $available)->withPointMovedRight(2)->toScale(0, RoundingMode::HALF_UP)->toInt()
+                : $availableShare;
             $lines[] = ['receipt_item_id' => $line->id, 'item_id' => $line->item_id,
                 'quantity_received' => $line->quantity_received, 'available_qty' => $available,
                 'reserved_qty' => $reserved, 'po_unit_price' => $line->unit_price,
-                'invoice_line_halalas' => $share, 'invoice_available_halalas' => $availableShare,
-                'invoice_reserved_halalas' => $share - $availableShare];
+                'invoice_unit_price' => $price !== null ? (string) $price : null,
+                'price_approved' => in_array($line->id, $approvedIds, true),
+                'price_changed' => $price !== null && ! $price->isEqualTo($line->unit_price),
+                'invoice_line_halalas' => $share, 'invoice_available_halalas' => $invoiceAvailableHalalas,
+                'invoice_reserved_halalas' => $share - $availableShare,
+                'assessment' => $assessment];
         }
         return ['receipt_id' => $receipt->id, 'invoice_id' => $invoice->id,
             'amount_before_tax' => $invoice->amount_before_tax,
-            'context_hash' => $this->contextHash($receipt, $invoice), 'lines' => $lines];
+            'context_hash' => $this->direct->reviewHash($receipt->id, [
+                $this->contextHash($receipt, $invoice), array_column($lines, 'assessment', 'receipt_item_id'),
+            ]), 'lines' => $lines];
     }
     private function directDecisions(array $review, array $actor, array $ids): array
     {
@@ -413,8 +425,11 @@ class ReceiptPriceApprovalService
             'actor_user_id' => $actor->id, 'actor_label' => $actor->name, 'note' => $reason, 'occurred_at' => now()]);
     }
 
-    /** Reuse canonical middleware and hierarchical resolver for both issuing and consuming an approval. */
-    public function authorize(mixed $actor, GoodsReceipt $receipt): array
+    /**
+     * Resolve the same scoped tolerance authority for standard and direct receipts.
+     * Procurement fallback is read-only and used only by the legacy review screen.
+     */
+    public function authorize(mixed $actor, GoodsReceipt $receipt, bool $allowProcurementReview = false): array
     {
         $receipt->loadMissing('purchaseOrder.branch');
         if ($this->direct->supports($receipt)) {
@@ -423,6 +438,14 @@ class ReceiptPriceApprovalService
         if (! $actor instanceof AsabUser || $receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
             throw new AsabException('PURCHASE_VARIANCE_UNSUPPORTED', 'This receipt cannot enter procurement review.', status: 403);
         }
+        try {
+            return app(PurchaseTolerancePolicy::class)->actor($actor, $receipt->purchaseOrder->branch);
+        } catch (AsabException $e) {
+            if (! $allowProcurementReview) {
+                throw $e;
+            }
+        }
+
         $saved = app(TenantContext::class);
         $ctx = new TenantContext;
         app()->instance(TenantContext::class, $ctx);

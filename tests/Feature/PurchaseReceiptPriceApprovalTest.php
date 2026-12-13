@@ -186,22 +186,41 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
 
     private function invoice(GoodsReceipt $receipt, float $amount): void
     {
+        $line = $receipt->items()->firstOrFail();
+        $unitPrice = number_format($amount / max(0.001, (float) $line->quantity_received), 6, '.', '');
         $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/invoice", [
             'invoice_number' => 'PRICE-INV-'.$receipt->id, 'invoice_date' => today()->toDateString(),
+            'invoice_lines' => [['purchase_order_item_id' => $line->purchase_order_item_id, 'unit_price' => $unitPrice]],
+            'tax_rate' => 15,
+        ])->assertStatus(201);
+    }
+
+    private function invoiceWithoutLineEvidence(GoodsReceipt $receipt, float $amount): void
+    {
+        $this->actingAs($this->manager, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/invoice", [
+            'invoice_number' => 'PRICE-AGG-INV-'.$receipt->id, 'invoice_date' => today()->toDateString(),
             'amount_before_tax' => $amount, 'tax_rate' => 15,
         ])->assertStatus(201);
     }
 
     private function review(GoodsReceipt $receipt, AsabUser $actor): array
     {
-        return $this->actingAs($actor, 'sanctum')->getJson("/api/v1/procurement/receiving/{$receipt->id}/price-review")
-            ->assertOk()->json();
+        $isDecisionMaker = $actor->roleAssignments()->whereIn('role_key', ['branch-manager', 'brand-owner', 'brand-manager'])->exists();
+        $url = $isDecisionMaker
+            ? "/api/v1/purchase/receiving/{$receipt->id}/decisions/price"
+            : "/api/v1/procurement/receiving/{$receipt->id}/price-review";
+
+        $response = $this->actingAs($actor, 'sanctum')->getJson($url);
+        $this->assertSame(200, $response->status(), 'Price review denied for roles ['
+            .$actor->roleAssignments()->pluck('role_key')->implode(',').'] at '.$url.': '.$response->getContent());
+        return $response->json();
     }
 
     private function approve(GoodsReceipt $receipt, AsabUser $actor, ?array $review = null): Operation
     {
         $review ??= $this->review($receipt, $actor);
-        $res = $this->actingAs($actor, 'sanctum')->postJson("/api/v1/procurement/receiving/{$receipt->id}/price-approvals", [
+        $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/price/approve";
+        $res = $this->actingAs($actor, 'sanctum')->postJson($url, [
             'context_hash' => $review['context_hash'], 'receipt_item_ids' => array_column($review['lines'], 'receipt_item_id'),
             'reason' => 'Reviewed current invoice and available/reserved allocation',
         ])->assertOk();
@@ -219,7 +238,7 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
     public function test_price_production_approval_revoke_replay_and_supersession(): void
     {
         $receipt = $this->receipt();
-        $actor = $this->procurement('branch', ['branch_ids' => [$this->branch->id]]);
+        $actor = $this->procurementDecisionMaker('brand-owner');
         $this->assertValue($receipt, 30000, 5000);
         $op = $this->approve($receipt, $actor);
         $this->assertValue($receipt, 35000, 0);
@@ -249,12 +268,12 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
 
     public function test_price_rejects_stale_review_and_does_not_resurrect_approval_after_a_b_a(): void
     {
-        $receipt = $this->receipt(); $actor = $this->procurement();
+        $receipt = $this->receipt(); $actor = $this->directActor('brand-owner');
         $old = $this->review($receipt, $actor);
         $this->approve($receipt, $actor, $old);
         $this->invoice($receipt, 320);
         $this->invoice($receipt, 350);
-        $this->actingAs($actor, 'sanctum')->postJson("/api/v1/procurement/receiving/{$receipt->id}/price-approvals", [
+        $this->actingAs($actor, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/decisions/price/approve", [
             'context_hash' => $old['context_hash'], 'receipt_item_ids' => array_column($old['lines'], 'receipt_item_id'),
             'reason' => 'Old review',
         ])->assertStatus(409)->assertJsonPath('error.code', 'STALE_PRICE_REVIEW');
@@ -265,11 +284,12 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
 
     public function test_price_deleted_revoked_forged_and_changed_provenance_cannot_authorize(): void
     {
-        $receipt = $this->receipt(); $actor = $this->procurement();
+        $receipt = $this->receipt(); $actor = $this->directActor('brand-owner');
         foreach (['deleted', 'revoked', 'payload', 'step', 'actor', 'scope', 'membership', 'tenant', 'branch', 'superseded'] as $case) {
             // Issue through HTTP first; then tamper persisted state, never seed positive approval evidence.
             $op = $this->approve($receipt, $actor);
             $role = $actor->roleAssignments()->firstOrFail();
+            $originalRole = $role->only(['scope', 'branch_ids', 'restaurant_ids', 'brand_ids']);
             $membership = CompanyUser::where('user_id', $actor->id)->firstOrFail();
             $step = ApprovalStep::where('operation_id', $op->id)->where('action', 'approve')->firstOrFail();
             if ($case === 'deleted') $op->delete();
@@ -285,7 +305,7 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
             $this->invoice($receipt, 350);
             $this->assertValue($receipt, 30000, 5000);
             $actor->update(['status' => 'active']);
-            $role->update(['scope' => 'all', 'branch_ids' => []]);
+            $role->update($originalRole);
             $membership->update(['status' => 'active']);
             // Invalid current decisions never fall back to any prior approved record.
         }
@@ -320,30 +340,36 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         $this->branch->update(['asab_restaurant_id'=>$restaurant->id]);
         foreach ([['brand',['brand_ids'=>[$this->branch->asab_brand_id]]], ['restaurant',['restaurant_ids'=>[$restaurant->id]]]] as [$scope,$ids]) {
             $actor=$this->procurement($scope,$ids);
-            $this->review($receipt,$actor);
+            $response = $this->actingAs($actor,'sanctum')->getJson("/api/v1/procurement/receiving/{$receipt->id}/price-review");
+            $this->assertSame(200, $response->status(), "Expected scoped procurement review for scope {$scope}; response: {$response->getContent()}");
         }
         $actor=$this->procurement(); $actor->update(['company_id'=>null]);
         $review=$this->review($receipt,$actor);
         $this->actingAs($actor,'sanctum')->postJson("/api/v1/procurement/receiving/{$receipt->id}/price-approvals",[
             'context_hash'=>$review['context_hash'],'receipt_item_ids'=>[(string) \Illuminate\Support\Str::uuid()],
             'reason'=>'Wrong line',
-        ])->assertStatus(422);
-        $this->approve($receipt,$actor,$review);
-        $this->assertValue($receipt,35000,0);
+        ])->assertForbidden();
+        // The receipt remains at its unapproved value after a malformed procurement decision.
+        $this->assertValue($receipt,30000,5000);
     }
 
     public function test_price_reserved_excess_stays_reserved_and_procurement_cannot_decide_for_direct_supplier(): void
     {
-        $receipt=$this->receipt(13); $actor=$this->procurement();
+        $receipt=$this->receipt(13); $actor=$this->directActor('brand-owner');
         $this->assertValue($receipt,30000,15500);
-        $this->approve($receipt,$actor);
-        $this->assertValue($receipt,35000,10500);
-        $this->assertSame('pending_excess_approval',$receipt->fresh()->cost_adjustment_status);
+        $review = $this->review($receipt,$actor);
+        $this->assertNull($review['lines'][0]['assessment']);
+        $this->actingAs($actor,'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/decisions/price/approve", [
+            'context_hash'=>$review['context_hash'],'receipt_item_ids'=>[$receipt->items()->firstOrFail()->id],
+            'reason'=>'Pending excess remains outside price approval',
+        ])->assertConflict()->assertJsonPath('error.code','PURCHASE_LINE_EVIDENCE_REQUIRED');
+        $this->assertValue($receipt,30000,15500);
+        $this->assertSame('pending_excess_and_price_approval',$receipt->fresh()->cost_adjustment_status);
         $this->assertEquals(3,$receipt->items()->sum('quantity_excess_reserved'));
         $this->assertEquals(10,BranchInventory::where('branch_id',$this->branch->id)->where('item_id',$this->itemA->id)->value('available_quantity'));
         $direct=$this->receipt(10,OrderType::DIRECT_SUPPLIER);
         $this->actingAs($actor,'sanctum')->getJson("/api/v1/procurement/receiving/{$direct->id}/price-review")
-            ->assertForbidden()->assertJsonPath('error.code','PURCHASE_VARIANCE_FORBIDDEN');
+            ->assertForbidden()->assertJsonPath('error.code','WRONG_ROLE');
         $this->actingAs($actor,'sanctum')->postJson("/api/v1/procurement/receiving/{$direct->id}/price-approvals",[
             'context_hash'=>str_repeat('0',64),'receipt_item_ids'=>[$direct->items()->first()->id], 'reason'=>'Forbidden',
         ])->assertForbidden();
@@ -364,7 +390,7 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         ] as [$original, $updated, $variance, $limit, $actor, $taxRate]) {
             [$order, [$source]] = $this->createOrderWithItems([['item' => $this->itemA, 'qty' => 1, 'price' => $original]]);
             $receipt = $this->directReceive($order, $source, 1);
-            $this->invoice($receipt, (float) $updated);
+            $this->invoiceWithoutLineEvidence($receipt, (float) $updated);
             $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/price";
             $review = $this->actingAs($branchManager, 'sanctum')->getJson($url)->assertOk()->json();
             $line = $receipt->items()->firstOrFail();
@@ -383,6 +409,52 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
             $this->assertSame($variance, $operation['payload']['decisions'][$line->id]['variance_halalas']);
             $this->postJson($url.'/approve', $payload)->assertOk()->assertJsonPath('id', $operation['id']);
             $this->assertValue($receipt, (int) round((float) $updated * 100), 0, 1);
+        }
+    }
+
+    public function test_standard_price_approval_uses_the_same_tolerance_across_two_partial_receipts(): void
+    {
+        $branchManager = $this->directActor('branch-manager');
+        $brandOwner = $this->directActor('brand-owner');
+        $brandManager = $this->directActor('brand-manager');
+
+        foreach ([OrderType::VIA_PURCHASING_OFFICER, OrderType::DIRECT_SUPPLIER] as $path) {
+            foreach ([
+                ['1000.00', '110.00', '100.002', 5000, 5001, $brandOwner],
+                ['3000.00', '320.00', '300.002', 10000, 10001, $brandManager],
+            ] as [$lineValue, $firstPrice, $secondPrice, $limit, $above, $owner]) {
+                [$order, [$source]] = $this->createOrderWithItems([
+                    ['item' => $this->itemA, 'qty' => 10, 'price' => $lineValue / 10],
+                ], $path);
+
+            $firstReceipt = $this->directReceive($order, $source, 5);
+            $this->directInvoice($firstReceipt, $source, $firstPrice, 0);
+            $firstUrl = "/api/v1/purchase/receiving/{$firstReceipt->id}/decisions/price";
+            $firstReview = $this->actingAs($branchManager, 'sanctum')->getJson($firstUrl)->assertOk()->json();
+            $this->assertSame($limit, $firstReview['lines'][0]['assessment']['variance_halalas']);
+            $this->assertSame(['branch-manager'], $firstReview['lines'][0]['assessment']['required_roles']);
+            $firstPayload = [
+                'context_hash' => $firstReview['context_hash'],
+                'receipt_item_ids' => [$firstReceipt->items()->firstOrFail()->id],
+                'reason' => 'Reviewed standard purchase tolerance at the approved limit',
+            ];
+            $this->actingAs($brandOwner, 'sanctum')->postJson($firstUrl.'/approve', $firstPayload)->assertForbidden();
+            $this->actingAs($branchManager, 'sanctum')->postJson($firstUrl.'/approve', $firstPayload)->assertOk();
+
+            $secondReceipt = $this->directReceive($order, $source, 5);
+            $this->directInvoice($secondReceipt, $source, $secondPrice, 0);
+            $secondUrl = "/api/v1/purchase/receiving/{$secondReceipt->id}/decisions/price";
+            $secondReview = $this->actingAs($branchManager, 'sanctum')->getJson($secondUrl)->assertOk()->json();
+            $this->assertSame($above, $secondReview['lines'][0]['assessment']['variance_halalas']);
+            $this->assertSame(['brand-owner', 'brand-manager'], $secondReview['lines'][0]['assessment']['required_roles']);
+            $secondPayload = [
+                'context_hash' => $secondReview['context_hash'],
+                'receipt_item_ids' => [$secondReceipt->items()->firstOrFail()->id],
+                'reason' => 'Reviewed standard purchase tolerance above the approved limit',
+            ];
+            $this->actingAs($branchManager, 'sanctum')->postJson($secondUrl.'/approve', $secondPayload)->assertForbidden();
+                $this->actingAs($owner, 'sanctum')->postJson($secondUrl.'/approve', $secondPayload)->assertOk();
+            }
         }
     }
 
@@ -764,6 +836,16 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         return $actor;
     }
 
+    private function procurementDecisionMaker(string $role): AsabUser
+    {
+        $actor = $this->directActor($role);
+        AsabUserRole::create(['user_id' => $actor->id, 'role_key' => 'procurement', 'scope' => 'all']);
+        CompanyUser::where('company_id', $actor->company_id)->where('user_id', $actor->id)
+            ->update(['role_key' => 'procurement']);
+
+        return $actor;
+    }
+
     private function exportedFirstPurchaseLine(): array
     {
         return $this->exportedPurchaseLines()[0];
@@ -813,7 +895,7 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
     {
         $receiptA = $this->receipt();
         $receiptB = $this->receipt();
-        $actor = $this->procurement();
+        $actor = $this->procurementDecisionMaker('brand-owner');
 
         // 1. Cross-receipt revoke must 404 and leave receiptA decision intact
         $opA = $this->approve($receiptA, $actor);

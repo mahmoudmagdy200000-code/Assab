@@ -7,6 +7,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\Asset;
@@ -114,6 +115,9 @@ class AssetRegisterController extends BaseController
             return $this->errorResponse('Branch is not linked to a company.', 422);
         }
 
+        $serial = trim((string) ($data['serial'] ?? ''));
+        $serial = $serial === '' ? null : $serial;
+
         $hasDocumentedCost = (array_key_exists('costHalalas', $data) && $data['costHalalas'] !== null)
             || (array_key_exists('cost', $data) && $data['cost'] !== null);
 
@@ -134,9 +138,19 @@ class AssetRegisterController extends BaseController
 
         $storedPaths = [];
         try {
-            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, $zones, &$storedPaths) {
+            $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $serial, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, $zones, &$storedPaths) {
                 if (! empty($data['assignedZoneId']) && ! $zones->lockActiveZone($manager->branch_id, $data['assignedZoneId'])) {
                     abort(422, 'Selected zone is not valid for this branch.');
+                }
+
+                if ($serial !== null && Asset::withoutGlobalScope('tenant')
+                    ->where('company_id', $companyId)
+                    ->where('serial', $serial)
+                    ->lockForUpdate()
+                    ->first(['id'])) {
+                    throw ValidationException::withMessages([
+                        'serial' => 'The serial number is already registered within this company.',
+                    ]);
                 }
 
                 $assetPhotoPath = $request->file('assetImage')->store('fixed-assets/assets', 'local');
@@ -161,7 +175,7 @@ class AssetRegisterController extends BaseController
                     'case_type' => 'branch_upload',
                     'status' => 'pending_accountant',
                     'inv_num' => $data['invNum'] ?? null,
-                    'serial' => $data['serial'] ?? null,
+                    'serial' => $serial,
                     'submitted_by_id' => $manager->id,
                     'received_by_id' => $manager->id,
                     'received_at' => now(),
