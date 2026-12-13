@@ -371,6 +371,32 @@ class BranchManagerShift extends Model
     }
 
     /**
+     * Recompute cashier shift count statistics for this manager workday.
+     */
+    public function updateStatistics(): void
+    {
+        $shifts = $this->cashierShifts()->get();
+
+        $total = $shifts->count();
+        $completed = $shifts->filter(function (CashierShift $shift): bool {
+            $status = $shift->status instanceof \BackedEnum ? $shift->status->value : (string) $shift->status;
+
+            return $status === 'completed';
+        })->count();
+        $pending = $shifts->filter(function (CashierShift $shift): bool {
+            $status = $shift->status instanceof \BackedEnum ? $shift->status->value : (string) $shift->status;
+
+            return in_array($status, ['not_started', 'pending', 'in_progress'], true);
+        })->count();
+
+        $this->update([
+            'total_cashier_shifts' => $total,
+            'completed_cashier_shifts' => $completed,
+            'pending_cashier_shifts' => $pending,
+        ]);
+    }
+
+    /**
      * Get all approved cashier handovers
      */
     public function getApprovedHandovers()

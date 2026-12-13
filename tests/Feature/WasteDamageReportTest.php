@@ -3,6 +3,8 @@
 namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\Cashier\Models\Cashier;
@@ -115,8 +117,9 @@ class WasteDamageReportTest extends TestCase
             ->assertJsonPath('success', false);
     }
 
-    public function test_add_item_and_submit_succeeds_for_waste_without_photo(): void
+    public function test_draft_waste_without_photo_can_be_completed_before_submission(): void
     {
+        Storage::fake('public');
         $item = Item::create([
             'name' => 'Test Product',
             'code' => 'TEST-001',
@@ -146,6 +149,26 @@ class WasteDamageReportTest extends TestCase
             ]);
 
         $addResponse->assertStatus(201);
+
+        $submitWithoutPhoto = $this->actingAs($this->manager, 'sanctum')
+            ->postJson("/api/v1/inventory/waste-damage/reports/{$report->id}/submit");
+
+        $submitWithoutPhoto->assertStatus(422)
+            ->assertJsonValidationErrors(['items.0.photo']);
+        $this->assertDatabaseHas('waste_damage_reports', [
+            'id' => $report->id,
+            'status' => 'pending',
+            'submitted_at' => null,
+        ]);
+
+        $reportItemId = $addResponse->json('data.id');
+        $this->assertNotEmpty($reportItemId);
+
+        $this->actingAs($this->manager, 'sanctum')
+            ->put("/api/v1/inventory/waste-damage/reports/{$report->id}/items/{$reportItemId}", [
+                'photo' => UploadedFile::fake()->image('waste-evidence.jpg'),
+            ])
+            ->assertStatus(200);
 
         $submitResponse = $this->actingAs($this->manager, 'sanctum')
             ->postJson("/api/v1/inventory/waste-damage/reports/{$report->id}/submit");

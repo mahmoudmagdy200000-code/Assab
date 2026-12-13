@@ -126,6 +126,186 @@ class InventoryV35ClosureTest extends TestCase
         return $u;
     }
 
+    private function createFinalApprovedInventory(string $branchId, string $date): Operation
+    {
+        return Operation::create([
+            'public_id' => OperationSequence::next('INV'),
+            'company_id' => $this->company->id,
+            'branch_id' => $branchId,
+            'module_key' => 'inventory',
+            'amount' => 0,
+            'match' => 'exact',
+            'origin' => 'mobile',
+            'status' => Operation::STATUS_FINAL,
+            'operation_date' => $date,
+            'payload' => ['countType' => 'daily'],
+        ]);
+    }
+
+    public function test_g06_monthly_inventory_approval_does_not_satisfy_a_daily_consumption_date(): void
+    {
+        $date = '2026-11-11';
+        Operation::create([
+            'public_id' => OperationSequence::next('INV'),
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branchA->id,
+            'module_key' => 'inventory',
+            'amount' => 0,
+            'match' => 'exact',
+            'origin' => 'mobile',
+            'status' => Operation::STATUS_FINAL,
+            'operation_date' => $date,
+            'payload' => ['countType' => 'monthly'],
+        ]);
+
+        $service = app(ConsumptionImportService::class);
+        $batch = $service->previewParsedRows(
+            [['branch_code' => 'BR-A', 'business_date' => $date, 'revision' => 1, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-monthly-only']],
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 1, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+            ],
+            'g06-monthly-only.xlsx',
+            'g06-monthly-only-hash',
+            $this->company->id,
+            null,
+            $this->accountant,
+        );
+
+        try {
+            $service->confirm($batch->id, $this->company->id, $this->accountant);
+            $this->fail('A final-approved monthly inventory cannot approve a daily consumption date.');
+        } catch (\Modules\Admin\Exceptions\AsabException $exception) {
+            $this->assertSame('INVENTORY_NOT_FINAL_APPROVED', $exception->errorCode);
+            $this->assertSame($date, $exception->details['unapprovedDays'][0]['businessDate']);
+        }
+
+        $this->assertSame(0, \Modules\Inventory\Models\ConsumptionDailyCoverage::count());
+        $this->assertSame(0, \Modules\Inventory\Models\ConsumptionDailyLine::count());
+        $this->assertSame('PREVIEW', $batch->fresh()->status);
+    }
+
+    public function test_g06_rejects_mixed_file_with_unapproved_day_without_writing_any_day(): void
+    {
+        $approvedDate = '2026-11-08';
+        $unapprovedDate = '2026-11-09';
+        $this->createFinalApprovedInventory($this->branchA->id, $approvedDate);
+
+        $service = app(ConsumptionImportService::class);
+        $originalBatch = $service->previewParsedRows(
+            [['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'revision' => 1, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-original']],
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 1, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+            ],
+            'g06-original.xlsx',
+            'g06-original-hash',
+            $this->company->id,
+            null,
+            $this->accountant,
+        );
+        $service->confirm($originalBatch->id, $this->company->id, $this->accountant);
+
+        $mixedBatch = $service->previewParsedRows(
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'revision' => 2, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-replacement'],
+                ['branch_code' => 'BR-A', 'business_date' => $unapprovedDate, 'revision' => 1, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-unapproved'],
+            ],
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 2, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $approvedDate, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $unapprovedDate, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 3, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $unapprovedDate, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+            ],
+            'g06-mixed.xlsx',
+            'g06-mixed-hash',
+            $this->company->id,
+            null,
+            $this->accountant,
+        );
+
+        $operationCountBeforeReject = Operation::count();
+        $branchStockBeforeReject = (float) BranchInventory::where('branch_id', $this->branchA->id)
+            ->where('item_id', $this->flour->id)
+            ->value('available_quantity');
+
+        try {
+            $service->confirm($mixedBatch->id, $this->company->id, $this->accountant);
+            $this->fail('A mixed file must be rejected when any included day lacks final inventory approval.');
+        } catch (\Modules\Admin\Exceptions\AsabException $exception) {
+            $this->assertSame('INVENTORY_NOT_FINAL_APPROVED', $exception->errorCode);
+            $this->assertSame([[
+                'branchId' => $this->branchA->id,
+                'businessDate' => $unapprovedDate,
+            ]], $exception->details['unapprovedDays']);
+        }
+
+        $this->assertSame(1, \Modules\Inventory\Models\ConsumptionDailyCoverage::count());
+        $this->assertSame(2, \Modules\Inventory\Models\ConsumptionDailyLine::count());
+        $this->assertSame(1, (int) \Modules\Inventory\Models\ConsumptionDailyCoverage::first()->revision);
+        $this->assertSame('CONFIRMED', \Modules\Inventory\Models\ConsumptionDailyCoverage::first()->status);
+        $this->assertSame('PREVIEW', $mixedBatch->fresh()->status);
+        $this->assertSame($operationCountBeforeReject, Operation::count());
+        $this->assertSame($branchStockBeforeReject, (float) BranchInventory::where('branch_id', $this->branchA->id)
+            ->where('item_id', $this->flour->id)
+            ->value('available_quantity'));
+    }
+
+    public function test_g06_confirmation_rejects_a_branch_outside_the_current_assignment(): void
+    {
+        $date = '2026-11-12';
+        $this->createFinalApprovedInventory($this->branchA->id, $date);
+        $service = app(ConsumptionImportService::class);
+        $batch = $service->previewParsedRows(
+            [['branch_code' => 'BR-A', 'business_date' => $date, 'revision' => 1, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-scope']],
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 1, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+            ],
+            'g06-scope.xlsx',
+            'g06-scope-hash',
+            $this->company->id,
+            null,
+            $this->accountant,
+        );
+
+        try {
+            $service->confirm($batch->id, $this->company->id, $this->accountant, [$this->branchB->id]);
+            $this->fail('The assigned branch filter must be enforced during confirmation.');
+        } catch (\Modules\Admin\Exceptions\AsabException $exception) {
+            $this->assertSame('IMPORT_BRANCH_FORBIDDEN', $exception->errorCode);
+        }
+
+        $this->assertSame(0, \Modules\Inventory\Models\ConsumptionDailyCoverage::count());
+        $this->assertSame('PREVIEW', $batch->fresh()->status);
+    }
+
+    public function test_g06_confirmation_route_rejects_non_accountant_role_without_writes(): void
+    {
+        $date = '2026-11-13';
+        $this->createFinalApprovedInventory($this->branchA->id, $date);
+        $service = app(ConsumptionImportService::class);
+        $batch = $service->previewParsedRows(
+            [['branch_code' => 'BR-A', 'business_date' => $date, 'revision' => 1, 'day_status' => 'COMPLETE', 'includes_waste' => 'FALSE', 'source_ref' => 'g06-role']],
+            [
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-FLOUR', 'unit_code' => 'KG', 'consumed_qty' => 1, 'included_waste_qty' => 0],
+                ['branch_code' => 'BR-A', 'business_date' => $date, 'item_code' => 'SKU-CUP', 'unit_code' => 'EA', 'consumed_qty' => 0, 'included_waste_qty' => 0],
+            ],
+            'g06-role.xlsx',
+            'g06-role-hash',
+            $this->company->id,
+            null,
+            $this->accountant,
+        );
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/accountant/consumption-imports/{$batch->id}/confirm")
+            ->assertStatus(403);
+
+        $this->assertSame(0, \Modules\Inventory\Models\ConsumptionDailyCoverage::count());
+        $this->assertSame('PREVIEW', $batch->fresh()->status);
+    }
+
     public function test_inv04_transfer_routes_and_variance_closure_enforce_receiver_only_and_idempotency(): void
     {
         // Route ordering fix: no 404 on internal-transfer, no 500 on branches without item_id
@@ -232,6 +412,159 @@ class InventoryV35ClosureTest extends TestCase
             ])->assertStatus(409);
     }
 
+    public function test_g01_internal_transfer_rejects_invalid_per_line_receipts_without_side_effects(): void
+    {
+        $cases = ['missing', 'duplicate', 'foreign', 'negative', 'over_remaining', 'precision'];
+        foreach ($cases as $case) {
+            [$order, $lines] = $this->createG01TransferFixture($case);
+            $valid = [
+                ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 7],
+                ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 8],
+            ];
+            $items = match ($case) {
+                'missing' => [$valid[0]],
+                'duplicate' => [$valid[0], $valid[0]],
+                'foreign' => [
+                    ['purchase_order_item_id' => (string) \Illuminate\Support\Str::uuid(), 'quantity_received' => 7],
+                    $valid[1],
+                ],
+                'negative' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => -1],
+                    $valid[1],
+                ],
+                'over_remaining' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 10.001],
+                    $valid[1],
+                ],
+                'precision' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => '1.2345'],
+                    $valid[1],
+                ],
+            };
+            $receiptCount = \Modules\Purchase\Models\GoodsReceipt::count();
+            $movementCount = InventoryStockMovement::count();
+            $flourStock = (float) BranchInventory::where('branch_id', $this->branchA->id)
+                ->where('item_id', $this->flour->id)->value('available_quantity');
+
+            $this->actingAs($this->managerA, 'sanctum')
+                ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", ['items' => $items])
+                ->assertStatus(422);
+
+            $this->assertSame($receiptCount, \Modules\Purchase\Models\GoodsReceipt::count(), "{$case} created a receipt");
+            $this->assertSame($movementCount, InventoryStockMovement::count(), "{$case} created stock movements");
+            $this->assertEquals($flourStock, (float) BranchInventory::where('branch_id', $this->branchA->id)
+                ->where('item_id', $this->flour->id)->value('available_quantity'), "{$case} changed branch stock");
+            $this->assertSame('IN_TRANSIT', InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->value('status'));
+        }
+    }
+
+    public function test_g01_internal_transfer_partial_full_receipt_and_same_key_retry_are_idempotent(): void
+    {
+        [$order, $lines] = $this->createG01TransferFixture('partial-full');
+        $partial = [
+            ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 7],
+            ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 8],
+        ];
+
+        $retryKey = 'g01-partial-retry-'.\Illuminate\Support\Str::random(12);
+        $retryPayload = ['items' => $partial, 'idempotency_key' => $retryKey];
+        $retryFirst = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", $retryPayload)
+            ->assertCreated();
+        $receiptId = $retryFirst->json('data.id');
+        $this->assertNotEmpty($receiptId);
+        $this->assertEquals(3.0, (float) InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->value('in_transit_qty'));
+        $this->assertEquals(2.0, (float) InternalTransferVariance::where('purchase_order_item_id', $lines[1]->id)->value('in_transit_qty'));
+        $this->assertEquals(57.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertEquals(108.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->cup->id)->value('available_quantity'));
+
+        // Simulate a lost response: retry exactly the same intent and idempotency key.
+        $receiptCount = \Modules\Purchase\Models\GoodsReceipt::count();
+        $movementCount = InventoryStockMovement::count();
+        $retryAgain = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", $retryPayload)
+            ->assertCreated();
+        $this->assertSame($receiptId, $retryAgain->json('data.id'));
+        $this->assertSame($receiptCount, \Modules\Purchase\Models\GoodsReceipt::count());
+        $this->assertSame($movementCount, InventoryStockMovement::count());
+
+        // A different key does not authorize repeating already-received quantities.
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => $partial,
+                'idempotency_key' => 'g01-duplicate-intent-'.\Illuminate\Support\Str::random(8),
+            ])
+            ->assertStatus(422);
+        $this->assertSame($receiptCount, \Modules\Purchase\Models\GoodsReceipt::count());
+        $this->assertSame($movementCount, InventoryStockMovement::count());
+        $full = [
+            ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 3],
+            ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 2],
+        ];
+        $finalKey = 'g01-final-'.\Illuminate\Support\Str::random(12);
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => $full,
+                'idempotency_key' => $finalKey,
+            ])
+            ->assertCreated();
+        $finalReceiptCount = \Modules\Purchase\Models\GoodsReceipt::count();
+        $finalMovementCount = InventoryStockMovement::count();
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => $full,
+                'idempotency_key' => $finalKey,
+            ])
+            ->assertCreated();
+        $this->assertSame($finalReceiptCount, \Modules\Purchase\Models\GoodsReceipt::count());
+        $this->assertSame($finalMovementCount, InventoryStockMovement::count());
+        $this->assertSame(OrderStatus::CLOSED, $order->fresh()->status);
+        $this->assertSame('CLOSED', InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->value('status'));
+        $this->assertSame('CLOSED', InternalTransferVariance::where('purchase_order_item_id', $lines[1]->id)->value('status'));
+        $this->assertEquals(10.0, (float) InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->value('received_qty'));
+        $this->assertEquals(10.0, (float) InternalTransferVariance::where('purchase_order_item_id', $lines[1]->id)->value('received_qty'));
+        $this->assertEquals(60.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertEquals(110.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->cup->id)->value('available_quantity'));
+
+    }
+
+    public function test_g01_transfer_receipt_keeps_zero_distinct_from_missing_and_rejects_sender(): void
+    {
+        [$order, $lines] = $this->createG01TransferFixture('zero');
+        $receiptCountBeforeUnauthorized = \Modules\Purchase\Models\GoodsReceipt::count();
+        $movementCountBeforeUnauthorized = InventoryStockMovement::count();
+        $beforeStock = (float) BranchInventory::where('branch_id', $this->branchA->id)
+            ->where('item_id', $this->flour->id)->value('available_quantity');
+
+        $this->actingAs($this->managerB, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 0],
+                    ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 10],
+                ],
+            ])
+            ->assertStatus(403);
+        $this->assertSame($receiptCountBeforeUnauthorized, \Modules\Purchase\Models\GoodsReceipt::count());
+        $this->assertSame($movementCountBeforeUnauthorized, InventoryStockMovement::count());
+
+        $response = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 0],
+                    ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 10],
+                ],
+            ])
+            ->assertCreated();
+
+        $receiptId = $response->json('data.id');
+        $this->assertDatabaseHas('goods_receipt_items', [
+            'goods_receipt_id' => $receiptId,
+            'purchase_order_item_id' => $lines[0]->id,
+            'quantity_received' => 0,
+        ]);
+        $this->assertEquals($beforeStock, (float) BranchInventory::where('branch_id', $this->branchA->id)
+            ->where('item_id', $this->flour->id)->value('available_quantity'));
+    }
     public function test_waste_kpi_consumption_import_template_and_monthly_cost_gate(): void
     {
         $templatePath = base_path('tests/Fixtures/06-CONSUMPTION-TEMPLATE.xlsx');
@@ -247,6 +580,10 @@ class InventoryV35ClosureTest extends TestCase
         $this->assertSame('PREVIEW', $previewRes->json('status'), json_encode($previewRes->json('validation_errors'), JSON_UNESCAPED_UNICODE));
 
         $batchId = $previewRes->json('id');
+
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-11-01');
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-11-02');
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-11-03');
 
         $this->actingAs($this->accountant, 'sanctum')
             ->postJson("/api/v1/accountant/consumption-imports/{$batchId}/confirm")
@@ -347,6 +684,7 @@ class InventoryV35ClosureTest extends TestCase
 
         // INV-02D: revision & content_hash rules
         $impSvc = app(ConsumptionImportService::class);
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-10-05');
         $cov1 = [[
             'branch_code' => 'BR-A',
             'business_date' => '2026-10-05',
@@ -560,6 +898,8 @@ class InventoryV35ClosureTest extends TestCase
 
         // WASTE-KPI-A: PARTIAL day -> unavailable; COMPLETE days with 0 waste -> 0%
         $impSvc = app(ConsumptionImportService::class);
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-09-01');
+        $this->createFinalApprovedInventory($this->branchA->id, '2026-09-02');
         $partialCov = [[
             'branch_code' => 'BR-A', 'business_date' => '2026-09-01', 'revision' => 1,
             'day_status' => 'PARTIAL', 'includes_waste' => 'FALSE', 'source_ref' => 'p-1',
@@ -939,5 +1279,49 @@ class InventoryV35ClosureTest extends TestCase
             ])->assertOk();
         $this->assertTrue((bool) $replay->json('data.idempotent_replay'));
         $this->assertSame(4, InventoryStockMovement::where('movement_type', 'transfer_in')->count());
+    }
+    /** @return array{0: PurchaseOrder, 1: array{0: PurchaseOrderItem, 1: PurchaseOrderItem}} */
+    private function createG01TransferFixture(string $suffix): array
+    {
+        $order = PurchaseOrder::create([
+            'order_number' => 'IT-G01-'.strtoupper($suffix).'-'.strtoupper(\Illuminate\Support\Str::random(5)),
+            'order_type' => OrderType::INTERNAL_TRANSFER,
+            'branch_id' => $this->branchA->id,
+            'to_branch_id' => $this->branchA->id,
+            'from_branch_id' => $this->branchB->id,
+            'sourceable_type' => Branch::class,
+            'sourceable_id' => $this->branchB->id,
+            'requested_by' => $this->managerA->id,
+            'status' => OrderStatus::PENDING,
+            'total_amount' => 300,
+        ]);
+        $lines = [];
+        foreach ([[$this->flour, 10], [$this->cup, 10]] as [$item, $quantity]) {
+            $line = PurchaseOrderItem::create([
+                'purchase_order_id' => $order->id,
+                'item_id' => $item->id,
+                'item_name' => $item->name,
+                'unit_of_measurement' => $item->unit_of_measurement ?? ($item->id === $this->flour->id ? 'kg' : 'piece'),
+                'quantity_ordered' => $quantity,
+                'quantity_confirmed' => $quantity,
+                'unit_price' => 15,
+                'total_price' => $quantity * 15,
+                'status' => 'pending',
+            ]);
+            $lines[] = $line;
+
+        }
+
+        foreach ([$this->flour, $this->cup] as $item) {
+            BranchItem::where('branch_id', $this->branchB->id)->where('item_id', $item->id)->increment('quantity', 1000);
+            BranchInventory::where('branch_id', $this->branchB->id)->where('item_id', $item->id)->increment('available_quantity', 1000);
+        }
+        $this->actingAs($this->managerB, 'sanctum')
+            ->postJson("/api/v1/purchase/pending/{$order->id}/approve-transfer", [
+                'action' => 'approve_all',
+                'ready_time' => '1_hour',
+            ])
+            ->assertOk();
+        return [$order, $lines];
     }
 }

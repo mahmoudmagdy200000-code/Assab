@@ -8,8 +8,8 @@ use Illuminate\Support\Facades\View;
 use Illuminate\Support\Str;
 
 /**
- * Renders Brand Owner reports to a file on the public disk and returns the
- * stored relative path. PDF is produced with DomPDF; "Excel" is emitted as a
+ * Renders Brand Owner reports to a file on private local storage and returns
+ * the stored relative path. PDF is produced with DomPDF; "Excel" is emitted as a
  * spreadsheet-friendly CSV (no spreadsheet package is installed).
  */
 class ReportFileExportService
@@ -44,7 +44,7 @@ class ReportFileExportService
         try {
             $pdf = $this->renderPdf($html);
             if ($pdf !== null && substr($pdf, 0, 4) === '%PDF') {
-                Storage::disk('public')->put($path, $pdf);
+                Storage::disk('local')->put($path, $pdf);
 
                 return $path;
             }
@@ -54,7 +54,7 @@ class ReportFileExportService
 
         // Fallback: store the rendered HTML so a file URL is always returned.
         $htmlPath = self::DIR.'/'.str_replace('.pdf', '.html', $filename);
-        Storage::disk('public')->put($htmlPath, $html);
+        Storage::disk('local')->put($htmlPath, $html);
 
         return $htmlPath;
     }
@@ -94,7 +94,7 @@ class ReportFileExportService
         $csv = stream_get_contents($handle);
         fclose($handle);
 
-        Storage::disk('public')->put($path, $csv);
+        Storage::disk('local')->put($path, $csv);
 
         return $path;
     }

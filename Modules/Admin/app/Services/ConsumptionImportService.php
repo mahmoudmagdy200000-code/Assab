@@ -5,6 +5,7 @@ namespace Modules\Admin\Services;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Modules\Admin\Exceptions\AsabException;
+use Modules\Admin\Models\Operation;
 use Modules\Admin\Models\AsabUser;
 use Modules\Branch\Models\Branch;
 use Modules\Inventory\Models\ConsumptionDailyCoverage;
@@ -329,9 +330,9 @@ class ConsumptionImportService
     /**
      * Atomically confirm a valid PREVIEW batch, handling idempotency & revision replacement.
      */
-    public function confirm(string $batchId, string $companyId, AsabUser $actor): ConsumptionImportBatch
+    public function confirm(string $batchId, string $companyId, AsabUser $actor, ?array $allowedBranchIds = null): ConsumptionImportBatch
     {
-        return DB::transaction(function () use ($batchId, $companyId, $actor) {
+        return DB::transaction(function () use ($batchId, $companyId, $actor, $allowedBranchIds) {
             $batch = ConsumptionImportBatch::where('company_id', $companyId)
                 ->whereKey($batchId)
                 ->lockForUpdate()
@@ -351,6 +352,46 @@ class ConsumptionImportService
             }
 
             $coverages = $batch->parsed_payload['coverages'];
+
+            // Re-check both scope and approval against current database state.
+            // A preview can remain open while branch assignments or approvals change.
+            $unapprovedDays = [];
+            foreach ($coverages as $cov) {
+                $branch = Branch::query()
+                    ->where('asab_company_id', $companyId)
+                    ->whereKey($cov['branchId'])
+                    ->first();
+
+                if (! $branch || ($allowedBranchIds !== null && ! in_array((string) $branch->id, $allowedBranchIds, true))) {
+                    throw new AsabException('IMPORT_BRANCH_FORBIDDEN', 'The import contains a branch outside the accountant scope', 'يحتوي الملف على فرع خارج نطاق صلاحية المحاسب — تم رفض الملف بالكامل', 404);
+                }
+
+                $inventoryApproved = Operation::query()
+                    ->where('company_id', $companyId)
+                    ->where('branch_id', $branch->id)
+                    ->where('module_key', 'inventory')
+                    ->where('payload->countType', 'daily')
+                    ->whereDate('operation_date', $cov['businessDate'])
+                    ->where('status', Operation::STATUS_FINAL)
+                    ->exists();
+
+                if (! $inventoryApproved) {
+                    $unapprovedDays[] = [
+                        'branchId' => (string) $branch->id,
+                        'businessDate' => $cov['businessDate'],
+                    ];
+                }
+            }
+
+            if ($unapprovedDays !== []) {
+                throw new AsabException(
+                    'INVENTORY_NOT_FINAL_APPROVED',
+                    'Consumption cannot be confirmed before final inventory approval for every included day',
+                    'لا يمكن تأكيد الاستهلاك قبل الاعتماد النهائي للجرد لكل يوم في الملف',
+                    409,
+                    ['unapprovedDays' => $unapprovedDays],
+                );
+            }
 
             // Re-verify all days before applying any single row (atomic all-or-nothing)
             foreach ($coverages as $cov) {

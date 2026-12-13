@@ -5,6 +5,7 @@ namespace Modules\Purchase\Services;
 use Brick\Math\RoundingMode;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Models\AsabUser;
 use Modules\Branch\Models\Branch;
@@ -22,6 +23,7 @@ use Modules\Purchase\Models\GoodsReceiptItem;
 use Modules\Purchase\Models\OrderDocument;
 use Modules\Purchase\Models\PurchaseInvoice;
 use Modules\Purchase\Models\PurchaseOrder;
+use Modules\Purchase\Models\PurchaseOrderItem;
 use Modules\Purchase\Models\PurchaseVariance;
 use Modules\Purchase\Transformers\FileResource;
 use Modules\Purchase\Transformers\GoodsReceiptListResource;
@@ -1612,6 +1614,7 @@ class GoodsReceiptService
 
                     return [
                         'item_id' => $orderItem->id,
+                        'purchase_order_item_id' => $orderItem->id,
                         'product_name' => $orderItem->item_name,
                         'item_logo' => $orderItem->item_logo_url ?? null,
                         'qty_ordered' => (float) $expectedQuantity,
@@ -1707,6 +1710,7 @@ class GoodsReceiptService
             // Use purchase_order_item_id (order line id) for start endpoint
             // Note: null for unlisted items (gifts) - these cannot be used in start endpoint
             'item_id' => $item->purchase_order_item_id,
+            'purchase_order_item_id' => $item->purchase_order_item_id,
             'product_name' => $item->item_name,
             'item_logo' => $item->item_logo_url,
             'qty_ordered' => (float) $item->quantity_ordered,
@@ -1799,35 +1803,55 @@ class GoodsReceiptService
     {
         return DB::transaction(function () use ($order, $receivedBy, $deliveryDetails) {
             $order = PurchaseOrder::withoutGlobalScopes()->whereKey($order->id)->lockForUpdate()->firstOrFail();
-            $order->loadMissing(['items', 'branch']);
+            $orderItems = PurchaseOrderItem::where('purchase_order_id', $order->id)
+                ->whereNotIn('status', OrderItemStatus::cancelledStatusValues())
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $order->setRelation('items', $orderItems);
 
             $reqIdemKey = isset($deliveryDetails['idempotency_key']) && $deliveryDetails['idempotency_key'] !== ''
                 ? (string) $deliveryDetails['idempotency_key']
                 : null;
             if ($reqIdemKey) {
-                $existingReceiptId = InventoryStockMovement::where('idempotency_key', 'like', 'transfer-req:'.$reqIdemKey.':%')
-                    ->value('source_id');
-                if ($existingReceiptId && ($existing = GoodsReceipt::with(['items', 'purchaseOrder'])->find($existingReceiptId))) {
-                    return $existing;
+                $movementKeys = $orderItems
+                    ->map(fn (PurchaseOrderItem $line) => 'transfer-req:'.$reqIdemKey.':'.$line->id)
+                    ->all();
+                $existingMovement = InventoryStockMovement::whereIn('idempotency_key', $movementKeys)->first();
+                if ($existingMovement) {
+                    $existing = GoodsReceipt::with(['items', 'purchaseOrder'])
+                        ->where('purchase_order_id', $order->id)
+                        ->find($existingMovement->source_id);
+                    if ($existing) {
+                        return $existing;
+                    }
+
+                    throw ValidationException::withMessages([
+                        'idempotency_key' => 'This idempotency key was already used for another transfer receipt.',
+                    ]);
                 }
             }
-            $companyId = (string) ($order->branch?->asab_company_id ?? \Modules\Branch\Models\Branch::whereKey($order->branch_id)->value('asab_company_id') ?? '');
+
+            $receivableStatuses = [
+                OrderStatus::FULLY_APPROVED->value,
+                OrderStatus::PARTIAL_APPROVED->value,
+                OrderStatus::CONFIRMED->value,
+                OrderStatus::PARTIAL_CONFIRMATION->value,
+                OrderStatus::VARIANCE->value,
+            ];
+            if (! in_array($order->status?->value, $receivableStatuses, true)) {
+                throw ValidationException::withMessages([
+                    'order' => 'Order must be approved, confirmed, or have an open transfer variance before receiving.',
+                ]);
+            }
+
+            $receivedByOrderItem = $this->normalizeInternalTransferReceiptItems(
+                $deliveryDetails['items'] ?? [],
+                $orderItems,
+                (string) $order->id
+            );
+            $companyId = (string) ($order->branch?->asab_company_id ?? Branch::whereKey($order->branch_id)->value('asab_company_id') ?? '');
             $now = now();
-
-            $receivedByOrderItem = [];
-            $receivedByItemId = [];
-            foreach ((array) ($deliveryDetails['items'] ?? []) as $row) {
-                if (! is_array($row)) {
-                    continue;
-                }
-                if (isset($row['purchase_order_item_id'])) {
-                    $receivedByOrderItem[(string) $row['purchase_order_item_id']] = max(0.0, round((float) ($row['quantity_received'] ?? 0), 3));
-                }
-                if (isset($row['item_id'])) {
-                    $receivedByItemId[(string) $row['item_id']] = max(0.0, round((float) ($row['quantity_received'] ?? 0), 3));
-                }
-            }
-
             $receipt = GoodsReceipt::create([
                 'purchase_order_id' => $order->id,
                 'branch_id' => $order->branch_id,
@@ -1838,7 +1862,7 @@ class GoodsReceiptService
                 'vehicle_number' => $deliveryDetails['vehicle_number'] ?? null,
                 'arrival_time' => $deliveryDetails['arrival_time'] ?? $now,
                 'delivery_address' => $deliveryDetails['delivery_address'] ?? null,
-                'total_items_expected' => $order->items->count(),
+                'total_items_expected' => $orderItems->count(),
                 'expected_amount' => $order->total_amount,
                 'inspection_started_at' => $now,
             ]);
@@ -1847,9 +1871,7 @@ class GoodsReceiptService
 
             foreach ($order->items as $orderItem) {
                 $expectedQuantity = round((float) ($orderItem->quantity_confirmed ?? $orderItem->quantity_ordered), 3);
-                $actualReceived = $receivedByOrderItem[$orderItem->id]
-                    ?? ($orderItem->item_id ? ($receivedByItemId[(string) $orderItem->item_id] ?? $expectedQuantity) : $expectedQuantity);
-                $actualReceived = min($expectedQuantity, max(0.0, round((float) $actualReceived, 3)));
+                $actualReceived = $receivedByOrderItem[$orderItem->id];
 
                 $expectedTotal = $expectedQuantity * (float) $orderItem->unit_price;
                 $receivedTotal = $actualReceived * (float) $orderItem->unit_price;
@@ -1965,6 +1987,98 @@ class GoodsReceiptService
         });
     }
 
+    /**
+     * Validate one explicit quantity for every active order line before creating a receipt or stock movement.
+     * @param \Illuminate\Support\Collection<int, PurchaseOrderItem> $orderItems
+     * @return array<string, float>
+     */
+    private function normalizeInternalTransferReceiptItems(array $rows, $orderItems, string $orderId): array
+    {
+        if (! array_is_list($rows) || $rows === []) {
+            throw ValidationException::withMessages(['items' => 'Receipt items must be a non-empty list.']);
+        }
+
+        $lines = $orderItems->keyBy(fn (PurchaseOrderItem $line) => (string) $line->id);
+        if ($lines->isEmpty() || count($rows) !== $lines->count()) {
+            throw ValidationException::withMessages(['items' => 'Provide exactly one receipt quantity for every active purchase order line.']);
+        }
+
+        $lineIds = $lines->keys()->all();
+        $variances = InternalTransferVariance::where('purchase_order_id', $orderId)
+            ->whereIn('purchase_order_item_id', $lineIds)
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('purchase_order_item_id');
+        $previouslyReceived = DB::table('goods_receipt_items')
+            ->join('goods_receipts', 'goods_receipts.id', '=', 'goods_receipt_items.goods_receipt_id')
+            ->where('goods_receipts.purchase_order_id', $orderId)
+            ->whereIn('goods_receipt_items.purchase_order_item_id', $lineIds)
+            ->groupBy('goods_receipt_items.purchase_order_item_id')
+            ->selectRaw('goods_receipt_items.purchase_order_item_id, SUM(goods_receipt_items.quantity_received) as total_received')
+            ->pluck('total_received', 'purchase_order_item_id');
+
+        $received = [];
+        foreach ($rows as $index => $row) {
+            if (! is_array($row)
+                || array_diff(array_keys($row), ['purchase_order_item_id', 'quantity_received']) !== []
+                || ! array_key_exists('purchase_order_item_id', $row)
+                || ! array_key_exists('quantity_received', $row)
+                || ! is_string($row['purchase_order_item_id'])
+                || $row['purchase_order_item_id'] === '') {
+                throw ValidationException::withMessages([
+                    "items.{$index}" => 'Each row must contain only purchase_order_item_id and quantity_received.',
+                ]);
+            }
+
+            $lineId = $row['purchase_order_item_id'];
+            if (! $lines->has($lineId)) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.purchase_order_item_id" => 'The purchase order line is missing or does not belong to this order.',
+                ]);
+            }
+            if (array_key_exists($lineId, $received)) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.purchase_order_item_id" => 'A purchase order line may be received only once per request.',
+                ]);
+            }
+
+            $rawQuantity = $row['quantity_received'];
+            if (is_bool($rawQuantity) || ! is_scalar($rawQuantity) || ! is_numeric($rawQuantity)) {
+                throw ValidationException::withMessages(["items.{$index}.quantity_received" => 'Quantity received must be numeric.']);
+            }
+            $quantityString = trim((string) $rawQuantity);
+            if (! preg_match('/^\\d+(?:\\.\\d+)?$/D', $quantityString)) {
+                throw ValidationException::withMessages(["items.{$index}.quantity_received" => 'Quantity received must be a non-negative decimal.']);
+            }
+            $fraction = str_contains($quantityString, '.') ? substr(strrchr($quantityString, '.'), 1) : '';
+            if (strlen($fraction) > 3) {
+                throw ValidationException::withMessages(["items.{$index}.quantity_received" => 'Quantity received supports at most three decimal places.']);
+            }
+
+            $quantity = (float) $quantityString;
+            $line = $lines->get($lineId);
+            $variance = $variances->get($lineId);
+            $expected = round((float) ($line->quantity_confirmed ?? $line->quantity_ordered), 3);
+            $remaining = $variance
+                ? ($variance->status === 'IN_TRANSIT' ? max(0.0, round((float) $variance->in_transit_qty, 3)) : 0.0)
+                : max(0.0, round($expected - (float) ($previouslyReceived[$lineId] ?? 0), 3));
+
+            if (! is_finite($quantity) || $quantity < 0) {
+                throw ValidationException::withMessages(["items.{$index}.quantity_received" => 'Quantity received cannot be negative.']);
+            }
+            if ($quantity > $remaining) {
+                throw ValidationException::withMessages(["items.{$index}.quantity_received" => 'Quantity received cannot exceed the remaining dispatched quantity.']);
+            }
+
+            $received[$lineId] = $quantity;
+        }
+
+        if (count($received) !== $lines->count()) {
+            throw ValidationException::withMessages(['items' => 'A quantity is required for every active purchase order line.']);
+        }
+
+        return $received;
+    }
     /**
      * Close open internal-transfer variance (IN_TRANSIT) — receiving branch manager ONLY.
      * Supports: late_receipt | returned_to_sender | standing_variance.

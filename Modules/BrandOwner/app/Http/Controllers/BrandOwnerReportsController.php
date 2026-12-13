@@ -83,8 +83,25 @@ class BrandOwnerReportsController extends BaseController
         }
 
         return $this->successResponse(
-            $this->service->getReportsAndAnalytics($user),
+            $this->service->getReportsAndAnalytics($user, $this->allowedBranchIds($user), $this->allowedBrandIds($user)),
             'Reports and analytics retrieved successfully'
+        );
+    }
+
+    /** GET /brand-owner/reports/exports/{exportId}/download */
+    public function downloadExport(string $exportId)
+    {
+        $user = auth()->user();
+
+        if (! $user instanceof BrandOwner && ! $user instanceof BranchManager) {
+            return $this->forbiddenResponse('Brand owner or branch manager access required.');
+        }
+
+        return $this->service->downloadExport(
+            $user,
+            $exportId,
+            $this->allowedBranchIds($user),
+            $this->allowedBrandIds($user),
         );
     }
 
@@ -179,7 +196,13 @@ class BrandOwnerReportsController extends BaseController
         }
 
         return $this->successResponse(
-            $this->service->exportCustodyReport($user, $request->validated(), $this->allowedBranchIds($user)),
+            $this->service->exportCustodyReport(
+                $user,
+                $request->validated(),
+                $this->allowedBranchIds($user),
+                null,
+                $this->allowedBrandIds($user),
+            ),
             'Custody report exported successfully'
         );
     }

@@ -72,10 +72,11 @@ class WasteDamageReportItem extends Model
     }
 
     /**
-     * Whether an explanatory photo is required (damage and value > 20 SAR).
+     * Whether an explanatory photo is required when this item is submitted.
+     * Drafts may be saved without one; submission validation enforces it.
      */
     public function requiresPhoto(): bool
     {
-        return $this->problem_type->isDamage() && abs((float) $this->total_value) > 20;
+        return true;
     }
 }

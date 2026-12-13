@@ -34,7 +34,6 @@ class StoreWasteDamageReportItemRequest extends FormRequest
             'reason' => ['required', 'string', Rule::in(WasteDamageReason::values())],
             'justification_text' => ['nullable', 'string', 'max:2000'],
             'photo' => ['nullable', 'image', 'max:5120'],
-            'photo_path' => ['nullable', 'string', 'max:500'],
             'price_per_unit' => ['nullable', 'numeric', 'min:0'],
             'unit' => ['nullable', 'string', 'max:20'],
             'my_quantity_accountable' => ['nullable', 'numeric', 'min:0'],

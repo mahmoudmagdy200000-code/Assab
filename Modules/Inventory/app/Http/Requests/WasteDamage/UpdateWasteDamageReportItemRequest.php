@@ -35,7 +35,6 @@ class UpdateWasteDamageReportItemRequest extends FormRequest
             'reason' => ['sometimes', 'string', Rule::in(WasteDamageReason::values())],
             'justification_text' => ['nullable', 'string', 'max:2000'],
             'photo' => ['nullable', 'image', 'max:5120'],
-            'photo_path' => ['nullable', 'string', 'max:500'],
             'my_quantity_accountable' => ['nullable', 'numeric', 'min:0'],
             'responsible_employees' => [
                 Rule::requiredIf(fn () => in_array(

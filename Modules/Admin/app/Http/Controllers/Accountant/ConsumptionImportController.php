@@ -57,7 +57,7 @@ class ConsumptionImportController extends AsabController
             $actor = $request->user();
             $companyId = (string) ($actor->company_id ?: AsabTenant::currentCompanyId());
 
-            $batch = $this->imports->confirm($batchId, $companyId, $actor);
+            $batch = $this->imports->confirm($batchId, $companyId, $actor, $this->assignedBranchIds());
 
             return $this->ok($batch->toArray());
         });

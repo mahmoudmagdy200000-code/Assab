@@ -7,12 +7,14 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\Str;
+use Modules\Admin\Services\MobileBranchScopeService;
+use Modules\BranchManagers\Models\BranchManager;
 use Modules\BrandOwner\Jobs\SendFinancialReportJob;
 use Modules\BrandOwner\Models\BrandOwnerReportExport;
 
 /**
- * Renders any Brand Owner financial report to a file on the public disk and
- * returns its public URL, and queues the same report as an email attachment.
+ * Renders any Brand Owner financial report to private local storage and
+ * returns an authenticated download URL, and queues the same report as an email attachment.
  *
  * Reports hand over a normalised, presentation-agnostic payload (title + a list
  * of sections, each either key/value rows or a table). PDF is produced with
@@ -44,6 +46,14 @@ class FinancialReportExporter
     ): array {
         $filePath = $this->write($title, $sections, $formatType, $reportKind);
 
+        $scope = app(MobileBranchScopeService::class);
+        $branchIds = $scope->visibleBranchIds($owner);
+        $brandIds = $owner instanceof BranchManager ? null : $scope->visibleBrandIds($owner);
+        $params[BrandOwnerReportExport::ACCESS_SCOPE_KEY] = [
+            'branch_ids' => $branchIds,
+            'brand_ids' => $brandIds,
+        ];
+
         $export = BrandOwnerReportExport::create([
             'brand_owner_id' => $owner->getKey(),
             'report_kind' => $reportKind,
@@ -53,7 +63,9 @@ class FinancialReportExporter
             'params' => $params,
         ]);
 
-        return ['file_url' => $export->download_url];
+        return ['file_url' => $branchIds !== [] && ($brandIds === null || $brandIds !== [])
+            ? $export->download_url
+            : null];
     }
 
     /**
@@ -69,7 +81,7 @@ class FinancialReportExporter
         string $formatType = 'PDF'
     ): void {
         $filePath = $this->write($title, $sections, $formatType, $reportKind);
-        $absolute = Storage::disk('public')->path($filePath);
+        $absolute = Storage::disk('local')->path($filePath);
 
         SendFinancialReportJob::dispatch(
             $email,
@@ -114,7 +126,7 @@ class FinancialReportExporter
         try {
             $pdf = $this->renderPdf($html);
             if ($pdf !== null && substr($pdf, 0, 4) === '%PDF') {
-                Storage::disk('public')->put($path, $pdf);
+                Storage::disk('local')->put($path, $pdf);
 
                 return $path;
             }
@@ -124,7 +136,7 @@ class FinancialReportExporter
 
         // Fallback: always return a downloadable file even without a PDF engine.
         $htmlPath = self::DIR.'/'.str_replace('.pdf', '.html', $filename);
-        Storage::disk('public')->put($htmlPath, $html);
+        Storage::disk('local')->put($htmlPath, $html);
 
         return $htmlPath;
     }
@@ -186,7 +198,7 @@ class FinancialReportExporter
         $csv = stream_get_contents($handle);
         fclose($handle);
 
-        Storage::disk('public')->put($path, $csv);
+        Storage::disk('local')->put($path, $csv);
 
         return $path;
     }

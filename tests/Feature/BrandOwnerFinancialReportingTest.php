@@ -11,6 +11,7 @@ use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\BrandOwner\Mail\FinancialReportMail;
 use Modules\BrandOwner\Models\BrandOwner;
+use Modules\BrandOwner\Models\BrandOwnerReportExport;
 use Modules\Cashier\Models\Cashier;
 use Modules\Expense\Models\Expense;
 use Modules\Inventory\Models\ConsumptionDailyCoverage;
@@ -321,6 +322,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_profit_and_loss_export_returns_file_url(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
 
         $res = $this->actingAsOwner()->postJson('/api/brand-owner/financial/profit-and-loss/export', [
             'year' => (int) now()->year,
@@ -337,6 +339,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_profit_and_loss_export_accepts_lowercase_format_type(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
 
         $res = $this->actingAsOwner()->postJson('/api/brand-owner/financial/profit-and-loss/export', [
             'year' => (int) now()->year,
@@ -353,6 +356,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_profit_and_loss_email_dispatches_mail(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
         Mail::fake();
 
         $res = $this->actingAsOwner()->postJson('/api/brand-owner/financial/profit-and-loss/email', [
@@ -473,6 +477,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_smart_comparison_export_and_email_without_branch_id(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
         Mail::fake();
 
         $export = $this->actingAsOwner()->postJson('/api/brand-owner/financial/smart-comparison/export', [
@@ -578,6 +583,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_operational_profitability_email_accepts_blank_or_omitted_format_type(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
         Mail::fake();
 
         // Blank format_type must fall back to PDF instead of failing the `in` rule.
@@ -661,6 +667,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_menu_engineering_export_and_email_without_period_or_branch(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
         Mail::fake();
 
         // Only format_type is required — period + branch default like the GET index.
@@ -955,6 +962,7 @@ class BrandOwnerFinancialReportingTest extends TestCase
     public function test_menu_engineering_export_labels_po_proxy_separately_from_approved_invoice_cost(): void
     {
         Storage::fake('public');
+        Storage::fake('local');
         $this->allowFinancialBranch($this->branch->id);
         $item = Item::query()->where('name', 'Beef Burger')->firstOrFail();
 
@@ -979,9 +987,11 @@ class BrandOwnerFinancialReportingTest extends TestCase
             'format_type' => 'excel',
         ])->assertStatus(200);
 
-        $path = parse_url($export->json('data.file_url'), PHP_URL_PATH);
-        $relativePath = ltrim(str_replace('/storage/', '', (string) $path), '/');
-        $csv = Storage::disk('public')->get($relativePath);
+        $this->assertStringContainsString('/api/v1/brand-owner/reports/exports/', $export->json('data.file_url'));
+        $exportRecord = BrandOwnerReportExport::query()->latest('created_at')->firstOrFail();
+        Storage::disk('local')->assertExists($exportRecord->file_path);
+        Storage::disk('public')->assertMissing($exportRecord->file_path);
+        $csv = Storage::disk('local')->get($exportRecord->file_path);
         $this->assertStringContainsString('purchase-order unit price proxy (final invoice cost unavailable)', $csv);
         $this->assertStringNotContainsString('Received purchase prices from closed orders', $csv);
     }
@@ -1016,3 +1026,4 @@ class BrandOwnerFinancialReportingTest extends TestCase
             ->assertJsonPath('success', false);
     }
 }
+

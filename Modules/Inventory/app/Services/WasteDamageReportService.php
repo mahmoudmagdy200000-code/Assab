@@ -4,6 +4,7 @@ namespace Modules\Inventory\Services;
 
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use Modules\Inventory\Enums\CauseOfDamage;
 use Modules\Inventory\Enums\ProblemType;
@@ -22,8 +23,6 @@ use Modules\Purchase\Models\PurchaseOrderItem;
 
 class WasteDamageReportService
 {
-    private const PHOTO_REQUIRED_THRESHOLD_SAR = 20;
-
     private const REPORT_NOT_EDITABLE_MESSAGE = 'Report not found or not editable.';
 
     public function __construct(
@@ -442,13 +441,7 @@ class WasteDamageReportService
             throw ValidationException::withMessages(['report' => ['Report must have at least one item.']]);
         }
 
-        foreach ($items as $reportItem) {
-            if ($reportItem->requiresPhoto() && empty($reportItem->photo_path)) {
-                throw ValidationException::withMessages([
-                    'items' => ['Explanatory photo is required for damage items with value greater than 20 SAR.'],
-                ]);
-            }
-        }
+        $this->validateSubmissionEvidence($items);
 
         $oldStatus = $report->status->value;
         // Both personal and staff submissions go to PENDING; the Brand Owner does the final approval.
@@ -477,6 +470,31 @@ class WasteDamageReportService
         }
 
         return $freshReport;
+    }
+
+    /**
+     * Enforce the W04 evidence contract at final submission. Drafts can remain
+     * incomplete. A stored path alone is not proof: it must resolve on the
+     * configured public storage disk.
+     *
+     * @param  iterable<WasteDamageReportItem>  $items
+     */
+    public function validateSubmissionEvidence(iterable $items): void
+    {
+        foreach ($items as $index => $item) {
+            if (empty($item->getRawOriginal('reason'))) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.reason" => ['A reason is required before submitting every waste or damage item.'],
+                ]);
+            }
+
+            $photoPath = $item->photo_path;
+            if (empty($photoPath) || ! Storage::disk('public')->exists($photoPath)) {
+                throw ValidationException::withMessages([
+                    "items.{$index}.photo" => ['A valid explanatory photo is required before submitting every waste or damage item.'],
+                ]);
+            }
+        }
     }
 
     private function resolvePricePerUnit(string $itemId, string $branchId): float
@@ -543,11 +561,6 @@ class WasteDamageReportService
                 }
             }
 
-            if (abs($totalValue) > self::PHOTO_REQUIRED_THRESHOLD_SAR && empty($data['photo_path'] ?? null)) {
-                throw ValidationException::withMessages([
-                    'photo' => ['Explanatory photo is required for damage value greater than 20 SAR.'],
-                ]);
-            }
         }
     }
 

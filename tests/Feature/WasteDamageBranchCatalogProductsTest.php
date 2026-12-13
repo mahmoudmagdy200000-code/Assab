@@ -62,9 +62,17 @@ class WasteDamageBranchCatalogProductsTest extends TestCase
         $this->assertSame('0.000', $rows[0]['quantity_received']);
         $this->assertSame('12.50', $rows[0]['unit_price']);
 
-        // «type 'Null' is not a subtype of type 'String'» — one null anywhere
-        // in this payload takes the whole screen down.
+        // Catalog-only products have no order closure date. When no inventory
+        // lot validity date exists, the expiration date is unavailable.
+        $this->assertNull($rows[0]['closed_at']);
+        $this->assertNull($rows[0]['expiration_date']);
+
+        // Every non-date field must remain populated for Flutter deserialization.
         foreach ($rows[0] as $key => $value) {
+            if (in_array($key, ['closed_at', 'expiration_date'], true)) {
+                continue;
+            }
+
             $this->assertNotNull($value, "field {$key} must never be null");
         }
     }

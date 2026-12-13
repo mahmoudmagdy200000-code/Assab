@@ -46,7 +46,7 @@ class WasteDamageReportItemResource extends JsonResource
             'photo_path' => $this->photo_path,
             'photo_url' => $this->photo_path ? asset('storage/'.ltrim($this->photo_path, '/')) : null,
             'explanatory_photo_url' => $this->photo_path ? asset('storage/'.ltrim($this->photo_path, '/')) : null,
-            'explanatory_photo_warning' => $requiresPhoto && ! $hasPhoto ? 'Required For Damage >20 SAR' : null,
+            'explanatory_photo_warning' => $requiresPhoto && ! $hasPhoto ? 'Required before submitting every waste or damage item' : null,
             'responsible_employees' => WasteDamageReportItemEmployeeResource::collection(
                 $this->whenLoaded('responsibleEmployees')
             ),

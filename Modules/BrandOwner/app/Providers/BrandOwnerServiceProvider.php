@@ -2,6 +2,7 @@
 
 namespace Modules\BrandOwner\Providers;
 
+use Modules\BrandOwner\Console\Commands\PrivatizeBrandOwnerReportExportsCommand;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\ServiceProvider;
 use Nwidart\Modules\Traits\PathNamespace;
@@ -43,7 +44,9 @@ class BrandOwnerServiceProvider extends ServiceProvider
      */
     protected function registerCommands(): void
     {
-        // $this->commands([]);
+        if ($this->app->runningInConsole()) {
+            $this->commands([PrivatizeBrandOwnerReportExportsCommand::class]);
+        }
     }
 
     /**

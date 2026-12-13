@@ -66,7 +66,7 @@ class ErpBatchService
      * @param  array{operationIds?: string[], filters?: array}  $input
      * @return Collection<int, ErpBatch>
      */
-    public function export(array $input, AsabUser $actor): Collection
+    public function export(array $input, AsabUser $actor, bool $requireExactBatchMembership = false): Collection
     {
         $ops = $this->eligible($input)->get();
         if ($ops->isEmpty()) {
@@ -76,7 +76,21 @@ class ErpBatchService
         $groups = $ops->groupBy(fn (Operation $o) => $this->dayOf($o).'|'.$o->module_key);
         $batches = collect();
 
-        DB::transaction(function () use ($groups, $actor, &$batches) {
+        DB::transaction(function () use ($groups, $actor, $requireExactBatchMembership, &$batches) {
+            // Validate every selected group before mutating a batch or invoking
+            // the ERP connector. A branch-filtered preview can be a strict
+            // subset of an existing day × module batch; never silently widen it.
+            if ($requireExactBatchMembership) {
+                foreach ($groups as $groupOps) {
+                    $first = $groupOps->first();
+                    $batch = $this->openBatch($first->company_id, $first->module_key, $this->dayOf($first));
+                    if ($batch) {
+                        $this->assertExactBatchMembership($batch, $groupOps);
+                    }
+                }
+            }
+
+            $prepared = collect();
             foreach ($groups as $groupOps) {
                 $first = $groupOps->first();
                 $batch = $this->openBatch($first->company_id, $first->module_key, $this->dayOf($first))
@@ -86,9 +100,19 @@ class ErpBatchService
                     $this->attach($batch, $op);
                 }
                 $this->recount($batch);
-                // Post the batch's FULL membership (day × module is the ERP unit) —
-                // posting only the filtered subset would flip the batch to
-                // `exported` while stranding its other members unposted.
+                $prepared->push([$batch, $groupOps]);
+            }
+
+            // Recheck every prepared group before the first connector call.
+            if ($requireExactBatchMembership) {
+                foreach ($prepared as [$batch, $groupOps]) {
+                    $this->assertExactBatchMembership($batch, $groupOps);
+                }
+            }
+
+            foreach ($prepared as [$batch]) {
+                // The legacy per-operation endpoint retains full day × module
+                // export behavior; selected-batch API calls opt into exact IDs.
                 $this->postBatch($batch, $this->batchOps($batch), $actor);
                 $batches->push($batch->fresh());
             }
@@ -188,7 +212,12 @@ class ErpBatchService
      */
     protected function postToConnector(ErpBatch $batch): array
     {
-        if (config('asab.erp.force_fail')) {
+        $forceFail = config('asab.erp.force_fail');
+        $shouldFail = is_array($forceFail)
+            ? in_array($batch->module_key, $forceFail, true)
+            : (bool) $forceFail;
+
+        if ($shouldFail) {
             return ['ok' => false, 'error' => 'ERP connector unavailable', 'failedAt' => now()->toIso8601String()];
         }
 
@@ -222,6 +251,7 @@ class ErpBatchService
             'startedAt' => optional($batch->started_at)->toIso8601String(),
             'completedAt' => optional($batch->completed_at)->toIso8601String(),
             'createdAt' => optional($batch->created_at)->toIso8601String(),
+            'operationIds' => $this->batchOperationIds($batch),
             'erpResponse' => $batch->erp_response,
         ];
     }
@@ -303,12 +333,40 @@ class ErpBatchService
         return $this->resolve($op->erp_batch_id ?? '__none__');
     }
 
+    /** @return array<int, string> */
+    private function batchOperationIds(ErpBatch $batch): array
+    {
+        return DB::table('asab_erp_batch_operations')
+            ->where('batch_id', $batch->id)
+            ->pluck('operation_id')
+            ->map(fn ($id) => (string) $id)
+            ->values()
+            ->all();
+    }
+
     /** @return Collection<int, Operation> */
     private function batchOps(ErpBatch $batch): Collection
     {
         $opIds = DB::table('asab_erp_batch_operations')->where('batch_id', $batch->id)->pluck('operation_id');
 
         return Operation::withoutGlobalScopes()->whereIn('id', $opIds)->get();
+    }
+
+    /** Reject a selected subset instead of silently widening it to a full batch. */
+    private function assertExactBatchMembership(ErpBatch $batch, Collection $selectedOps): void
+    {
+        $selectedIds = $selectedOps->pluck('id')->map(fn ($id) => (string) $id)->sort()->values()->all();
+        $batchIds = $this->batchOps($batch)->pluck('id')->map(fn ($id) => (string) $id)->sort()->values()->all();
+
+        if ($selectedIds !== $batchIds) {
+            throw new AsabException(
+                'BATCH_SELECTION_MISMATCH',
+                'Selected operations must match the complete ready batch membership',
+                'يجب أن يطابق الاختيار كامل عضوية الدفعة الجاهزة',
+                409,
+                ['batchId' => $batch->batch_id, 'selectedOperationIds' => $selectedIds, 'batchOperationIds' => $batchIds]
+            );
+        }
     }
 
     private function attach(ErpBatch $batch, Operation $op): void
@@ -340,7 +398,8 @@ class ErpBatchService
     {
         return ErpBatch::withoutGlobalScopes()
             ->where('company_id', $companyId)->where('module_key', $module)
-            ->whereDate('batch_date', $day)->whereIn('status', ['ready', 'failed'])->first();
+            ->whereDate('batch_date', $day)->whereIn('status', ['ready', 'failed'])
+            ->lockForUpdate()->first();
     }
 
     /**

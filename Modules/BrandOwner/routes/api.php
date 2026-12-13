@@ -190,6 +190,10 @@ Route::prefix('brand-owner')
         Route::get('reports-and-analytics', [BrandOwnerReportsController::class, 'index'])
             ->name('reports-and-analytics');
 
+        Route::get('reports/exports/{exportId}/download', [BrandOwnerReportsController::class, 'downloadExport'])
+            ->whereUuid('exportId')
+            ->name('reports.exports.download');
+
         Route::get('reports/expense/{reportId}', [BrandOwnerReportsController::class, 'expenseDetails'])
             ->name('reports.expense.show');
         Route::get('reports/custody/{reportId}', [BrandOwnerReportsController::class, 'custodyDetails'])

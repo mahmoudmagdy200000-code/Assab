@@ -176,6 +176,7 @@ class WasteDamageReportController extends BaseController
                         // isStaffInventored=true and Branch Manager can confirm.
                         $existingAssigned->refresh();
                         if ($existingAssigned->submitted_at === null) {
+                            $this->reportService->validateSubmissionEvidence($existingAssigned->items()->get());
                             $existingAssigned->forceFill([
                                 'status' => WasteDamageReportStatus::PENDING,
                                 'submitted_at' => now(),
@@ -253,6 +254,7 @@ class WasteDamageReportController extends BaseController
                 );
 
                 if ($assignedToType === 'personal') {
+                    $this->reportService->validateSubmissionEvidence($report->items()->get());
                     $report->forceFill([
                         'status' => WasteDamageReportStatus::PENDING,
                         'submitted_at' => now(),

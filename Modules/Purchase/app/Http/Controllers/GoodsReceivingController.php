@@ -1071,23 +1071,15 @@ class GoodsReceivingController extends BaseController
                 return $this->errorResponse('Only the receiving branch manager can receive this internal transfer.', 403);
             }
 
-            // Validate order status - must be in a receivable status
-            // For Internal Transfer: fully_approved, partial_approved, confirmed, partial_confirmation
-            $receivableStatuses = [
-                'fully_approved',
-                'partial_approved',
-                'confirmed',
-                'partial_confirmation',
-            ];
-
-            if (! in_array($order->status?->value, $receivableStatuses)) {
-                return $this->errorResponse(
-                    'Order must be approved (fully or partially) or confirmed before receiving. Current status: '.($order->status?->value ?? 'unknown'),
-                    400
-                );
-            }
-
-            $deliveryDetails = $request->only(['driver_name', 'driver_contact', 'vehicle_number', 'arrival_time', 'delivery_address', 'items']);
+            $validated = $request->validate([
+                'items' => ['required', 'array', 'min:1'],
+                'items.*' => ['required', 'array'],
+                'items.*.purchase_order_item_id' => ['required', 'uuid', 'distinct'],
+                'items.*.quantity_received' => ['required', 'numeric', 'min:0'],
+                'idempotency_key' => ['nullable', 'string', 'max:120'],
+            ]);
+            $deliveryDetails = $request->only(['driver_name', 'driver_contact', 'vehicle_number', 'arrival_time', 'delivery_address']);
+            $deliveryDetails['items'] = $validated['items'];
             $deliveryDetails['idempotency_key'] = $request->input('idempotency_key') ?? $request->header('Idempotency-Key');
 
             $receipt = $this->receiptService->receiveInternalTransfer(

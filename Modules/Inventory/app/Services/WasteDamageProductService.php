@@ -93,8 +93,8 @@ class WasteDamageProductService
 
             $availableInStock = $inv ? (float) $inv->available_quantity - (float) $inv->reserved_quantity : 0;
             $pricePerUnit = $bi ? (float) $bi->price : (float) $item->unit_price;
-            $expirationDate = $inv?->earliest_expiry_date?->format('F j, Y')
-                ?? $item->expiry_date?->format('F j, Y');
+            $expirationDate = $inv?->earliest_expiry_date?->format('Y-m-d')
+                ?? $item->expiry_date?->format('Y-m-d');
 
             $unit = $item->item?->unit ?? $item->unit_of_measurement ?? 'unit';
 
@@ -120,10 +120,10 @@ class WasteDamageProductService
                 'quantity_ordered' => $this->decimalString($item->quantity_ordered, 3),
                 'quantity_received' => $this->decimalString($item->quantity_received, 3),
                 'unit_price' => $this->decimalString($item->unit_price, 2),
-                'closed_at' => (string) ($item->purchaseOrder->closed_at ?? ''),
+                'closed_at' => $item->purchaseOrder?->closed_at?->toISOString(),
                 'available_in_stock' => $availableInStock,
                 'price_per_unit' => $pricePerUnit,
-                'expiration_date' => (string) ($expirationDate ?? ''),
+                'expiration_date' => $expirationDate,
                 'storage_location' => (string) ($storageLocation ?? ''),
             ];
         })->values();
@@ -208,12 +208,12 @@ class WasteDamageProductService
                 'quantity_ordered' => $this->decimalString(0, 3),
                 'quantity_received' => $this->decimalString(0, 3),
                 'unit_price' => $this->decimalString($bi->price, 2),
-                'closed_at' => '',
+                'closed_at' => null,
                 'available_in_stock' => $inv
                     ? (float) $inv->available_quantity - (float) $inv->reserved_quantity
                     : 0,
                 'price_per_unit' => (float) $bi->price,
-                'expiration_date' => (string) ($inv?->earliest_expiry_date?->format('F j, Y') ?? ''),
+                'expiration_date' => $inv?->earliest_expiry_date?->format('Y-m-d'),
                 'storage_location' => (string) ($storageLocation ?? ''),
             ];
         })->values();

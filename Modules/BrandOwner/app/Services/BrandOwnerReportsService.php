@@ -5,6 +5,7 @@ namespace Modules\BrandOwner\Services;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Storage;
 use Modules\Branch\Models\Branch;
 use Modules\BrandOwner\Models\BrandOwnerReportExport;
 use Modules\Custody\Models\CustodyTransaction;
@@ -33,7 +34,7 @@ class BrandOwnerReportsService
      * $owner is a BrandOwner or a BranchManager. Export history is scoped to
      * whoever generated it, so a branch manager only sees their own exports.
      */
-    public function getReportsAndAnalytics(Model $owner): array
+    public function getReportsAndAnalytics(Model $owner, array $allowedBranchIds = [], ?array $allowedBrandIds = null): array
     {
         $now = now();
 
@@ -61,7 +62,9 @@ class BrandOwnerReportsService
                 'id' => $e->id,
                 'title' => $e->title,
                 'created_at_label' => optional($e->created_at)->toIso8601String(),
-                'download_url' => $e->download_url,
+                'download_url' => $this->exportScopeIsCurrent($e, $allowedBranchIds, $allowedBrandIds)
+                    ? $e->download_url
+                    : null,
                 'type' => $e->format,
             ])
             ->all();
@@ -70,6 +73,74 @@ class BrandOwnerReportsService
             'reports' => $reports,
             'export_history' => $history,
         ];
+    }
+
+    /**
+     * Stream an export only to its creator while the current authorization still
+     * covers the exact branch/brand scope used to build the file.
+     */
+    public function downloadExport(Model $owner, string $exportId, array $allowedBranchIds, ?array $allowedBrandIds)
+    {
+        $export = BrandOwnerReportExport::query()
+            ->whereKey($exportId)
+            ->where('brand_owner_id', $owner->getKey())
+            ->first();
+
+        if (! $export || ! $this->exportScopeIsCurrent($export, $allowedBranchIds, $allowedBrandIds)
+            || ! $this->isSafeExportPath($export->file_path)
+            || ! Storage::disk('local')->exists($export->file_path)) {
+            abort(404);
+        }
+
+        return Storage::disk('local')->download($export->file_path, basename($export->file_path), [
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'Pragma' => 'no-cache',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    /**
+     * @param  string[]  $allowedBranchIds
+     * @param  string[]|null  $allowedBrandIds
+     */
+    private function exportScopeIsCurrent(BrandOwnerReportExport $export, array $allowedBranchIds, ?array $allowedBrandIds): bool
+    {
+        $params = $export->params;
+        $scope = is_array($params) ? ($params[BrandOwnerReportExport::ACCESS_SCOPE_KEY] ?? null) : null;
+        if (! is_array($scope) || ! isset($scope['branch_ids']) || ! is_array($scope['branch_ids'])) {
+            // Legacy rows have no verifiable scope. Fail closed until an approved
+            // migration has removed their public copy and assigned a safe policy.
+            return false;
+        }
+
+        $exportBranches = array_values(array_unique(array_map('strval', $scope['branch_ids'])));
+        $currentBranches = array_values(array_unique(array_map('strval', $allowedBranchIds)));
+        if ($exportBranches === [] || array_diff($exportBranches, $currentBranches) !== []) {
+            return false;
+        }
+
+        $exportBrands = $scope['brand_ids'] ?? null;
+        if ($exportBrands === null) {
+            return $allowedBrandIds === null;
+        }
+        if (! is_array($exportBrands) || $exportBrands === [] || $allowedBrandIds === null) {
+            return false;
+        }
+
+        $exportBrands = array_values(array_unique(array_map('strval', $exportBrands)));
+        $currentBrands = array_values(array_unique(array_map('strval', $allowedBrandIds)));
+
+        return array_diff($exportBrands, $currentBrands) === [];
+    }
+
+    private function isSafeExportPath(?string $path): bool
+    {
+        if (! is_string($path) || str_contains($path, '..') || str_contains($path, '\\')) {
+            return false;
+        }
+
+        return str_starts_with($path, 'brand-owner/reports/')
+            || str_starts_with($path, 'brand-owner/financial-reports/');
     }
 
     /**
@@ -258,10 +329,12 @@ class BrandOwnerReportsService
             'format' => $this->normalizeFormat($format),
             'title' => $title,
             'file_path' => $filePath,
-            'params' => $data,
+            'params' => $this->withExportScope($data, $allowedBranchIds, $allowedBrandIds),
         ]);
 
-        return ['file_url' => $export->download_url];
+        return ['file_url' => $this->exportScopeIsCurrent($export, $allowedBranchIds, $allowedBrandIds)
+            ? $export->download_url
+            : null];
     }
 
     /**
@@ -273,7 +346,7 @@ class BrandOwnerReportsService
      *
      * @param  string[]  $allowedBranchIds  authorised branch scope (server-resolved)
      */
-    public function exportCustodyReport(Model $owner, array $data, array $allowedBranchIds = [], ?string $requestedBranchId = null): array
+    public function exportCustodyReport(Model $owner, array $data, array $allowedBranchIds = [], ?string $requestedBranchId = null, ?array $allowedBrandIds = null): array
     {
         $year = (int) $data['year'];
         $month = (int) $data['month_number'];
@@ -292,10 +365,25 @@ class BrandOwnerReportsService
             'format' => $this->normalizeFormat($format),
             'title' => $title,
             'file_path' => $filePath,
-            'params' => $data,
+            'params' => $this->withExportScope($data, $allowedBranchIds, $allowedBrandIds),
         ]);
 
-        return ['file_url' => $export->download_url];
+        return ['file_url' => $this->exportScopeIsCurrent($export, $allowedBranchIds, $allowedBrandIds)
+            ? $export->download_url
+            : null];
+    }
+
+    /** @param string[] $allowedBranchIds @param string[]|null $allowedBrandIds */
+    private function withExportScope(array $params, array $allowedBranchIds, ?array $allowedBrandIds): array
+    {
+        $params[BrandOwnerReportExport::ACCESS_SCOPE_KEY] = [
+            'branch_ids' => array_values(array_unique(array_map('strval', $allowedBranchIds))),
+            'brand_ids' => $allowedBrandIds === null
+                ? null
+                : array_values(array_unique(array_map('strval', $allowedBrandIds))),
+        ];
+
+        return $params;
     }
 
     /**

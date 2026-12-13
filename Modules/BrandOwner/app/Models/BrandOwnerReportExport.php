@@ -19,6 +19,8 @@ class BrandOwnerReportExport extends Model
 {
     use HasUuids, SoftDeletes;
 
+    public const ACCESS_SCOPE_KEY = '_access_scope_v1';
+
     protected $table = 'brand_owner_report_exports';
 
     protected $fillable = [
@@ -41,6 +43,8 @@ class BrandOwnerReportExport extends Model
 
     public function getDownloadUrlAttribute(): ?string
     {
-        return $this->file_path ? asset('storage/'.$this->file_path) : null;
+        return $this->file_path
+            ? url('/api/v1/brand-owner/reports/exports/'.$this->getKey().'/download')
+            : null;
     }
 }

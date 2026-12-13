@@ -14,6 +14,7 @@ use Modules\Admin\Models\Employee;
 use Modules\Admin\Models\EmployeeMovement;
 use Modules\Admin\Services\ExportService;
 use Modules\Branch\Models\Branch;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Tests\TestCase;
 
 /**
@@ -115,8 +116,15 @@ class T09EmployeeLedgerTest extends TestCase
         $byQFormatted = $this->acc()->getJson('/api/v1/company/me/employees?q=EMP-0007')->assertOk()->json('data');
         $this->assertSame([$emp7->id], collect($byQFormatted)->pluck('id')->all());
 
+        // XT-10: the same employee number without the separator resolves to the same roster row.
+        $byQWithoutSeparator = $this->acc()->getJson('/api/v1/company/me/employees?q=EMP0007')->assertOk()->json('data');
+        $this->assertSame([$emp7->id], collect($byQWithoutSeparator)->pluck('id')->all());
+
         $byNumFormatted = $this->acc()->getJson('/api/v1/company/me/employees?empNumber=EMP-0007')->assertOk()->json('data');
         $this->assertSame([$emp7->id], collect($byNumFormatted)->pluck('id')->all());
+
+        $byNumWithoutSeparator = $this->acc()->getJson('/api/v1/company/me/employees?empNumber=EMP0007')->assertOk()->json('data');
+        $this->assertSame([$emp7->id], collect($byNumWithoutSeparator)->pluck('id')->all());
 
         // 2. Search by numeric 7 and 0007 via q and empNumber
         $byQNum = $this->acc()->getJson('/api/v1/company/me/employees?q=7')->assertOk()->json('data');
@@ -168,6 +176,95 @@ class T09EmployeeLedgerTest extends TestCase
             ->assertOk()
             ->json('data');
         $this->assertEmpty($scopedHidden);
+    }
+
+    public function test_statement_pages_reconcile_with_full_export_and_roster_balance(): void
+    {
+        $employee = $this->employee($this->branchA, 'EMP-0001', 'موظف اختبار الكشف', 100000);
+        foreach (['EMP-0001', 'EMP0001', '1'] as $number) {
+            $result = $this->actingAs($this->scoped, 'sanctum')
+                ->getJson('/api/v1/company/me/employees?empNumber='.$number)->assertOk();
+            $this->assertSame([$employee->id], array_column($result->json('data'), 'id'));
+        }
+        $this->actingAs($this->scoped, 'sanctum')->getJson('/api/v1/company/me/employees?empNumber=9999')
+            ->assertOk()->assertJsonCount(0, 'data');
+        $this->actingAs($this->scoped, 'sanctum')->getJson('/api/v1/company/me/employees?empNumber=2001')
+            ->assertOk()->assertJsonCount(0, 'data');
+
+        $periodStart = now()->startOfMonth();
+        $month = $periodStart->format('Y-m');
+        $balance = 10000;
+        $this->move($employee, 'credit', $balance, 'bonus', $periodStart->copy()->subDay());
+
+        $expectedByRef = [];
+        for ($index = 1; $index <= 22; $index++) {
+            $credit = $index % 2 === 1;
+            $amount = $credit ? 5000 : 2000;
+            $balance += $credit ? $amount : -$amount;
+            $ref = 'G12-MOVE-'.$index;
+            $expectedByRef[$ref] = [number_format($amount / 100, 2, '.', ''), number_format($balance / 100, 2, '.', '')];
+            EmployeeMovement::create([
+                'employee_id' => $employee->id,
+                'movement_type' => $credit ? 'credit' : 'debit',
+                'amount' => $amount,
+                'category' => $credit ? 'bonus' : 'advance',
+                'description' => $ref,
+                'ref' => $ref,
+                'movement_date' => $periodStart->copy()->addDays($index),
+            ]);
+        }
+
+        $url = "/api/v1/company/me/employees/{$employee->id}/movements?month={$month}&pageSize=20";
+        $page1 = $this->acc()->getJson($url.'&page=1')->assertOk()->json();
+        $page2 = $this->acc()->getJson($url.'&page=2')->assertOk()->json();
+
+        $this->assertSame(2, $page1['meta']['totalPages']);
+        $this->assertSame(22, $page1['meta']['total']);
+        $this->assertSame(2, $page2['meta']['page']);
+        $this->assertSame(10000, $page1['openingBalanceHalalas']);
+        $this->assertSame(55000, $page1['totalCredit']);
+        $this->assertSame(22000, $page1['totalDebit']);
+        $this->assertSame($balance, $page2['closingBalanceHalalas']);
+        $this->assertCount(20, $page1['movements']);
+        $this->assertCount(2, $page2['movements']);
+        $pageRows = array_merge($page1['movements'], $page2['movements']);
+        $this->assertCount(22, array_unique(array_column($pageRows, 'ref')));
+        $expectedByRef = array_reverse($expectedByRef, true);
+
+        $actualByRef = [];
+        foreach ($pageRows as $row) {
+            $actualByRef[$row['ref']] = [
+                number_format($row['amountHalalas'] / 100, 2, '.', ''),
+                number_format($row['runningBalanceHalalas'] / 100, 2, '.', ''),
+            ];
+        }
+        $this->assertSame($expectedByRef, $actualByRef);
+
+        $exportUrl = "/api/v1/company/me/employees/{$employee->id}/statement/export?format=xlsx&month={$month}";
+        $export = $this->acc()->get($exportUrl)->assertOk()
+            ->assertHeader('content-type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        $path = $export->baseResponse->getFile()->getPathname();
+        $workbook = null;
+        try {
+            $workbook = IOFactory::load($path);
+            $rows = $workbook->getActiveSheet()->toArray(null, true, false, false);
+            $this->assertCount(24, $rows, 'One heading, 22 data rows, and one closing-balance row.');
+            $match = [];
+            foreach (array_slice($rows, 1, 22) as $row) {
+                $match[$row[1]] = [(string) $row[5], (string) $row[6]];
+            }
+            $this->assertSame($expectedByRef, $match);
+            $this->assertSame(number_format($balance / 100, 2, '.', ''), (string) $rows[23][6]);
+        } finally {
+            $workbook?->disconnectWorksheets();
+            unlink($path);
+        }
+
+        $roster = $this->acc()->getJson('/api/v1/company/me/employees?empNumber=EMP-0001')->assertOk()->json('data');
+        $this->assertCount(1, $roster);
+        $statement = $this->acc()->getJson("/api/v1/company/me/employees/{$employee->id}/movements?month={$month}")->assertOk()->json();
+        $this->assertSame($statement['balanceHalalas'], $roster[0]['balanceHalalas']);
+        $this->assertSame($balance, $roster[0]['balanceHalalas']);
     }
 
     public function test_role_denial_and_unauthenticated(): void

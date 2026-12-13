@@ -307,7 +307,7 @@ class HeadController extends AsabController
                 'filters' => 'sometimes|array',
             ]);
             // Splits into one batch per (day × module) and posts each.
-            $batches = $this->erp->export($data, $request->user());
+            $batches = $this->erp->export($data, $request->user(), true);
             $first = $batches->first();
 
             return $this->created([
@@ -341,7 +341,7 @@ class HeadController extends AsabController
                 $q->whereDate('batch_date', '<=', $to);
             }
             $perPage = min((int) $request->query('pageSize', 20), 100);
-            $p = $q->orderByDesc('created_at')->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
+            $p = $q->orderByDesc('created_at')->orderByDesc('id')->paginate($perPage, ['*'], 'page', (int) $request->query('page', 1));
 
             return $this->paginated($p, array_map(fn ($b) => $this->erp->present($b), $p->items()));
         });

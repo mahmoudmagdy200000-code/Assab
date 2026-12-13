@@ -44,12 +44,6 @@ class BranchManagerShiftListener implements ShouldQueue
             // Update statistics
             $managerShift->updateStatistics();
 
-            // If all cashier shifts are completed, aggregate sales data
-            if ($managerShift->pending_cashier_shifts === 0 &&
-                $managerShift->completed_cashier_shifts > 0) {
-                $managerShift->aggregateSalesData();
-            }
-
             Log::info('Branch manager shift updated successfully', [
                 'manager_shift_id' => $managerShift->id,
                 'cashier_shift_id' => $cashierShift->id,
