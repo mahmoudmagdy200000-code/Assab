@@ -327,12 +327,18 @@ class UploadController extends AsabController
     {
         $code = trim((string) ($row[0] ?? ''));
         $name = trim((string) ($row[1] ?? ''));
+        if ($name === '') {
+            throw new \InvalidArgumentException('Item name is required');
+        }
         // Whitespace-only Excel cells must not masquerade as data (the mobile
         // resources coalesce nulls, but keep the stored data honest too).
         $category = trim((string) ($row[2] ?? '')) ?: null;
         $subCategory = $hasSubCategory ? (trim((string) ($row[3] ?? '')) ?: null) : null;
         $unit = trim((string) ($row[$hasSubCategory ? 4 : 3] ?? '')) ?: null;
         $priceHalalas = $this->toHalalas($row[$hasSubCategory ? 5 : 4] ?? 0);
+        if ($priceHalalas < 0) {
+            throw new \InvalidArgumentException('Unit price/cost cannot be negative');
+        }
 
         $catalogType = $type === 'raw-materials' ? InventoryCatalogItem::TYPE_RAW_MATERIAL : InventoryCatalogItem::TYPE_SALES_ITEM;
 

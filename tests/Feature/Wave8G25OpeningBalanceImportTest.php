@@ -88,11 +88,13 @@ class Wave8G25OpeningBalanceImportTest extends TestCase
 
     public function test_g25_double_importing_inventory_and_users_with_invalid_row_does_not_double_balances_and_reports_errors(): void
     {
-        // 1. Inventory catalog + branch_item double-import with an invalid row
+        // 1. Inventory catalog + branch_item double-import with invalid rows (blank name + negative cost)
         $rawMaterialsCsv = "\xEF\xBB\xBF"
             ."رمز المادة,اسم المادة,التصنيف,اسم الفئة,وحدة القياس,التكلفة\n"
             ."RM-G25-01,دقيق أبيض,مواد جافة,دقيق,kg,12.50\n"
-            ."RM-G25-02,سكر ناعم,مواد جافة,سكر,kg,8.00\n";
+            ."RM-G25-02,سكر ناعم,مواد جافة,سكر,kg,8.00\n"
+            ."RM-G25-BAD1,,مواد جافة,دقيق,kg,5.00\n"
+            ."RM-G25-BAD2,ملح خاطئ,مواد جافة,ملح,kg,-4.00\n";
 
         $firstUpload = $this->actingAs($this->admin, 'sanctum')
             ->post('/api/v1/admin/brands/'.$this->brand->id.'/upload/raw-materials', [
@@ -102,6 +104,7 @@ class Wave8G25OpeningBalanceImportTest extends TestCase
             ->json();
 
         $this->assertSame(2, (int) $firstUpload['rowsImported']);
+        $this->assertCount(2, $firstUpload['errors'] ?? []);
 
         // Re-import the exact same inventory catalog CSV (double-import)
         $secondUpload = $this->actingAs($this->admin, 'sanctum')
@@ -112,9 +115,12 @@ class Wave8G25OpeningBalanceImportTest extends TestCase
             ->json();
 
         $this->assertSame(2, (int) $secondUpload['rowsImported']);
+        $this->assertCount(2, $secondUpload['errors'] ?? []);
 
-        // Single catalog row per item + single branch_item per item (no doubling)
+        // Single catalog row per valid item + zero corrupt rows persisted (no doubling)
         $this->assertSame(2, InventoryCatalogItem::where('brand_id', $this->brand->id)->count());
+        $this->assertSame(0, InventoryCatalogItem::where('brand_id', $this->brand->id)->where('name', '')->count());
+        $this->assertSame(0, InventoryCatalogItem::where('brand_id', $this->brand->id)->where('unit_price', '<', 0)->count());
         $this->assertSame(2, BranchItem::where('branch_id', $this->branch->id)->count());
 
         // 2. Users import with an invalid row aborts atomically (422) and reports explicit row error
