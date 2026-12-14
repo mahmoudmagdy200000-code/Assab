@@ -7,6 +7,7 @@ namespace Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\ApprovalStep;
 use Modules\Admin\Models\AsabBrand;
@@ -21,20 +22,18 @@ use Modules\Admin\Models\Employee;
 use Modules\Admin\Models\ErpBatch;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\EmployeeLedgerService;
-use Modules\Admin\Services\ExpenseBridgeService;
 use Modules\Admin\Services\ExportService;
 use Modules\Admin\Services\IdentityMapService;
 use Modules\Branch\Models\Branch;
+use Modules\BranchManagers\Models\BranchManager;
+use Modules\BrandOwner\Models\BrandOwner;
+use Modules\Cashier\Models\Cashier;
+use Modules\Custody\Services\CustodyBalanceService;
+use Modules\Expense\Models\Category;
+use Modules\Expense\Models\Supplier;
 use Modules\FixedAssets\Models\AssetType;
 use Modules\FixedAssets\Models\AssetZone;
-use Modules\BranchManagers\Models\BranchManager;
-use Modules\Cashier\Models\Cashier;
-use Modules\Custody\Models\CustodyTransaction;
-use Modules\Custody\Services\CustodyBalanceService;
-use Modules\Expense\Enums\ExpenseApprovalStage;
-use Modules\Expense\Models\Category;
-use Modules\Expense\Models\Expense;
-use Modules\Expense\Models\Supplier;
+use Modules\Purchase\Enums\OrderStatus;
 use Modules\Purchase\Models\BranchInventory;
 use Modules\Purchase\Models\BranchItem;
 use Modules\Purchase\Models\Item;
@@ -83,9 +82,16 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
 
     private Cashier $cashierA;
 
+    private BrandOwner $brandOwner;
+
+    private AsabUser $procurementUser;
+
     protected function setUp(): void
     {
         parent::setUp();
+        Storage::fake('public');
+        Storage::fake('local');
+        DB::statement('PRAGMA defer_foreign_keys = ON');
 
         $this->company = AsabCompany::create([
             'name' => 'Wave 8 Six Cycles Co',
@@ -109,9 +115,10 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
             'asab_company_id' => $this->company->id,
         ]);
 
-        $this->accountant = $this->makeUser('w8-acc', 'accountant', 'all');
+        $this->accountant = $this->makeUser('w8-acc', 'accountant', 'all', [$this->branchA->id, $this->branchB->id]);
         $this->head = $this->makeUser('w8-head', 'head', 'all');
         $this->branchUser = $this->makeUser('w8-branch', 'branch', 'branch', [$this->branchA->id]);
+        $this->procurementUser = $this->makeUser('w8-proc', 'procurement', 'all');
 
         $this->managerA = BranchManager::factory()->create([
             'branch_id' => $this->branchA->id,
@@ -132,6 +139,28 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
             'branch_id' => $this->branchA->id,
             'created_by' => $this->managerA->id,
         ]);
+        $this->brandOwner = BrandOwner::create([
+            'name' => 'W8 Brand Owner',
+            'email' => 'w8-owner-'.Str::uuid().'@erp.test',
+            'phone' => '0500000888',
+            'password' => 'synthetic-test-password',
+            'is_active' => true,
+            'is_first_login' => false,
+            'status' => 'active',
+        ]);
+        $ownerAsabUser = $this->makeUser('w8-owner', 'brand-owner', 'brand');
+        $ownerRole = AsabUserRole::where('user_id', $ownerAsabUser->id)->firstOrFail();
+        $ownerRole->forceFill(['brand_ids' => [$this->brand->id]])->save();
+        app(IdentityMapService::class)->link(
+            AsabIdentityMap::ENTITY_BRAND_OWNER,
+            'asab_user',
+            (string) $ownerAsabUser->id,
+            'brand_owner',
+            (string) $this->brandOwner->id,
+            $this->company->id,
+            'email',
+            $this->brandOwner->email,
+        );
     }
 
     public function test_xt41_six_operational_cycles_end_to_end_through_source_workflows_and_xlsx_reconciliation(): void
@@ -139,19 +168,32 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         // ── Cycle 1: Shifts / Sales / Handover / Variance ───────────────────────
         $shiftTemplate = Shift::factory()->create([
             'branch_id' => $this->branchA->id,
-            'start_time' => '08:00:00',
-            'end_time' => '16:00:00',
+            'start_time' => '00:00:00',
+            'end_time' => '23:59:59',
             'is_active' => true,
         ]);
         $cashierShift = CashierShift::create([
             'shift_id' => $shiftTemplate->id,
             'cashier_id' => $this->cashierA->id,
-            'shift_date' => '2026-12-14',
-            'status' => ShiftStatus::IN_PROGRESS,
-            'actual_start_time' => now()->subHours(8),
+            'shift_date' => now()->toDateString(),
+            'status' => ShiftStatus::NOT_STARTED,
             'opening_balance' => '0.00',
         ]);
-        $this->assertSame(ShiftStatus::IN_PROGRESS, $cashierShift->status);
+
+        // Start & close shift via real Shift workflow endpoints
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/v1/branch-manager/shifts/start-by-manager/'.$cashierShift->id)
+            ->assertOk();
+        $this->assertSame(ShiftStatus::IN_PROGRESS, $cashierShift->fresh()->status);
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/v1/branch-manager/shifts/'.$cashierShift->id.'/end', [
+                'total_sales' => '115.00',
+                'cash_collected' => '115.00',
+                'counted_cash' => '115.00',
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertOk();
+        $this->assertSame(ShiftStatus::COMPLETED, $cashierShift->fresh()->status);
 
         // Submit branch sales via actual branch upload endpoint
         $salesRes = $this->actingAs($this->branchUser, 'sanctum')
@@ -168,17 +210,30 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         $this->assertSame(Operation::STATUS_PENDING, $salesOp->status);
 
         // ── Cycle 2: Cash Custody / Replenishment / Expenses ────────────────────
-        $custodyCredit = CustodyTransaction::create([
-            'branch_manager_id' => $this->managerA->id,
-            'branch_id' => $this->branchA->id,
-            'type' => 'Cash Transfer',
-            'is_cash_in' => true,
-            'amount' => 500.00,
-            'description' => 'W8 Custody funding',
-            'reference_number' => 'W8-CUST-FUND-01',
-            'transaction_date' => '2026-12-14',
-        ]);
-        $this->assertNotNull($custodyCredit->id);
+        $fundReqRes = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/custody/request-cashin', [
+                'requestedAmount' => 500,
+                'purpose' => 'W8 Custody funding',
+                'preferredReceiptMethod' => 'bank_transfer',
+            ]);
+        $this->assertSame(201, $fundReqRes->getStatusCode(), (string) $fundReqRes->getContent());
+        $fundReqId = (string) $fundReqRes->json('data.requestId');
+
+        $this->actingAs($this->brandOwner, 'sanctum')
+            ->postJson("/api/custody/requests/{$fundReqId}/approve")
+            ->assertOk();
+
+        $this->actingAs($this->accountant, 'sanctum')
+            ->post('/api/custody/requests/'.$fundReqId.'/execute', [
+                'transferReference' => 'W8-CUST-FUND-01',
+                'proof' => UploadedFile::fake()->create('w8_custody_proof.pdf', 20, 'application/pdf'),
+            ], ['Accept' => 'application/json'])
+            ->assertOk();
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/custody/requests/{$fundReqId}/confirm-receipt")
+            ->assertOk();
+
         $beforeCustody = app(CustodyBalanceService::class)->getCustodyBalance($this->managerA->id, $this->branchA->id);
         $this->assertEquals(500.00, $beforeCustody);
 
@@ -194,30 +249,32 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
             'status' => 'active',
         ])->forceFill(['legacy_supplier_id' => $legacySupplier->id])->save();
 
-        $expenseCategory = Category::create([
+        Category::create([
             'branch_manager_id' => $this->managerA->id,
             'name' => 'W8 Ops Expense',
         ]);
 
-        $expense = Expense::create([
-            'branch_manager_id' => $this->managerA->id,
-            'expense_type' => 'quick_cash',
-            'status' => 'approved',
-            'approval_stage' => ExpenseApprovalStage::BRAND_OWNER_APPROVED,
-            'decided_by_name' => 'W8 Brand Owner',
-            'decided_by_role' => 'brand_owner',
-            'decided_at' => now(),
-            'total_amount' => 75.00,
-            'net_amount' => 75.00,
-            'vat_amount' => 0.00,
-            'payment_method' => 'custody',
-            'supplier_id' => $legacySupplier->id,
-            'approved_by' => $this->head->id,
-            'approved_at' => now(),
-        ]);
-        $expenseOp = app(ExpenseBridgeService::class)->sync($expense);
-        $this->assertNotNull($expenseOp);
-        $expenseOp = $expenseOp->fresh();
+        // Create & approve expense through real Quick Cash + Brand Owner Approval endpoints
+        $expenseRes = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/branch-manager/expenses/quick-cash', [
+                'expense_date' => '2026-12-14',
+                'expense_name' => 'W8 Ops Expense',
+                'total_amount' => 75.00,
+                'payment_method' => 'custody',
+                'supplier_id' => $legacySupplier->id,
+                'is_draft' => false,
+                'items' => [['title' => 'W8 Ops Item', 'amount' => 75.00]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertSuccessful();
+        $expenseId = (string) $expenseRes->json('data.id');
+
+        $approveExpRes = $this->actingAs($this->brandOwner, 'sanctum')
+            ->postJson("/api/brand-owner/expenses/{$expenseId}/approve");
+        $this->assertSame(200, $approveExpRes->getStatusCode(), (string) $approveExpRes->getContent());
+
+        $expenseOp = Operation::where('source_module', 'expense')
+            ->where('source_id', $expenseId)
+            ->firstOrFail();
         $expenseOp->update(['operation_date' => '2026-12-14 12:00:00']);
         $this->assertSame(7500, (int) $expenseOp->amount);
         $this->assertSame(Operation::STATUS_FINAL, $expenseOp->status);
@@ -259,67 +316,93 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         $this->assertSame(0, (int) $empStatement['closingBalanceHalalas']);
 
         // ── Cycle 4: Purchases (normal/direct/returns) + receiving ──────────────
-        $flour = Item::create(['name' => 'W8 Flour', 'code' => 'W8-FLR', 'unit_of_measurement' => 'kg']);
-        BranchItem::create(['branch_id' => $this->branchA->id, 'item_id' => $flour->id, 'quantity' => 50, 'unit_price' => 20]);
+        $purchaseSupplier = Supplier::forceCreate([
+            'name' => 'W8 Purchase Supplier',
+            'email' => 'w8-pur-sup@erp.test',
+            'is_active' => true,
+        ]);
+        AsabSupplier::create([
+            'company_id' => $this->company->id,
+            'brand_id' => $this->brand->id,
+            'name' => $purchaseSupplier->name,
+            'status' => 'active',
+        ])->forceFill(['legacy_supplier_id' => $purchaseSupplier->id])->save();
+
+        $flour = Item::create(['name' => 'W8 Flour', 'code' => 'W8-FLR', 'unit_of_measurement' => 'kg', 'is_active' => true]);
+        BranchItem::create(['branch_id' => $this->branchA->id, 'item_id' => $flour->id, 'quantity' => 50, 'price' => 20, 'unit_price' => 20]);
         BranchInventory::create(['branch_id' => $this->branchA->id, 'item_id' => $flour->id, 'available_quantity' => 50]);
 
-        $po = PurchaseOrder::create([
-            'order_number' => 'W8-PO-01',
-            'order_type' => 'direct_supplier',
-            'status' => 'closed',
-            'branch_id' => $this->branchA->id,
-            'requested_by' => $this->head->id,
-            'sourceable_type' => 'w8_cycle4',
-            'sourceable_id' => (string) Str::uuid(),
-            'subtotal' => 60,
-            'tax_amount' => 0,
-            'total_amount' => 60,
-        ]);
-        PurchaseOrderItem::create([
-            'purchase_order_id' => $po->id,
-            'item_id' => $flour->id,
-            'item_name' => 'W8 Flour',
-            'quantity_ordered' => 3,
-            'unit_of_measurement' => 'kg',
-            'unit_price' => 20,
-            'total_price' => 60,
-        ]);
+        // Create PO -> supplier confirms -> branch receives via real Purchase & Receiving endpoints
+        $poRes = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/v1/purchase/orders', [
+                'is_draft' => false,
+                'direct_supplier' => [[
+                    'supplier_id' => $purchaseSupplier->id,
+                    'quality_level' => 'standard',
+                    'notification_channels' => ['email'],
+                    'items' => [[
+                        'item_id' => $flour->id,
+                        'quantity' => 3,
+                    ]],
+                ]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+        $po = PurchaseOrder::findOrFail((string) $poRes->json('data.0.id'));
+        $poItem = PurchaseOrderItem::where('purchase_order_id', $po->id)->firstOrFail();
 
-        $purchaseOp = Operation::create([
-            'public_id' => 'W8-PO-OP-01',
-            'company_id' => $this->company->id,
-            'branch_id' => $this->branchA->id,
-            'module_key' => 'purchases',
-            'source_module' => 'purchase_order',
-            'source_id' => $po->id,
-            'amount' => 6000,
-            'match' => 'exact',
-            'status' => Operation::STATUS_PENDING,
-            'erp_posted' => false,
-            'operation_date' => '2026-12-14 12:00:00',
-            'payload' => ['items' => [['sku' => 'W8-FLR', 'name' => 'W8 Flour', 'qty' => 3, 'unitCostHalalas' => 2000]]],
-        ]);
+        $this->actingAs($this->procurementUser, 'sanctum')
+            ->postJson("/api/v1/company/me/procurement/purchase-orders/{$po->id}/manual-supplier-response", [
+                'decision' => 'accepted',
+                'source' => 'phone',
+                'respondedAt' => '2026-12-14T08:00:00Z',
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertOk();
 
-        $ret = ReturnOrder::create([
-            'return_number' => 'W8-RET-01',
-            'purchase_order_id' => $po->id,
-            'branch_id' => $this->branchA->id,
-            'created_by' => $this->head->id,
-            'return_date' => '2026-12-13',
-            'status' => 'closed',
-            'required_action' => 'credit_future_order',
-            'total_return_amount' => 20,
-        ]);
-        $retItem = ReturnOrderItem::create([
-            'return_order_id' => $ret->id,
-            'item_id' => $flour->id,
-            'item_name' => 'W8 Flour',
-            'return_quantity' => 1,
-            'unit_of_measurement' => 'kg',
-            'quality_reason' => 'normal',
-            'unit_price' => 20,
-            'return_amount' => 20,
-        ]);
+        $receiptRes = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$po->id}/start", [
+                'items' => [[
+                    'item_id' => $poItem->id,
+                    'quantity_received' => 3,
+                    'quality' => 'normal',
+                ]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+        $receiptId = (string) ($receiptRes->json('data.id') ?? $receiptRes->json('data.receipt_id'));
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/{$receiptId}/invoice", [
+                'invoice_number' => 'W8-PUR-INV-01',
+                'invoice_date' => '2026-12-14',
+                'invoice_lines' => [[
+                    'purchase_order_item_id' => $poItem->id,
+                    'unit_price' => (string) $poItem->unit_price,
+                ]],
+                'tax_rate' => 0,
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+
+        $purchaseOp = Operation::where('source_module', 'purchase')
+            ->where('source_id', $po->id)
+            ->firstOrFail();
+        $purchaseOp->update(['operation_date' => '2026-12-14 12:00:00']);
+
+        // Close received PO and create ReturnOrder via real return endpoint
+        $po->refresh()->update(['status' => OrderStatus::CLOSED]);
+
+        $retRes = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson('/api/v1/purchase/returns', [
+                'purchase_order_id' => $po->id,
+                'required_action' => 'credit_future_order',
+                'items' => [[
+                    'purchase_order_item_id' => $poItem->id,
+                    'return_quantity' => 1,
+                    'quality_reason' => 'normal',
+                ]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+        $ret = ReturnOrder::findOrFail((string) $retRes->json('data.id'));
+        $retItem = ReturnOrderItem::where('return_order_id', $ret->id)->firstOrFail();
+
         app(DirectPurchaseReturnService::class)->queueForErp($ret, $this->head, [
             'total_halalas' => 2000,
             'document_type' => 'credit_note',
@@ -330,33 +413,37 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         $creditOp = Operation::where('source_module', 'purchase_return')->where('source_id', $ret->id)->firstOrFail();
 
         // ── Cycle 5: Inventory (stock count / waste) ────────────────────────────
-        $inventoryOp = Operation::create([
-            'public_id' => 'W8-INV-OP-01',
-            'company_id' => $this->company->id,
-            'branch_id' => $this->branchA->id,
-            'module_key' => 'inventory',
-            'source_id' => 'W8-INV-SRC-01',
-            'amount' => 0,
-            'match' => 'exact',
-            'status' => Operation::STATUS_PENDING,
-            'erp_posted' => false,
-            'operation_date' => '2026-12-14 12:00:00',
-            'payload' => ['items' => [['sku' => 'W8-FLR', 'name' => 'W8 Flour', 'category' => 'stock', 'unit' => 'kg', 'expectedQty' => 50, 'actualQty' => 49, 'unitPriceHalalas' => 2000]]],
-        ]);
+        $invRes = $this->actingAs($this->branchUser, 'sanctum')
+            ->postJson('/api/v1/branch/upload/inventory', [
+                'date' => '2026-12-14',
+                'items' => [[
+                    'itemId' => (string) $flour->id,
+                    'name' => 'W8 Flour',
+                    'unit' => 'kg',
+                    'expectedQty' => 50,
+                    'actualQty' => 49,
+                    'unitPriceHalalas' => 2000,
+                ]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+        $inventoryOp = Operation::findOrFail((string) $invRes->json('id'));
+        $inventoryOp->update(['operation_date' => '2026-12-14 12:00:00']);
 
-        $wasteOp = Operation::create([
-            'public_id' => 'W8-WASTE-OP-01',
-            'company_id' => $this->company->id,
-            'branch_id' => $this->branchA->id,
-            'module_key' => 'waste',
-            'source_id' => 'W8-WASTE-SRC-01',
-            'amount' => 2000,
-            'match' => 'exact',
-            'status' => Operation::STATUS_PENDING,
-            'erp_posted' => false,
-            'operation_date' => '2026-12-14 12:00:00',
-            'payload' => ['products' => [['sku' => 'W8-FLR', 'name' => 'W8 Flour', 'classification' => 'expired', 'qty' => 1, 'value' => 2000, 'responsibility' => 'branch']]],
-        ]);
+        $wasteRes = $this->actingAs($this->branchUser, 'sanctum')
+            ->postJson('/api/v1/branch/upload/waste', [
+                'date' => '2026-12-14',
+                'products' => [[
+                    'itemId' => (string) $flour->id,
+                    'name' => 'W8 Flour',
+                    'classification' => 'expired',
+                    'qty' => 1,
+                    'value' => 2000,
+                    'responsibility' => 'branch',
+                ]],
+            ], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertCreated();
+        $wasteOp = Operation::findOrFail((string) $wasteRes->json('id'));
+        $wasteOp->update(['operation_date' => '2026-12-14 12:00:00']);
 
         // ── Cycle 6: Fixed Assets (receive + custody transfer) ──────────────────
         $assetCsv = "\xEF\xBB\xBF"
@@ -418,9 +505,9 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         // ── Accountant -> Head Approvals for all pending operations ─────────────
         $pendingOps = [$salesOp, $purchaseOp, $inventoryOp, $wasteOp];
         foreach ($pendingOps as $op) {
-            $this->actingAs($this->accountant, 'sanctum')
-                ->postJson('/api/v1/company/me/operations/'.$op->id.'/approve')
-                ->assertOk();
+            $appRes = $this->actingAs($this->accountant, 'sanctum')
+                ->postJson('/api/v1/company/me/operations/'.$op->id.'/approve');
+            $this->assertSame(200, $appRes->getStatusCode(), $op->module_key.': '.(string) $appRes->getContent());
             $this->assertSame(Operation::STATUS_APPROVED, $op->fresh()->status);
 
             $this->actingAs($this->head, 'sanctum')
@@ -460,8 +547,8 @@ class Wave8SixCyclesAcceptanceTest extends TestCase
         $this->assertNotNull($creditRow);
         $this->assertSame('MATCH', $creditRow[19]);
         $this->assertSame('-2000', (string) $creditRow[18]);
-        $this->assertSame('W8-INV-SRC-01', (string) $inventoryRows[1][12]);
-        $this->assertSame('W8-WASTE-SRC-01', (string) $wasteRows[1][8]);
+        $this->assertSame($inventoryOp->public_id, (string) $inventoryRows[1][11]);
+        $this->assertSame($wasteOp->public_id, (string) $wasteRows[1][0]);
     }
 
     /** @return array<int, array<int, mixed>> */

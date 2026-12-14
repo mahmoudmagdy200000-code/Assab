@@ -7,18 +7,22 @@ namespace Tests\Feature;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
+use Modules\Admin\Models\AsabIdentityMap;
 use Modules\Admin\Models\AsabUser;
 use Modules\Admin\Models\AsabUserRole;
-use Modules\Admin\Models\CashCustody;
-use Modules\Admin\Models\CashTransaction;
 use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\InventoryCatalogItem;
-use Modules\Admin\Services\CustodyService;
+use Modules\Admin\Services\IdentityMapService;
 use Modules\Branch\Models\Branch;
-use Modules\Purchase\Models\BranchInventory;
+use Modules\BranchManagers\Models\BranchManager;
+use Modules\BrandOwner\Models\BrandOwner;
+use Modules\Custody\Models\CustodyTransaction;
+use Modules\Custody\Services\CustodyBalanceService;
+use Modules\Inventory\Models\InventoryMonthlyCost;
 use Modules\Purchase\Models\BranchItem;
 use Modules\Purchase\Models\Item;
 use Tests\TestCase;
@@ -46,6 +50,9 @@ class Wave8G25OpeningBalanceImportTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        Storage::fake('public');
+        Storage::fake('local');
+        DB::statement('PRAGMA defer_foreign_keys = ON');
 
         $this->company = AsabCompany::create([
             'name' => 'Wave 8 G25 Co',
@@ -158,95 +165,154 @@ class Wave8G25OpeningBalanceImportTest extends TestCase
     {
         $flour = Item::create(['name' => 'G25 Flour', 'code' => 'G25-FLR', 'unit_of_measurement' => 'kg']);
 
-        // Simulate two-pass opening balance import for cash custody + inventory stock with 1 invalid row
-        $cashImportRows = [
-            ['key' => 'OPENING-CASH-'.$this->branch->id, 'branch_id' => $this->branch->id, 'amount_halalas' => 500000],
-            ['key' => 'OPENING-CASH-INVALID', 'branch_id' => $this->branch->id, 'amount_halalas' => -1000],
+        $accountant = AsabUser::create([
+            'company_id' => $this->company->id,
+            'name' => 'G25 Accountant',
+            'email' => 'g25-acc@erp.test',
+            'password' => 'synthetic-test-password',
+            'status' => 'active',
+        ]);
+        AsabUserRole::create([
+            'user_id' => $accountant->id,
+            'role_key' => 'accountant',
+            'scope' => 'branch',
+            'branch_ids' => [$this->branch->id],
+        ]);
+        CompanyUser::create([
+            'company_id' => $this->company->id,
+            'user_id' => $accountant->id,
+            'role_key' => 'accountant',
+            'status' => 'active',
+        ]);
+
+        $manager = BranchManager::factory()->create([
+            'branch_id' => $this->branch->id,
+            'is_active' => true,
+            'status' => 'active',
+        ]);
+
+        $brandOwner = BrandOwner::create([
+            'name' => 'G25 Brand Owner',
+            'email' => 'g25-owner@erp.test',
+            'phone' => '0500000777',
+            'password' => 'synthetic-test-password',
+            'is_active' => true,
+            'is_first_login' => false,
+            'status' => 'active',
+        ]);
+        $ownerUser = AsabUser::create([
+            'company_id' => $this->company->id,
+            'name' => $brandOwner->name,
+            'email' => $brandOwner->email,
+            'password' => 'synthetic-test-password',
+            'status' => 'active',
+        ]);
+        $ownerRole = AsabUserRole::create([
+            'user_id' => $ownerUser->id,
+            'role_key' => 'brand-owner',
+            'scope' => 'brand',
+            'branch_ids' => [],
+        ]);
+        $ownerRole->forceFill(['brand_ids' => [$this->brand->id]])->save();
+        CompanyUser::create([
+            'company_id' => $this->company->id,
+            'user_id' => $ownerUser->id,
+            'role_key' => 'brand-owner',
+            'status' => 'active',
+        ]);
+        app(IdentityMapService::class)->link(
+            AsabIdentityMap::ENTITY_BRAND_OWNER,
+            'asab_user',
+            (string) $ownerUser->id,
+            'brand_owner',
+            (string) $brandOwner->id,
+            $this->company->id,
+            'email',
+            $brandOwner->email,
+        );
+
+        // 1. Cash custody opening balance: invalid negative amount is rejected (422)
+        $this->actingAs($manager, 'sanctum')
+            ->postJson('/api/custody/request-cashin', [
+                'requestedAmount' => -1000,
+                'purpose' => 'Invalid opening cash balance',
+                'preferredReceiptMethod' => 'bank_transfer',
+            ])
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['requestedAmount']);
+
+        // Valid cash custody opening funding through the real request -> approve -> execute -> confirm-receipt flow
+        $cashReqRes = $this->actingAs($manager, 'sanctum')
+            ->postJson('/api/custody/request-cashin', [
+                'requestedAmount' => 5000,
+                'purpose' => 'Opening cash balance',
+                'preferredReceiptMethod' => 'bank_transfer',
+            ])
+            ->assertCreated();
+        $cashReqId = (string) $cashReqRes->json('data.requestId');
+
+        $this->actingAs($brandOwner, 'sanctum')
+            ->postJson("/api/custody/requests/{$cashReqId}/approve")
+            ->assertOk();
+
+        $this->actingAs($accountant, 'sanctum')
+            ->post('/api/custody/requests/'.$cashReqId.'/execute', [
+                'transferReference' => 'OPENING-CASH-'.$this->branch->id,
+                'proof' => UploadedFile::fake()->create('g25_opening_proof.pdf', 20, 'application/pdf'),
+            ], ['Accept' => 'application/json'])
+            ->assertOk();
+
+        $this->actingAs($manager, 'sanctum')
+            ->postJson("/api/custody/requests/{$cashReqId}/confirm-receipt")
+            ->assertOk();
+
+        // Re-confirming receipt (double-import / replay) fails closed without doubling the balance
+        $this->actingAs($manager, 'sanctum')
+            ->postJson("/api/custody/requests/{$cashReqId}/confirm-receipt")
+            ->assertStatus(422);
+
+        $this->assertEquals(5000.0, app(CustodyBalanceService::class)->getCustodyBalance($manager->id, $this->branch->id));
+        $this->assertSame(1, CustodyTransaction::where('branch_id', $this->branch->id)->count());
+
+        // 2. Inventory opening balance: invalid negative openingQty is rejected (422)
+        $invInvalidRes = $this->actingAs($accountant, 'sanctum')
+            ->postJson('/api/v1/accountant/inventory/monthly-costs/recalculate', [
+                'branchId' => $this->branch->id,
+                'itemId' => $flour->id,
+                'yearMonth' => '2026-12',
+                'openingQty' => -5.0,
+                'openingValueHalalas' => 25000,
+            ])
+            ->assertStatus(422)
+            ->json();
+        $this->assertArrayHasKey('openingQty', $invInvalidRes['error']['details'] ?? []);
+
+        // Valid inventory opening balance imported twice via the real monthly-costs/recalculate endpoint
+        $invPayload = [
+            'branchId' => $this->branch->id,
+            'itemId' => $flour->id,
+            'yearMonth' => '2026-12',
+            'openingQty' => 25.0,
+            'openingValueHalalas' => 25000,
         ];
-        $invImportRows = [
-            ['branch_id' => $this->branch->id, 'item_id' => $flour->id, 'opening_qty' => 25.0],
-            ['branch_id' => $this->branch->id, 'item_id' => $flour->id, 'opening_qty' => -5.0],
-        ];
 
-        $runImport = function () use ($cashImportRows, $invImportRows): array {
-            $errors = [];
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson('/api/v1/accountant/inventory/monthly-costs/recalculate', $invPayload)
+            ->assertOk();
 
-            DB::transaction(function () use ($cashImportRows, $invImportRows, &$errors) {
-                foreach ($cashImportRows as $idx => $row) {
-                    if ($row['amount_halalas'] <= 0) {
-                        $errors[] = ['type' => 'cash', 'row' => $idx + 1, 'message' => 'Opening cash amount must be positive'];
-                        continue;
-                    }
+        $this->actingAs($accountant, 'sanctum')
+            ->postJson('/api/v1/accountant/inventory/monthly-costs/recalculate', $invPayload)
+            ->assertOk();
 
-                    $custody = CashCustody::firstOrCreate(
-                        ['company_id' => $this->company->id, 'branch_id' => $row['branch_id']],
-                        [
-                            'custodian_id' => $this->admin->id,
-                            'custodian_name' => $this->admin->name,
-                            'amount' => 0,
-                            'used' => 0,
-                            'status' => 'normal',
-                        ],
-                    );
+        $monthlyCosts = InventoryMonthlyCost::where('company_id', $this->company->id)
+            ->where('branch_id', $this->branch->id)
+            ->where('item_id', $flour->id)
+            ->where('year_month', '2026-12')
+            ->get();
 
-                    // Idempotent opening transaction keyed by source
-                    $existingTxn = CashTransaction::where('custody_id', $custody->id)
-                        ->where('source', $row['key'])
-                        ->first();
-
-                    if (! $existingTxn) {
-                        CashTransaction::create([
-                            'custody_id' => $custody->id,
-                            'txn_type' => 'credit',
-                            'amount' => $row['amount_halalas'],
-                            'description' => 'Opening cash balance',
-                            'source' => $row['key'],
-                            'status' => 'approved',
-                            'txn_date' => '2026-12-01 00:00:00',
-                        ]);
-                        $custody->update(['amount' => (int) $custody->amount + $row['amount_halalas']]);
-                    }
-                }
-
-                foreach ($invImportRows as $idx => $row) {
-                    if ($row['opening_qty'] < 0) {
-                        $errors[] = ['type' => 'inventory', 'row' => $idx + 1, 'message' => 'Opening quantity cannot be negative'];
-                        continue;
-                    }
-
-                    BranchItem::firstOrCreate(
-                        ['branch_id' => $row['branch_id'], 'item_id' => $row['item_id']],
-                        ['quantity' => $row['opening_qty'], 'unit_price' => 10]
-                    );
-                    BranchInventory::firstOrCreate(
-                        ['branch_id' => $row['branch_id'], 'item_id' => $row['item_id']],
-                        ['available_quantity' => $row['opening_qty']]
-                    );
-                }
-            });
-
-            return $errors;
-        };
-
-        $firstErrors = $runImport();
-        $secondErrors = $runImport();
-
-        // Explicit errors reported on both runs
-        $this->assertCount(2, $firstErrors);
-        $this->assertCount(2, $secondErrors);
-        $this->assertSame('cash', $firstErrors[0]['type']);
-        $this->assertSame('inventory', $firstErrors[1]['type']);
-
-        // Single opening balance per item, no doubling on second import
-        $custody = CashCustody::where('branch_id', $this->branch->id)->firstOrFail();
-        $this->assertSame(500000, (int) $custody->amount);
-        $this->assertSame(1, CashTransaction::where('custody_id', $custody->id)->count());
-
-        $ledger = app(CustodyService::class)->ledger($custody, '2026-12');
-        $this->assertSame(500000, (int) $custody->amount);
-        $this->assertSame(500000, (int) $ledger['custody']['closingBalanceHalalas']);
-
-        $this->assertSame(1, BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $flour->id)->count());
-        $this->assertEquals(25.0, (float) BranchInventory::where('branch_id', $this->branch->id)->where('item_id', $flour->id)->value('available_quantity'));
+        $this->assertCount(1, $monthlyCosts);
+        $this->assertEquals(25.0, (float) $monthlyCosts->first()->opening_qty);
+        $this->assertSame(25000, (int) $monthlyCosts->first()->opening_value_halalas);
+        $this->assertSame(1000, (int) $monthlyCosts->first()->unit_cost_halalas);
     }
 }

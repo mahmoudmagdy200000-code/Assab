@@ -199,6 +199,114 @@ class Wave8Xt36BranchFilterReplayTest extends TestCase
         $this->assertSame(2, ApprovalStep::where('stage_id', 'erp')->count());
     }
 
+    public function test_xt36_in_flight_concurrent_replay_with_branch_filter_fails_closed_with_409_and_creates_single_batch(): void
+    {
+        $day = '2026-12-14 12:00:00';
+        $opA1 = $this->makePendingOp($this->branchA, 'waste', 10000, $day, 'XT36-INF-A1');
+        $opA2 = $this->makePendingOp($this->branchA, 'waste', 15000, $day, 'XT36-INF-A2');
+        $opB1 = $this->makePendingOp($this->branchB, 'waste', 20000, $day, 'XT36-INF-B1');
+
+        foreach ([$opA1, $opA2, $opB1] as $op) {
+            $this->actingAs($this->accountant, 'sanctum')
+                ->postJson('/api/v1/company/me/operations/'.$op->id.'/approve')
+                ->assertOk();
+
+            $this->actingAs($this->headA, 'sanctum')
+                ->postJson('/api/v1/company/me/operations/'.$op->id.'/final-approve', [], [
+                    'Idempotency-Key' => 'xt36-inf-final-'.$op->id,
+                ])
+                ->assertOk();
+        }
+
+        // Branch-filtered preview returns only Branch A's operations
+        $previewA = $this->actingAs($this->headA, 'sanctum')
+            ->getJson('/api/v1/company/me/erp/preview?moduleKey=waste&branchId='.$this->branchA->id)
+            ->assertOk()
+            ->json();
+
+        $this->assertEqualsCanonicalizing([$opA1->id, $opA2->id], collect($previewA['data'])->pluck('id')->all());
+
+        // Simulate an in-flight POST /api/v1/erp/batches holding the idempotency reservation
+        // while a concurrent duplicate replay arrives with the exact same Idempotency-Key.
+        $allIds = [$opA1->id, $opA2->id, $opB1->id];
+        $concurrentKey = 'xt36-inflight-key-'.Str::uuid();
+
+        $inFlightDuplicateStatus = null;
+        $inFlightDuplicateCode = null;
+        $inFlightRetryAfter = null;
+        $reentered = false;
+
+        $realService = app(ErpBatchService::class);
+        $probeService = new class(
+            app(\Modules\Admin\Services\RealtimeBroadcaster::class),
+            function () use (
+                $allIds,
+                $concurrentKey,
+                &$inFlightDuplicateStatus,
+                &$inFlightDuplicateCode,
+                &$inFlightRetryAfter,
+                &$reentered,
+            ): void {
+                if ($reentered) {
+                    return;
+                }
+                $reentered = true;
+
+                // While the primary request is in-flight (reservation status = 'processing'),
+                // a concurrent duplicate replay with the same Idempotency-Key must fail closed with 409.
+                $dupRes = $this->actingAs($this->headA, 'sanctum')
+                    ->postJson('/api/v1/erp/batches', ['operationIds' => $allIds], ['Idempotency-Key' => $concurrentKey]);
+
+                $inFlightDuplicateStatus = $dupRes->getStatusCode();
+                $inFlightDuplicateCode = $dupRes->json('error.code');
+                $inFlightRetryAfter = $dupRes->headers->get('Retry-After');
+            },
+        ) extends ErpBatchService {
+            private \Closure $onExport;
+
+            public function __construct(
+                \Modules\Admin\Services\RealtimeBroadcaster $rt,
+                \Closure $onExport,
+            ) {
+                parent::__construct($rt);
+                $this->onExport = $onExport;
+            }
+
+            public function export(array $input, AsabUser $actor, bool $requireExactBatchMembership = false): \Illuminate\Support\Collection
+            {
+                ($this->onExport)();
+
+                return parent::export($input, $actor, $requireExactBatchMembership);
+            }
+        };
+        app()->instance(ErpBatchService::class, $probeService);
+
+        try {
+            $primaryBody = $this->actingAs($this->headA, 'sanctum')
+                ->postJson('/api/v1/erp/batches', ['operationIds' => $allIds], ['Idempotency-Key' => $concurrentKey])
+                ->assertCreated()
+                ->json();
+        } finally {
+            app()->instance(ErpBatchService::class, $realService);
+        }
+
+        $this->assertSame(409, $inFlightDuplicateStatus);
+        $this->assertSame('IDEMPOTENCY_IN_PROGRESS', $inFlightDuplicateCode);
+        $this->assertNotNull($inFlightRetryAfter);
+        $this->assertSame('exported', $primaryBody['batches'][0]['status']);
+
+        // After completion, a subsequent replay with the same key returns the identical batch
+        $completedReplay = $this->actingAs($this->headA, 'sanctum')
+            ->postJson('/api/v1/erp/batches', ['operationIds' => $allIds], ['Idempotency-Key' => $concurrentKey])
+            ->assertCreated()
+            ->json();
+
+        $this->assertSame($primaryBody['batches'][0]['batchId'], $completedReplay['batches'][0]['batchId']);
+        $this->assertSame(1, ErpBatch::count());
+        $this->assertSame(3, Operation::where('erp_posted', true)->count());
+        $this->assertSame(3, ApprovalStep::where('stage_id', 'erp')->count());
+    }
+
     private function makePendingOp(Branch $branch, string $module, int $amount, string $date, string $publicId): Operation
     {
         return Operation::create([
