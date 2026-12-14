@@ -179,6 +179,9 @@ class ExportService
                     $this->sar($varianceValue),
                     $countedAt,
                     $countedBy,
+                    $op->public_id,
+                    $op->source_id ?: '—',
+                    $it['sku'] ?? '—',
                 ];
             }
         }
@@ -186,6 +189,7 @@ class ExportService
         return $this->make($format, 'inventory-variance', [
             'Branch', 'Item', 'Category', 'Unit', 'Expected Qty', 'Actual Qty',
             'Variance Qty', 'Variance Pct', 'Variance Value (SAR)', 'Last Counted At', 'Counted By',
+            'Operation ID', 'Source ID', 'SKU',
         ], $rows);
     }
 
@@ -258,13 +262,13 @@ class ExportService
         $ops = $q->orderByDesc('operation_date')->limit(5000)->get();
         $branchNames = $this->branchNames($ops->pluck('branch_id'));
 
-        $headings = ['رقم العملية', 'الفرع', 'التاريخ', 'المنتج', 'التصنيف', 'الكمية', 'القيمة (ر.س)', 'المسؤولية'];
+        $headings = ['رقم العملية', 'الفرع', 'التاريخ', 'المنتج', 'التصنيف', 'الكمية', 'القيمة (ر.س)', 'المسؤولية', 'معرّف المصدر', 'رمز الصنف (SKU)'];
         $rows = [];
         foreach ($ops as $op) {
             $products = $op->payload['products'] ?? [];
             $date = optional($op->operation_date)->toDateString() ?? optional($op->created_at)->toDateString();
             if (! is_array($products) || $products === []) {
-                $rows[] = [$op->public_id, $branchNames[$op->branch_id] ?? '—', $date, '—', '—', '', $this->sar($op->amount), '—'];
+                $rows[] = [$op->public_id, $branchNames[$op->branch_id] ?? '—', $date, '—', '—', '', $this->sar($op->amount), '—', $op->source_id ?: '—', '—'];
 
                 continue;
             }
@@ -278,6 +282,8 @@ class ExportService
                     (string) ($p['qty'] ?? ''),
                     $this->sar($p['value'] ?? 0),
                     $p['responsibility'] ?? '—',
+                    $op->source_id ?: '—',
+                    $p['sku'] ?? '—',
                 ];
             }
         }
@@ -300,7 +306,7 @@ class ExportService
         $shifts = $q->orderByDesc('ended_at')->limit(5000)->get();
         $branchNames = $this->branchNames($shifts->pluck('branch_id'));
 
-        $headings = ['الفرع', 'نوع الشفت', 'المشرف', 'الكاشير', 'البداية', 'النهاية', 'عدد الطلبات', 'المبيعات (ر.س)', 'النقد المتوقع', 'النقد الفعلي', 'الفرق'];
+        $headings = ['الفرع', 'نوع الشفت', 'المشرف', 'الكاشير', 'البداية', 'النهاية', 'عدد الطلبات', 'المبيعات (ر.س)', 'النقد المتوقع', 'النقد الفعلي', 'الفرق', 'معرّف الشفت'];
         $rows = $shifts->map(fn (Shift $s) => [
             $branchNames[$s->branch_id] ?? '—',
             $s->shift_type ?? '—',
@@ -313,6 +319,7 @@ class ExportService
             $this->sar($s->cash_expected),
             $this->sar($s->cash_actual),
             $this->sar($s->variance),
+            (string) $s->id,
         ])->all();
 
         return $this->make($format, 'shifts', $headings, $rows);
@@ -608,7 +615,11 @@ class ExportService
                 ->filter()->unique()->values();
             $returnItems = $creditLineIds->isEmpty()
                 ? collect()
-                : ReturnOrderItem::query()->whereIn('id', $creditLineIds)->get()->keyBy('id');
+                : ReturnOrderItem::query()
+                    ->with(['returnOrder.branch'])
+                    ->whereIn('id', $creditLineIds)
+                    ->get()
+                    ->keyBy('id');
 
             $rows = [];
             foreach ($ops as $o) {
@@ -638,7 +649,15 @@ class ExportService
                 if ($isCreditReturn && is_array($lineHalalas) && $lineHalalas !== []) {
                     $lineIndex = 0;
                     foreach ($lineHalalas as $lineId => $lineHalalasValue) {
-                        $sourceItem = $returnItems->get((string) $lineId);
+                        $candidateItem = $returnItems->get((string) $lineId);
+                        $sourceOrder = $candidateItem?->returnOrder;
+                        $isValidSourceBinding = $candidateItem !== null
+                            && $sourceOrder !== null
+                            && ! empty($o->source_id)
+                            && (string) $candidateItem->return_order_id === (string) $o->source_id
+                            && (empty($o->branch_id) || (string) $sourceOrder->branch_id === (string) $o->branch_id)
+                            && (empty($o->company_id) || (string) ($sourceOrder->branch?->asab_company_id ?? '') === (string) $o->company_id);
+                        $sourceItem = $isValidSourceBinding ? $candidateItem : null;
                         $sourceReturnHalalas = $sourceItem === null
                             ? null
                             : (int) round((float) $sourceItem->return_amount * 100);
@@ -680,6 +699,7 @@ class ExportService
         }
 
         $isExpense = $module === 'expenses';
+        $isSales = $module === 'sales';
         $brandByBranch = $this->brandNamesByBranch($ops->pluck('branch_id'));
         $userNames = $this->userNames($ops->pluck('submitted_by_id')->merge($ops->pluck('reviewed_by_id')));
 
@@ -687,8 +707,12 @@ class ExportService
         if ($isExpense) {
             $headings = array_merge($headings, ['المورد', 'رقم الفاتورة', 'مُتحقَّق', 'حُوِّل لأصل']);
         }
+        if ($isSales) {
+            $headings = array_merge($headings, ['صافي المبيعات (ر.س)', 'ضريبة القيمة المضافة (ر.س)']);
+        }
+        $headings[] = 'معرّف المصدر';
 
-        $rows = $ops->map(function (Operation $o) use ($branchNames, $brandByBranch, $userNames, $isExpense) {
+        $rows = $ops->map(function (Operation $o) use ($branchNames, $brandByBranch, $userNames, $isExpense, $isSales) {
             $payload = $o->payload ?? [];
             $row = [
                 $o->public_id,
@@ -711,6 +735,13 @@ class ExportService
                 $row[] = ! empty($payload['verified']) ? 'نعم' : 'لا';
                 $row[] = ! empty($payload['convertedToAsset']) ? 'نعم' : 'لا';
             }
+            if ($isSales) {
+                $netHalalas = $payload['netHalalas'] ?? null;
+                $vatHalalas = $payload['vatHalalas'] ?? null;
+                $row[] = $netHalalas !== null ? $this->sar((int) $netHalalas) : '—';
+                $row[] = $vatHalalas !== null ? $this->sar((int) $vatHalalas) : '—';
+            }
+            $row[] = $o->source_id ?: '—';
 
             return $row;
         })->all();

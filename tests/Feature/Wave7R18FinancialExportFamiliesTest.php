@@ -122,6 +122,9 @@ class Wave7R18FinancialExportFamiliesTest extends LaravelTestCase
         $this->assertSame('sales', $salesRows[1][3]);
         $this->assertSame('115.00', (string) $salesRows[1][4]);
         $this->assertSame('2026-12-14', substr((string) $salesRows[1][8], 0, 10));
+        $this->assertSame('100.00', (string) $salesRows[1][12]);
+        $this->assertSame('15.00', (string) $salesRows[1][13]);
+        $this->assertSame('R18-SRC-SALE-01', (string) $salesRows[1][14]);
 
         $this->assertCount(2, $expenseRows, 'Expense export must have one heading and one source operation.');
         $this->assertSame($expense->public_id, $expenseRows[1][0]);
@@ -130,6 +133,7 @@ class Wave7R18FinancialExportFamiliesTest extends LaravelTestCase
         $this->assertSame('R18 Synthetic Vendor', $expenseRows[1][12]);
         $this->assertSame('R18-EXP-INV-01', $expenseRows[1][13]);
         $this->assertSame('نعم', $expenseRows[1][14]);
+        $this->assertSame('R18-SRC-EXP-01', (string) $expenseRows[1][16]);
 
         $purchaseHeadings = $purchaseRows[0];
         $this->assertSame(['رقم الطلب', 'المورد', 'الفرع', 'الإجمالي (ر.س)', 'عدد الأصناف', 'حالة الاعتماد', 'حالة الإرسال', 'حالة دفعة التصدير في ASSAB', 'معرّف دفعة ASSAB'], array_slice($purchaseHeadings, 0, 9));
@@ -193,20 +197,27 @@ class Wave7R18FinancialExportFamiliesTest extends LaravelTestCase
         $this->assertSame(17.0, (float) $inventoryRows[1][5]);
         $this->assertSame(3.0, (float) $inventoryRows[1][6]);
         $this->assertSame('7.50', (string) $inventoryRows[1][8]);
+        $this->assertSame($inventory->public_id, (string) $inventoryRows[1][11]);
+        $this->assertSame('R18-SRC-STOCK-01', (string) $inventoryRows[1][12]);
+        $this->assertSame('R18-SKU-A', (string) $inventoryRows[1][13]);
         $this->assertSame('Synthetic Item B', $inventoryRows[2][1]);
         $this->assertSame(-2.0, (float) $inventoryRows[2][6]);
         $this->assertSame('5.00', (string) $inventoryRows[2][8], 'Variance value is absolute quantity × unit cost.');
+        $this->assertSame('R18-SKU-B', (string) $inventoryRows[2][13]);
 
         $this->assertCount(2, $wasteRows, 'Waste export must contain the heading and one product source row.');
         $this->assertSame($waste->public_id, $wasteRows[1][0]);
         $this->assertSame('Synthetic Waste Item', $wasteRows[1][3]);
         $this->assertSame('3', (string) $wasteRows[1][5]);
         $this->assertSame('75.50', (string) $wasteRows[1][6]);
+        $this->assertSame('R18-SRC-WASTE-01', (string) $wasteRows[1][8]);
+        $this->assertSame('R18-SKU-C', (string) $wasteRows[1][9]);
 
         $this->assertCount(2, $shiftRows, 'Closed till export must have a heading and one cashier shift.');
         $this->assertSame('1', (string) $shiftRows[1][6]);
         $this->assertSame('115.00', (string) $shiftRows[1][7]);
         $this->assertSame('40.00', (string) $shiftRows[1][8]);
+        $this->assertSame((string) $shift->id, (string) $shiftRows[1][11]);
 
         $reconciliationPath = $this->writeReconciliation($sale, $expense, $purchaseReturn, $shift, $inventory, $waste, $salesRows[1], $expenseRows[1], $creditRows[0], $shiftRows[1], $inventoryRows, $wasteRows[1]);
         $this->assertReconciliationWorkbookIsExplicit($reconciliationPath);
@@ -404,12 +415,12 @@ class Wave7R18FinancialExportFamiliesTest extends LaravelTestCase
         $sheet->setTitle('XT34_Reconciliation');
         $sheet->fromArray([
             ['export_family', 'source_id', 'public_id', 'module', 'source_amount_halalas', 'export_amount_or_value', 'source_quantity', 'export_quantity', 'result', 'provenance'],
-            ['sales', $sale->source_id, $sale->public_id, $salesExport[3], $sale->amount, $salesExport[4], 1, 1, 'MATCH_EXPORTED_FIELDS', 'source ID is not a column in this export; comparison is fixture-linked by public ID'],
-            ['expenses', $expense->source_id, $expense->public_id, $expenseExport[3], $expense->amount, $expenseExport[4], 1, 1, 'PARTIAL_SOURCE_ID_OMITTED', 'public ID, amount, vendor and invoice number match; export omits source ID'],
+            ['sales', $sale->source_id, $sale->public_id, $salesExport[3], $sale->amount, $salesExport[4].' (net '.$salesExport[12].' + vat '.$salesExport[13].')', 1, 1, 'MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', 'export includes public_id, source_id ('.$salesExport[14].'), gross, net, and VAT fields'],
+            ['expenses', $expense->source_id, $expense->public_id, $expenseExport[3], $expense->amount, $expenseExport[4], 1, 1, 'MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', 'public ID, source_id ('.$expenseExport[16].'), amount, vendor and invoice number match'],
             ['supplier_credit_note', $purchaseReturn->source_id, $purchaseReturn->public_id, 'purchases', $purchaseReturn->amount, $purchaseExport[3], 'source line 4000 halalas', $purchaseExport[12].' qty='.$purchaseExport[15].' unit_cost='.$purchaseExport[16].' signed_credit='.$purchaseExport[18], 'MATCH_CREDIT_LINE_SOURCE_AND_SIGN', 'production credit-note projection links ReturnOrderItem id and preserves source amount/quantity/unit cost plus negative export sign; approval remains synthetic'],
-            ['shift_control', $shift->id, $shift->id, 'shifts', $shift->sales_amount, $shiftExport[7], $shift->orders_count, $shiftExport[6], 'MATCH_SHIFT_TOTAL_ONLY', 'shift workbook carries aggregate sales but no sale event ID or revenue ledger classification'],
-            ['inventory', $inventory->source_id, $inventory->public_id, 'inventory', 'per-item payload', json_encode(array_slice($inventoryExport, 1), JSON_UNESCAPED_UNICODE), '20/4', '20/4', 'PARTIAL_NO_OPERATION_OR_SOURCE_ID_COLUMN', 'quantity and variance values match by item name; workbook does not carry source operation ID or SKU'],
-            ['waste', $waste->source_id, $waste->public_id, 'waste', 'payload value 7550', $wasteExport[6], 3, $wasteExport[5], 'PARTIAL_NO_SOURCE_ID_OR_SKU_COLUMN', 'public operation ID, name, quantity and value match; workbook omits source ID and SKU'],
+            ['shift_control', $shift->id, $shift->id, 'shifts', $shift->sales_amount, $shiftExport[7], $shift->orders_count, $shiftExport[6], 'MATCH_SHIFT_TOTAL_ONLY', 'shift workbook carries shift id ('.$shiftExport[11].') and aggregate sales but no sale event ID or revenue ledger classification'],
+            ['inventory', $inventory->source_id, $inventory->public_id, 'inventory', 'per-item payload', json_encode(array_slice($inventoryExport, 1), JSON_UNESCAPED_UNICODE), '20/4', '20/4', 'MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', 'workbook carries Operation ID, Source ID, SKU, quantity and variance values'],
+            ['waste', $waste->source_id, $waste->public_id, 'waste', 'payload value 7550', $wasteExport[6], 3, $wasteExport[5], 'MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', 'public operation ID, source_id ('.$wasteExport[8].'), SKU ('.$wasteExport[9].'), name, quantity and value match'],
             ['G26 actual revenue classification', 'not supplied', 'not established', 'not established', 'N/A', 'N/A', 'N/A', 'N/A', 'OPEN', 'this test does not create a POS/shift ledger or claim V06 provenance'],
             ['V06 source row-level workbook/IDs', 'not supplied in local evidence', 'not supplied', 'not supplied', 41426, 'aggregate only', 'N/A', 'N/A', 'OPEN', 'historical amount alone does not identify row signs or posting classification'],
             ['Accountant approval', 'not supplied', 'not supplied', 'N/A', 'N/A', 'N/A', 'N/A', 'N/A', 'OPEN', 'synthetic technical reconciliation is not a human financial sign-off'],
@@ -435,12 +446,12 @@ class Wave7R18FinancialExportFamiliesTest extends LaravelTestCase
                 }
             }
             $indexed = collect(array_slice($rows, 1))->keyBy(0);
-            $this->assertSame('MATCH_EXPORTED_FIELDS', $indexed['sales'][8]);
-            $this->assertSame('PARTIAL_SOURCE_ID_OMITTED', $indexed['expenses'][8]);
+            $this->assertSame('MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', $indexed['sales'][8]);
+            $this->assertSame('MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', $indexed['expenses'][8]);
             $this->assertSame('MATCH_CREDIT_LINE_SOURCE_AND_SIGN', $indexed['supplier_credit_note'][8]);
             $this->assertSame('MATCH_SHIFT_TOTAL_ONLY', $indexed['shift_control'][8]);
-            $this->assertSame('PARTIAL_NO_OPERATION_OR_SOURCE_ID_COLUMN', $indexed['inventory'][8]);
-            $this->assertSame('PARTIAL_NO_SOURCE_ID_OR_SKU_COLUMN', $indexed['waste'][8]);
+            $this->assertSame('MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', $indexed['inventory'][8]);
+            $this->assertSame('MATCH_EXPORTED_FIELDS_AND_SOURCE_ID', $indexed['waste'][8]);
             $this->assertSame('OPEN', $indexed['G26 actual revenue classification'][8]);
             $this->assertSame('OPEN', $indexed['V06 source row-level workbook/IDs'][8]);
             $this->assertSame('OPEN', $indexed['Accountant approval'][8]);
