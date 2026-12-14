@@ -257,7 +257,7 @@ class ReceiptPriceApprovalService
             || (string) $op->branch_id !== (string) $receipt->purchaseOrder->branch_id
             || (string) $op->company_id !== (string) $receipt->purchaseOrder->branch->asab_company_id
             || ($op->payload['receipt_hash'] ?? null) !== $this->receiptHash($receipt)
-            || ($requireCurrent && ($op->payload['context_hash'] ?? null) !== $this->contextHash($receipt, $invoice))
+            || ($requireCurrent && ($op->payload['context_hash'] ?? null) !== $this->approvalContextHash($op, $receipt, $invoice))
             || ! is_array($op->payload['receipt_item_ids'] ?? null)) {
             return false;
         }
@@ -273,13 +273,26 @@ class ReceiptPriceApprovalService
             return false;
         }
         try {
-            $authorization = $this->authorize($actor, $receipt);
-            foreach ($op->payload['receipt_item_ids'] as $lineId) {
-                $decision = $op->payload['decisions'][$lineId] ?? null;
-                $line = $receipt->items->find($lineId);
-                if (! $decision || ! $line || (float) $line->quantity_available_posted !== (float) ($op->payload['approved_quantities'][$lineId] ?? -1)
-                    || ! in_array($decision['actor_role'], $authorization['roles'], true)) {
-                    return false;
+            $hasDecisionEvidence = array_key_exists('decisions', $op->payload)
+                || array_key_exists('approved_quantities', $op->payload);
+            $legacyStandardProcurement = ! $this->direct->supports($receipt) && ! $hasDecisionEvidence;
+            // Wave5 standard approvals used the scoped procurement issuer contract.
+            // Retain that identity only for reading/reconciling old, fully sealed rows;
+            // approve() and revoke() continue using strict current decision-maker auth.
+            $authorization = $legacyStandardProcurement
+                ? $this->authorizeLegacyStandardProcurementRead($actor, $receipt)
+                : $this->authorize($actor, $receipt);
+            // Older standard-route approvals predate per-line decision evidence. Their
+            // immutable audit seal and legacy context hash remain the authority; do not
+            // reinterpret or rewrite historical receipt values during upgrade.
+            if ($this->direct->supports($receipt) || $hasDecisionEvidence) {
+                foreach ($op->payload['receipt_item_ids'] as $lineId) {
+                    $decision = $op->payload['decisions'][$lineId] ?? null;
+                    $line = $receipt->items->find($lineId);
+                    if (! $decision || ! $line || (float) $line->quantity_available_posted !== (float) ($op->payload['approved_quantities'][$lineId] ?? -1)
+                        || ! in_array($decision['actor_role'], $authorization['roles'], true)) {
+                        return false;
+                    }
                 }
             }
         } catch (AsabException $e) {
@@ -309,6 +322,24 @@ class ReceiptPriceApprovalService
             ($receipt->cost_adjustment_meta ?? [])['invoice_price_revision'] ?? 0,
             $this->invoiceFacts($invoice), $this->receiptHash($receipt),
             $receipt->cost_adjustment_meta['invoice_line_prices'] ?? null,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /** Preserve verification of sealed standard approvals written before v2 context hashes. */
+    private function approvalContextHash(Operation $operation, GoodsReceipt $receipt, PurchaseInvoice $invoice): string
+    {
+        if (array_key_exists('decisions', $operation->payload)
+            || array_key_exists('approved_quantities', $operation->payload)) {
+            return $this->contextHash($receipt, $invoice);
+        }
+
+        $receipt->loadMissing(['items', 'purchaseOrder.branch']);
+        return hash('sha256', json_encode([
+            $receipt->id, $receipt->purchaseOrder->branch->asab_company_id,
+            $receipt->purchaseOrder->branch_id, $receipt->purchaseOrder->order_type->value,
+            ($receipt->cost_adjustment_meta ?? [])['invoice_price_revision'] ?? 0,
+            $this->invoiceFacts($invoice), $this->receiptHash($receipt),
+            ...($this->direct->supports($receipt) ? [$receipt->cost_adjustment_meta['invoice_line_prices'] ?? null] : []),
         ], JSON_THROW_ON_ERROR));
     }
 
@@ -435,7 +466,7 @@ class ReceiptPriceApprovalService
         if ($this->direct->supports($receipt)) {
             return $this->direct->actor($actor, $receipt);
         }
-        if (! $actor instanceof AsabUser || $receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
+        if ($receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
             throw new AsabException('PURCHASE_VARIANCE_UNSUPPORTED', 'This receipt cannot enter procurement review.', status: 403);
         }
         try {
@@ -446,6 +477,17 @@ class ReceiptPriceApprovalService
             }
         }
 
+        return $this->authorizeLegacyStandardProcurementRead($actor, $receipt);
+    }
+
+    /** Historical sealed standard approvals can be read only through their original procurement contract. */
+    private function authorizeLegacyStandardProcurementRead(mixed $actor, GoodsReceipt $receipt): array
+    {
+        $receipt->loadMissing('purchaseOrder.branch');
+        if ($this->direct->supports($receipt)
+            || $receipt->purchaseOrder?->order_type !== OrderType::VIA_PURCHASING_OFFICER) {
+            throw new AsabException('PRICE_APPROVAL_FORBIDDEN', 'Historical procurement evidence is unavailable for this receipt.', status: 403);
+        }
         $saved = app(TenantContext::class);
         $ctx = new TenantContext;
         app()->instance(TenantContext::class, $ctx);

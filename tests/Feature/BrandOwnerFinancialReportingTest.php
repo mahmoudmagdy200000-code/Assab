@@ -214,6 +214,10 @@ class BrandOwnerFinancialReportingTest extends TestCase
     {
         $scope = \Mockery::mock(\Modules\Admin\Services\MobileBranchScopeService::class)->makePartial();
         $scope->shouldReceive('visibleBranchIds')->andReturn([$branchId]);
+        // This fixture mocks the authorized scope, not the identity mapping.
+        // G15 requires both authorized branches and brands. Real tenant checks
+        // remain covered by the identity-linked ExpenseExportSecurityTest.
+        $scope->shouldReceive('visibleBrandIds')->andReturn([(string) Str::uuid()]);
         app()->instance(\Modules\Admin\Services\MobileBranchScopeService::class, $scope);
     }
 

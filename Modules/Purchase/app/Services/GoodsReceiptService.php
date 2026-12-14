@@ -1819,7 +1819,20 @@ class GoodsReceiptService
             $reqIdemKey = isset($deliveryDetails['idempotency_key']) && $deliveryDetails['idempotency_key'] !== ''
                 ? (string) $deliveryDetails['idempotency_key']
                 : null;
-            if ($reqIdemKey) {
+            if ($reqIdemKey !== null) {
+                // Persist request identity on the receipt itself: a legitimate all-zero
+                // receipt has no stock movement from which to recover an idempotent replay.
+                $receiptIdemKey = hash('sha256', $order->id."\0".$reqIdemKey);
+                $existingReceipt = GoodsReceipt::with(['items', 'purchaseOrder'])
+                    ->where('purchase_order_id', $order->id)
+                    ->where('internal_transfer_idempotency_key', $receiptIdemKey)
+                    ->first();
+                if ($existingReceipt) {
+                    return $existingReceipt;
+                }
+
+                // Keep compatibility with positive receipts recorded before the receipt
+                // marker was introduced.
                 $movementKeys = $orderItems
                     ->map(fn (PurchaseOrderItem $line) => 'transfer-req:'.$reqIdemKey.':'.$line->id)
                     ->all();
@@ -1856,12 +1869,24 @@ class GoodsReceiptService
                 $orderItems,
                 (string) $order->id
             );
+            $previouslyReceivedByOrderItem = DB::table('goods_receipt_items')
+                ->join('goods_receipts', 'goods_receipts.id', '=', 'goods_receipt_items.goods_receipt_id')
+                ->where('goods_receipts.purchase_order_id', $order->id)
+                ->whereIn('goods_receipt_items.purchase_order_item_id', $orderItems->modelKeys())
+                ->groupBy('goods_receipt_items.purchase_order_item_id')
+                ->selectRaw('goods_receipt_items.purchase_order_item_id, SUM(goods_receipt_items.quantity_received) as total_received')
+                ->pluck('total_received', 'purchase_order_item_id')
+                ->map(fn ($quantity) => (float) $quantity)
+                ->all();
             $companyId = (string) ($order->branch?->asab_company_id ?? Branch::whereKey($order->branch_id)->value('asab_company_id') ?? '');
             $now = now();
             $receipt = GoodsReceipt::create([
                 'purchase_order_id' => $order->id,
                 'branch_id' => $order->branch_id,
                 'received_by' => $receivedBy,
+                'internal_transfer_idempotency_key' => $reqIdemKey !== null
+                    ? hash('sha256', $order->id."\0".$reqIdemKey)
+                    : null,
                 'status' => 'in_progress',
                 'driver_name' => $deliveryDetails['driver_name'] ?? null,
                 'driver_contact' => $deliveryDetails['driver_contact'] ?? null,
@@ -1911,7 +1936,7 @@ class GoodsReceiptService
                         $this->adjustBranchStock($order->branch_id, $itemId, $actualReceived, $now);
                     }
 
-                    $idemKey = $reqIdemKey
+                    $idemKey = $reqIdemKey !== null
                         ? 'transfer-req:'.$reqIdemKey.':'.$orderItem->id
                         : 'transfer-receive:'.$receipt->id.':'.$orderItem->id;
                     if (! InventoryStockMovement::where('idempotency_key', $idemKey)->exists()) {
@@ -1954,8 +1979,9 @@ class GoodsReceiptService
                         $hasOpenTransit = true;
                     }
                     $variance->update($updates);
-                } elseif ($actualReceived < $expectedQuantity) {
-                    $inTransit = round($expectedQuantity - $actualReceived, 3);
+                } elseif (round((float) ($previouslyReceivedByOrderItem[$orderItem->id] ?? 0) + $actualReceived, 3) < $expectedQuantity) {
+                    $cumulativeReceived = round((float) ($previouslyReceivedByOrderItem[$orderItem->id] ?? 0) + $actualReceived, 3);
+                    $inTransit = round($expectedQuantity - $cumulativeReceived, 3);
                     InternalTransferVariance::create([
                         'purchase_order_id' => $order->id,
                         'purchase_order_item_id' => $orderItem->id,
@@ -1964,7 +1990,7 @@ class GoodsReceiptService
                         'to_branch_id' => $order->branch_id,
                         'item_id' => (string) ($orderItem->item_id ?? $orderItem->id),
                         'dispatched_qty' => $expectedQuantity,
-                        'received_qty' => $actualReceived,
+                        'received_qty' => $cumulativeReceived,
                         'in_transit_qty' => $inTransit,
                         'variance_qty' => $inTransit,
                         'sender_unit_cost_halalas' => $senderUnitCostHalalas,

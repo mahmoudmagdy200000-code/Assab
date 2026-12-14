@@ -312,12 +312,20 @@ class ReceiveAssetsService
             : 0;
 
         $preferredCode = trim((string) $locked->asset_code);
-        $assetCode = ($preferredCode !== '' && ! FixedAsset::where('code', $preferredCode)->exists())
+        $fixedAssetCompanyId = $asabAsset?->company_id
+            ?? FixedAssetCompanyResolver::forBranch($manager->branch_id)
+            ?? FixedAssetCompanyResolver::LEGACY_SCOPE;
+        $codeExistsInCompany = fn (string $code): bool => FixedAsset::withTrashed()
+            ->where('company_id', $fixedAssetCompanyId)
+            ->where('code', $code)
+            ->exists();
+        $assetCode = ($preferredCode !== '' && ! $codeExistsInCompany($preferredCode))
             ? $preferredCode
             : ($preferredCode !== '' ? $preferredCode.'-'.Str::upper(Str::random(4)) : 'FA-'.Str::upper(Str::random(6)));
 
         $fixedAsset = FixedAsset::create([
             'asab_asset_id' => $locked->asab_asset_id,
+            'company_id' => $fixedAssetCompanyId,
             'name' => $locked->asset_name,
             'code' => $assetCode,
             'image' => $imagePath ?? $locked->asset_image,

@@ -642,6 +642,84 @@ class InventoryV35ClosureTest extends TestCase
 
     }
 
+    public function test_g01_internal_transfer_does_not_reopen_a_line_received_in_an_earlier_receipt(): void
+    {
+        [$order, $lines] = $this->createG01TransferFixtureWithoutVariance('corrective-r01');
+        $this->assertSame(0, InternalTransferVariance::where('purchase_order_id', $order->id)->count());
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 10],
+                    ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 8],
+                ],
+                'idempotency_key' => 'corrective-r01-first-'.\Illuminate\Support\Str::random(8),
+            ])->assertCreated();
+
+        $this->assertSame(0, InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->count());
+
+        $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", [
+                'items' => [
+                    ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 0],
+                    ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 2],
+                ],
+                'idempotency_key' => 'corrective-r01-rest-'.\Illuminate\Support\Str::random(8),
+            ])->assertCreated();
+
+        $order->refresh();
+        $this->assertSame(OrderStatus::CLOSED, $order->status);
+        $this->assertSame(0, InternalTransferVariance::where('purchase_order_item_id', $lines[0]->id)->count());
+        $this->assertDatabaseHas('internal_transfer_variances', [
+            'purchase_order_item_id' => $lines[1]->id,
+            'received_qty' => 10,
+            'in_transit_qty' => 0,
+            'status' => 'CLOSED',
+        ]);
+        $this->assertSame(2, \Modules\Purchase\Models\GoodsReceipt::where('purchase_order_id', $order->id)->count());
+        $this->assertEquals(10.0, (float) \Modules\Purchase\Models\GoodsReceiptItem::where('purchase_order_item_id', $lines[0]->id)->sum('quantity_received'));
+        $this->assertEquals(10.0, (float) \Modules\Purchase\Models\GoodsReceiptItem::where('purchase_order_item_id', $lines[1]->id)->sum('quantity_received'));
+        $this->assertEquals(60.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->value('available_quantity'));
+        $this->assertEquals(110.0, (float) BranchInventory::where('branch_id', $this->branchA->id)->where('item_id', $this->cup->id)->value('available_quantity'));
+        $this->assertEquals(10.0, (float) InventoryStockMovement::where('branch_id', $this->branchA->id)->where('item_id', $this->flour->id)->where('movement_type', 'transfer_in')->sum('qty_delta'));
+        $this->assertEquals(10.0, (float) InventoryStockMovement::where('branch_id', $this->branchA->id)->where('item_id', $this->cup->id)->where('movement_type', 'transfer_in')->sum('qty_delta'));
+        $this->assertSame(30000, (int) InventoryStockMovement::where('branch_id', $this->branchA->id)->where('movement_type', 'transfer_in')->sum('total_cost_halalas'));
+    }
+
+    public function test_g01_zero_quantity_transfer_receipt_replay_returns_the_original_receipt(): void
+    {
+        [$order, $lines] = $this->createG01TransferFixture('corrective-r02');
+        $key = '0';
+        $payload = [
+            'items' => [
+                ['purchase_order_item_id' => $lines[0]->id, 'quantity_received' => 0],
+                ['purchase_order_item_id' => $lines[1]->id, 'quantity_received' => 0],
+            ],
+            'idempotency_key' => $key,
+        ];
+
+        $first = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", $payload)
+            ->assertCreated();
+        $receiptId = $first->json('data.id');
+        $receiptCount = \Modules\Purchase\Models\GoodsReceipt::where('purchase_order_id', $order->id)->count();
+        $movementCount = InventoryStockMovement::where('movement_type', 'transfer_in')->count();
+
+        $retry = $this->actingAs($this->managerA, 'sanctum')
+            ->postJson("/api/v1/purchase/receiving/orders/{$order->id}/receive-internal-transfer", $payload)
+            ->assertCreated();
+
+        $this->assertSame($receiptId, $retry->json('data.id'));
+        $this->assertSame(1, $receiptCount);
+        $this->assertSame($receiptCount, \Modules\Purchase\Models\GoodsReceipt::where('purchase_order_id', $order->id)->count());
+        $this->assertSame(0, $movementCount);
+        $this->assertSame($movementCount, InventoryStockMovement::where('movement_type', 'transfer_in')->count());
+        $this->assertSame(hash('sha256', $order->id."\0".$key), \Modules\Purchase\Models\GoodsReceipt::whereKey($receiptId)->value('internal_transfer_idempotency_key'));
+        $this->assertSame(2, \Modules\Purchase\Models\GoodsReceiptItem::where('goods_receipt_id', $receiptId)->count());
+        $this->assertSame(0.0, (float) \Modules\Purchase\Models\GoodsReceiptItem::where('goods_receipt_id', $receiptId)->sum('quantity_received'));
+        $this->assertSame(2, InternalTransferVariance::where('purchase_order_id', $order->id)->where('status', 'IN_TRANSIT')->count());
+    }
+
     public function test_g01_transfer_receipt_keeps_zero_distinct_from_missing_and_rejects_sender(): void
     {
         [$order, $lines] = $this->createG01TransferFixture('zero');
@@ -1490,6 +1568,39 @@ class InventoryV35ClosureTest extends TestCase
                 'ready_time' => '1_hour',
             ])
             ->assertOk();
+        return [$order, $lines];
+    }
+
+    /** @return array{0: PurchaseOrder, 1: array{0: PurchaseOrderItem, 1: PurchaseOrderItem}} */
+    private function createG01TransferFixtureWithoutVariance(string $suffix): array
+    {
+        $order = PurchaseOrder::create([
+            'order_number' => 'IT-G01-'.strtoupper($suffix).'-'.strtoupper(\Illuminate\Support\Str::random(5)),
+            'order_type' => OrderType::INTERNAL_TRANSFER,
+            'branch_id' => $this->branchA->id,
+            'to_branch_id' => $this->branchA->id,
+            'from_branch_id' => $this->branchB->id,
+            'sourceable_type' => Branch::class,
+            'sourceable_id' => $this->branchB->id,
+            'requested_by' => $this->managerA->id,
+            'status' => OrderStatus::FULLY_APPROVED,
+            'total_amount' => 300,
+        ]);
+        $lines = [];
+        foreach ([[$this->flour, 10], [$this->cup, 10]] as [$item, $quantity]) {
+            $lines[] = PurchaseOrderItem::create([
+                'purchase_order_id' => $order->id,
+                'item_id' => $item->id,
+                'item_name' => $item->name,
+                'unit_of_measurement' => $item->unit_of_measurement ?? 'piece',
+                'quantity_ordered' => $quantity,
+                'quantity_confirmed' => $quantity,
+                'unit_price' => 15,
+                'total_price' => $quantity * 15,
+                'status' => 'confirmed',
+            ]);
+        }
+
         return [$order, $lines];
     }
 }

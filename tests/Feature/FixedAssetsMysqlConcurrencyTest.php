@@ -452,6 +452,60 @@ class FixedAssetsMysqlConcurrencyTest extends TestCase
         }
     }
 
+    public function test_mysql_concurrent_mobile_asset_registration_keeps_company_serial_unique_and_cleans_loser_files(): void
+    {
+        if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'
+            && ! config('database.connections.sqlite.url') && getenv('FA_R3_MYSQL_DATABASE') === false) {
+            $this->markTestSkipped('Requires the dedicated disposable MySQL 8.4 schema.');
+        }
+        FixedAssetsMysqlTestDatabase::assertIsolated();
+
+        $company = AsabCompany::create(['name' => 'Mobile Register Race', 'plan' => 'Professional', 'status' => 'active']);
+        $brand = AsabBrand::create(['company_id' => $company->id, 'name' => 'Register Race', 'status' => 'active']);
+        $branch = Branch::factory()->create(['asab_company_id' => $company->id, 'asab_brand_id' => $brand->id]);
+        $manager = BranchManager::factory()->create(['branch_id' => $branch->id]);
+        $uploadDirectory = storage_path('framework/testing/asset-registration-race');
+        if (! is_dir($uploadDirectory)) {
+            mkdir($uploadDirectory, 0777, true);
+        }
+        $assetImagePath = $uploadDirectory.'/asset-'.Str::uuid().'.png';
+        $invoiceImagePath = $uploadDirectory.'/invoice-'.Str::uuid().'.png';
+        $fakeAssetImage = UploadedFile::fake()->image('asset-race.png');
+        $fakeInvoiceImage = UploadedFile::fake()->image('invoice-race.png');
+        copy($fakeAssetImage->getRealPath(), $assetImagePath);
+        copy($fakeInvoiceImage->getRealPath(), $invoiceImagePath);
+        $assetImage = new UploadedFile($assetImagePath, 'asset-race.png', 'image/png', null, true);
+        $invoiceImage = new UploadedFile($invoiceImagePath, 'invoice-race.png', 'image/png', null, true);
+        $payload = [
+            'name' => 'Concurrent mobile asset',
+            'costHalalas' => 12500,
+            'serial' => 'FA-RACE-'.Str::upper(Str::random(8)),
+            'assetImagePath' => $assetImagePath,
+            'invoiceImagePath' => $invoiceImagePath,
+        ];
+        $register = fn (UploadedFile $photo, UploadedFile $invoice) => $this->actingAs($manager, 'sanctum')
+            ->post('/api/v1/branch-manager/fixed-assets/register', [
+                'name' => $payload['name'], 'costHalalas' => $payload['costHalalas'], 'serial' => $payload['serial'],
+                'assetImage' => $photo, 'invoiceImage' => $invoice,
+            ]);
+
+        $beforeFiles = count(Storage::disk('local')->allFiles('fixed-assets'));
+        [$assetId, $concurrentStatus] = $this->race(
+            fn () => $register($assetImage, $invoiceImage)->assertCreated()->json('data.id'),
+            ['asset_register', $manager->id, '-', $payload],
+        );
+
+        $this->assertSame('422', $concurrentStatus);
+        $this->assertSame(1, Asset::withoutGlobalScopes()->where('company_id', $company->id)->where('serial', $payload['serial'])->count());
+        $this->assertSame(1, FixedAsset::where('asab_asset_id', $assetId)->where('company_id', $company->id)->count());
+        $this->assertSame(2, \Modules\FixedAssets\Models\Attachment::where('attachable_type', FixedAsset::class)
+            ->where('attachable_id', FixedAsset::where('asab_asset_id', $assetId)->value('id'))->count());
+        $this->assertSame($beforeFiles + 2, count(Storage::disk('local')->allFiles('fixed-assets')));
+
+        @unlink($assetImagePath);
+        @unlink($invoiceImagePath);
+    }
+
     public function test_mysql_stage6a_zone_deletion_protection_and_concurrent_assignment(): void
     {
         if (config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === ':memory:'

@@ -339,10 +339,13 @@ class CustodyRequestTenantScopeTest extends TestCase
         $this->assertNotNull($dashboardId);
         AsabUser::withoutGlobalScope('tenant')->findOrFail($dashboardId)->update(['status' => 'disabled']);
 
+        $before = $this->snapshot();
         $this->assertSame([], $this->idsListedFor($this->ownerA1));
         $this->actingAs($this->ownerA1, 'sanctum')->getJson("/api/custody/requests/{$transfer}")->assertNotFound();
-        $this->assertSame([], $this->getJson('/api/brand-owner/payment-logs')->assertOk()->json('data.data'));
+        // Disabled linked identity is forbidden before payment-log handling.
+        $this->getJson('/api/brand-owner/payment-logs')->assertForbidden();
         $this->assertSame([], $this->getJson('/api/custody/request-cashin/history')->assertOk()->json('data.previousRequests'));
+        $this->assertSame($before, $this->snapshot());
     }
 
     public function test_the_payment_log_stays_creator_only_and_unchanged(): void

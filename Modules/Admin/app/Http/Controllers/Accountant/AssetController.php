@@ -3,19 +3,23 @@
 namespace Modules\Admin\Http\Controllers\Accountant;
 
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Models\AssetDraft;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\Operation;
 use Modules\Admin\Services\AssetDraftService;
 use Modules\Admin\Services\FixedAssetRegisterFilters;
 use Modules\Admin\Services\AssetSequence;
 use Modules\Admin\Services\RealtimeBroadcaster;
 use Modules\Admin\Support\AssetEnums;
+use Modules\Admin\Support\AssetSerialConflict;
 
 /**
  * Fixed-assets register (SRS §4.2) and the expense→asset drafts panel (ACC-2.6).
@@ -92,16 +96,24 @@ class AssetController extends AsabController
             $this->assertBranchAssigned($data['branchId']);
             $cost = $data['cost'] ?? $data['priceHalalas'];
             $companyId = $request->user()->company_id;
+            $serial = trim((string) ($data['serial'] ?? ''));
+            $serial = $serial === '' ? null : $serial;
 
-            [$asset, $receipt] = DB::transaction(function () use ($data, $cost, $companyId, $request, $bridge) {
-                $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
+            try {
+                [$asset, $receipt] = DB::transaction(function () use ($data, $cost, $companyId, $serial, $request, $bridge) {
+                    AsabCompany::whereKey($companyId)->lockForUpdate()->firstOrFail();
+                    if ($serial !== null && Asset::withoutGlobalScope('tenant')->where('company_id', $companyId)->where('serial', $serial)->exists()) {
+                        throw ValidationException::withMessages(['serial' => 'The serial number is already registered within this company.']);
+                    }
+
+                    $asset = AssetSequence::createOne($companyId, fn (string $publicId) => Asset::create([
                     'company_id' => $companyId,
                     'public_id' => $publicId,
                     'name' => $data['name'],
                     'category' => $data['category'],
                     'branch_id' => $data['branchId'],
                     'inv_num' => $data['invNum'] ?? null,
-                    'serial' => $data['serial'] ?? null,
+                    'serial' => $serial,
                     'cost' => $cost,
                     'original_value_documented' => true,
                     'book_value' => $cost,
@@ -112,15 +124,22 @@ class AssetController extends AsabController
                     'notes' => $data['notes'] ?? null,
                     'submitted_by_id' => $request->user()->id,
                     'purchased_at' => $data['purchaseDate'] ?? now(),
-                ]));
+                    ]));
 
-                $receipt = $bridge->createPendingReceiptForAsset($asset);
-                if ($asset->branch_id !== null && $receipt === null) {
-                    throw new \RuntimeException('Failed to create branch pending receipt.');
+                    $receipt = $bridge->createPendingReceiptForAsset($asset);
+                    if ($asset->branch_id !== null && $receipt === null) {
+                        throw new \RuntimeException('Failed to create branch pending receipt.');
+                    }
+
+                    return [$asset, $receipt];
+                });
+            } catch (QueryException $exception) {
+                if (! AssetSerialConflict::matches($exception)) {
+                    throw $exception;
                 }
 
-                return [$asset, $receipt];
-            });
+                throw ValidationException::withMessages(['serial' => 'The serial number is already registered within this company.']);
+            }
 
             $rt->assetConfirmationNeeded($asset);
             if ($receipt !== null) {

@@ -4,12 +4,19 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Mockery;
+use Modules\Admin\Models\AsabCompany;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\Cashier\Models\Cashier;
 use Modules\Cashier\Services\CashierService;
+use Modules\Cashier\Events\CashierDeactivatedEvent;
 use Modules\Custody\Models\CashierCustodyTransaction;
 use Modules\Custody\Models\PersonalLedgerTransaction;
+use Modules\Notification\Contracts\NotificationServiceInterface;
+use Modules\Notification\Enums\NotificationType;
+use Modules\Notification\Listeners\CashierAccountNotificationListener;
+use Modules\Notification\Repositories\AudienceRepository;
 use Modules\Shift\Enums\HandoverStatus;
 use Modules\Shift\Enums\ShiftStatus;
 use Modules\Shift\Models\BranchManagerShift;
@@ -33,9 +40,11 @@ use Tests\TestCase;
  *
  * Evidence class: CHARACTERIZATION through the repository's real separation entry points —
  * `Cashier` status → 'deactivated' (access stop) and `CashierService::deleteCashier` (archive/soft-delete) —
- * on SQLite. The repository has NO dedicated membership-termination workflow, NO follow-up-assignment
- * workflow (MEM-04) and NO "notify the senior manager" step (MEM-05): those are NOT IMPLEMENTED and are not
- * asserted here.
+ * on SQLite. The repository has NO dedicated membership-termination or follow-up-assignment workflow
+ * (MEM-04). Deactivation already alerts active branch managers; the focused notice test verifies that alert
+ * includes pending-obligation context without transferring money. S13 does not identify the higher-authority
+ * role when no active branch manager exists, so this characterization does not claim that unresolved AC-66
+ * case is closed.
  */
 class CashierSeparationPreservesEvidenceTest extends TestCase
 {
@@ -146,6 +155,108 @@ class CashierSeparationPreservesEvidenceTest extends TestCase
         $this->assertSame(80.0, $this->balance(), 'custody 100 and debt 20 stay under his name, nothing zeroed');
         $this->assertSame('pending', $this->handover->fresh()->status, 'his pending handover keeps its state and owner');
         $this->assertSame($this->cashier->id, $this->handover->fresh()->cashierShift->cashier_id);
+    }
+
+    public function test_deactivation_notice_only_signals_review_to_current_branch_managers_without_financial_details(): void
+    {
+        $before = $this->evidence();
+        $balanceBefore = $this->balance();
+        $formerCompany = AsabCompany::create(['name' => 'Former Cashier Tenant', 'plan' => 'Professional', 'status' => 'active']);
+        $currentCompany = AsabCompany::create(['name' => 'Current Cashier Tenant', 'plan' => 'Professional', 'status' => 'active']);
+        $foreignCompany = AsabCompany::create(['name' => 'Foreign Cashier Tenant', 'plan' => 'Professional', 'status' => 'active']);
+        $this->branch->forceFill(['asab_company_id' => $formerCompany->id])->save();
+        $currentBranch = Branch::factory()->create(['asab_company_id' => $currentCompany->id]);
+        $foreignBranch = Branch::factory()->create(['asab_company_id' => $foreignCompany->id]);
+        $currentManager = BranchManager::factory()->create(['branch_id' => $currentBranch->id]);
+        $foreignManager = BranchManager::factory()->create(['branch_id' => $foreignBranch->id]);
+
+        // Move current ownership while leaving the original handover/custody evidence
+        // under its original branch and cashier identity.
+        $this->cashier->update(['branch_id' => $currentBranch->id]);
+
+        $currentRecipients = (new AudienceRepository)->withRole('branch_manager', $currentBranch->id)
+            ->pluck('id')->sort()->values()->all();
+        $this->assertSame([$currentManager->id], $currentRecipients, 'only the current branch manager is in the notice audience');
+        $this->assertNotContains($this->manager->id, $currentRecipients, 'the former branch manager is excluded by current-branch scope');
+        $this->assertNotContains($foreignManager->id, $currentRecipients, 'a different tenant\'s branch manager is excluded');
+
+        $matchesOriginalCashierPayload = function (array $data) use ($currentBranch): bool {
+            $this->assertSame(['cashier_id', 'cashier_name', 'branch_id'], array_keys($data));
+            $this->assertSame($this->cashier->id, $data['cashier_id'] ?? null);
+            $this->assertSame($currentBranch->id, $data['branch_id'] ?? null);
+
+            return true;
+        };
+        $matchesNoReviewSignal = function (array $data) use ($currentBranch): bool {
+            $this->assertSame(['cashier_id', 'cashier_name', 'branch_id'], array_keys($data));
+            $this->assertSame($this->cashier->id, $data['cashier_id'] ?? null);
+            $this->assertSame($currentBranch->id, $data['branch_id'] ?? null);
+            $this->assertArrayNotHasKey('requires_obligation_review', $data);
+            $this->assertArrayNotHasKey('custody_balance', $data);
+            $this->assertArrayNotHasKey('pending_handover_count', $data);
+            $this->assertArrayNotHasKey('pending_handover_amount', $data);
+
+            return true;
+        };
+
+        $notifications = Mockery::mock(NotificationServiceInterface::class);
+        $notifications->shouldReceive('send')
+            ->once()
+            ->with($this->cashier, NotificationType::CASHIER_ACCOUNT_DEACTIVATED, Mockery::on($matchesOriginalCashierPayload));
+        $notifications->shouldReceive('sendToRole')
+            ->once()
+            ->with(
+                'branch_manager',
+                NotificationType::CASHIER_ACCOUNT_DEACTIVATED,
+                Mockery::on($matchesNoReviewSignal),
+                null,
+                $currentBranch->id
+            );
+
+        (new CashierAccountNotificationListener($notifications))->handle(new CashierDeactivatedEvent($this->cashier));
+
+        $this->assertSame($before, $this->evidence(), 'the notice changed a financial or handover fact');
+        $this->assertSame($balanceBefore, $this->balance(), 'the notice reassigned or settled the custody balance');
+        $this->assertSame('pending', $this->handover->fresh()->status);
+        $this->assertSame($this->cashier->id, $this->handover->fresh()->cashierShift->cashier_id);
+    }
+
+    public function test_deactivation_notice_signals_obligations_from_the_authorized_current_branch(): void
+    {
+        $currentCompany = AsabCompany::create(['name' => 'Current authorized tenant', 'plan' => 'Professional', 'status' => 'active']);
+        $currentBranch = Branch::factory()->create(['asab_company_id' => $currentCompany->id]);
+        $currentManager = BranchManager::factory()->create(['branch_id' => $currentBranch->id]);
+        $this->cashier->update(['branch_id' => $currentBranch->id]);
+
+        $currentShiftTemplate = Shift::create([
+            'name' => 'Current branch shift', 'branch_id' => $currentBranch->id,
+            'start_time' => '08:00', 'end_time' => '16:00', 'is_active' => true,
+        ]);
+        CashierShift::factory()->create([
+            'cashier_id' => $this->cashier->id,
+            'shift_id' => $currentShiftTemplate->id,
+            'shift_date' => today(),
+            'status' => ShiftStatus::IN_PROGRESS,
+        ]);
+
+        $matchesSignal = function (array $data) use ($currentBranch): bool {
+            $this->assertSame(['cashier_id', 'cashier_name', 'branch_id', 'requires_obligation_review'], array_keys($data));
+            $this->assertSame($this->cashier->id, $data['cashier_id'] ?? null);
+            $this->assertSame($currentBranch->id, $data['branch_id'] ?? null);
+            $this->assertTrue($data['requires_obligation_review'] ?? false);
+            $this->assertArrayNotHasKey('custody_balance', $data);
+
+            return true;
+        };
+        $notifications = Mockery::mock(NotificationServiceInterface::class);
+        $notifications->shouldReceive('send')->once();
+        $notifications->shouldReceive('sendToRole')->once()->with(
+            'branch_manager', NotificationType::CASHIER_ACCOUNT_DEACTIVATED,
+            Mockery::on($matchesSignal), null, $currentBranch->id
+        );
+
+        (new CashierAccountNotificationListener($notifications))->handle(new CashierDeactivatedEvent($this->cashier));
+        $this->assertSame($currentBranch->id, $currentManager->branch_id);
     }
 
     // ── MEM-03 / AC-63 / AC-69: the pending operation is still resolved by the authorised person ─────────

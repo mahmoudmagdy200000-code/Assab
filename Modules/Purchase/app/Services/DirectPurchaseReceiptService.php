@@ -23,11 +23,12 @@ class DirectPurchaseReceiptService
 
     public function lockReceipt(string $receiptId): GoodsReceipt
     {
-        // Lock the original order before creating a MySQL consistent-read snapshot.
-        // Every split receipt and invoice change for this order shares the same lock.
+        // Lock the original order before calculating cumulative purchase tolerances.
+        // Standard and direct partial receipts must serialize against the same source
+        // line; otherwise two concurrent receipts can each pass against an old total.
         $order = PurchaseOrder::withoutGlobalScopes()
             ->whereIn('id', GoodsReceipt::whereKey($receiptId)->select('purchase_order_id'))
-            ->where('order_type', OrderType::DIRECT_SUPPLIER)->lockForUpdate()->first();
+            ->lockForUpdate()->first();
 
         $receipt = GoodsReceipt::whereKey($receiptId)->lockForUpdate()->firstOrFail();
         if ($order) {

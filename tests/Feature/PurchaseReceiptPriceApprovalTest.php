@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use Brick\Math\BigDecimal;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -20,6 +21,8 @@ use Modules\Admin\Services\PurchaseOrderBridgeService;
 use Modules\Admin\Services\MonthlyWeightedCostService;
 use Modules\Branch\Models\Branch;
 use Modules\BranchManagers\Models\BranchManager;
+use Modules\BrandOwner\Models\BrandManager;
+use Modules\BrandOwner\Models\BrandOwner;
 use Modules\Inventory\Models\InventoryMonthlyCost;
 use Modules\Inventory\Models\InventoryStockMovement;
 use Modules\Purchase\Enums\InspectionQuality;
@@ -630,8 +633,64 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
             ->assertJsonPath('purchaseTolerance.revision', 1)
             ->assertJsonPath('purchaseTolerance.percentageBasisPoints', 375)
             ->assertJsonPath('purchaseTolerance.capHalalas', 1500);
+
+        $policy = app(PurchaseTolerancePolicy::class);
+        $companySettings = $policy->settings($this->company->id);
+        $atFifteen = $policy->compare($companySettings, BigDecimal::of('3000'), BigDecimal::of('15.00'));
+        $overFifteen = $policy->compare($companySettings, BigDecimal::of('3000'), BigDecimal::of('15.01'));
+        $this->assertSame(1500, $atFifteen['limit_halalas']);
+        $this->assertSame(['branch-manager'], $atFifteen['required_roles']);
+        $this->assertSame(['brand-owner', 'brand-manager'], $overFifteen['required_roles']);
+
         $other = AsabCompany::create(['name' => 'Other DEC company', 'plan' => 'Basic', 'status' => 'active']);
-        $this->assertSame(10000, app(PurchaseTolerancePolicy::class)->settings($other->id)['capHalalas']);
+        $otherSettings = $policy->settings($other->id);
+        $this->assertSame(10000, $otherSettings['capHalalas']);
+        $this->assertSame(10000, $policy->compare($otherSettings, BigDecimal::of('3000'), BigDecimal::of('100.00'))['limit_halalas']);
+    }
+
+    public function test_xt16_company_cap_fifty_requires_scoped_approval_on_both_purchase_paths(): void
+    {
+        $admin = $this->directActor('company-admin');
+        $this->actingAs($admin, 'sanctum')->patchJson('/api/v1/company/me/settings', [
+            'purchaseTolerance' => ['percentageBasisPoints' => 500, 'capHalalas' => 5000],
+        ])->assertOk();
+        $branchManager = $this->directActor('branch-manager');
+        $brandOwner = $this->directActor('brand-owner');
+        $policy = app(PurchaseTolerancePolicy::class);
+
+        foreach ([OrderType::VIA_PURCHASING_OFFICER, OrderType::DIRECT_SUPPLIER] as $type) {
+            foreach ([['305.00', 5000, ['branch-manager']], ['305.001', 5001, ['brand-owner', 'brand-manager']]] as [$price, $variance, $requiredRoles]) {
+                [$order, [$source]] = $this->createOrderWithItems([
+                    ['item' => $this->itemA, 'qty' => 10, 'price' => '300.00'],
+                ], $type);
+                $receipt = $this->directReceive($order, $source, 10);
+                if ($type === OrderType::DIRECT_SUPPLIER) {
+                    $this->directInvoice($receipt, $source, $price, 0);
+                } else {
+                    $this->invoice($receipt, (float) $price * 10);
+                }
+
+                $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/price";
+                $review = $this->actingAs($branchManager, 'sanctum')->getJson($url)->assertOk()->json();
+                $assessment = $review['lines'][0]['assessment'];
+                $this->assertSame($variance, $assessment['variance_halalas']);
+                $this->assertSame(5000, $assessment['limit_halalas']);
+                $this->assertSame($requiredRoles, $assessment['required_roles']);
+                $payload = [
+                    'context_hash' => $review['context_hash'],
+                    'receipt_item_ids' => [$receipt->items()->firstOrFail()->id],
+                    'reason' => 'XT-16 company cap boundary',
+                ];
+
+                if ($variance === 5000) {
+                    $this->postJson($url.'/approve', $payload)->assertOk();
+                } else {
+                    $this->postJson($url.'/approve', $payload)->assertForbidden();
+                    $this->actingAs($brandOwner, 'sanctum')->postJson($url.'/approve', $payload)->assertOk();
+                }
+            }
+        }
+        $this->assertSame(5000, $policy->settings($this->company->id)['capHalalas']);
     }
 
     public function test_direct_invoice_vat_rounds_aggregate_actual_supplier_lines_once(): void
@@ -734,6 +793,149 @@ class PurchaseReceiptPriceApprovalTest extends TestCase
         $this->assertSame($owner->id, AsabNotification::where('type', 'purchase.variance_pending')->where('ref_id', $second->id)->sole()->user_id);
         $this->assertEquals(0.3, $line->fresh()->quantity_excess_reserved);
         $this->assertFalse(InventoryStockMovement::where('idempotency_key', 'excess_release:'.$line->id)->exists());
+    }
+
+    public function test_standard_purchase_price_decisions_resolve_scoped_mobile_identities(): void
+    {
+        foreach (['branch-manager', 'brand-owner', 'brand-manager'] as $role) {
+            $dashboardActor = $this->directActor($role);
+            $mobileActor = match ($role) {
+                'branch-manager' => $this->manager,
+                'brand-owner' => BrandOwner::create([
+                    'name' => 'Mobile owner', 'email' => uniqid().'@mobile.test',
+                    'password' => 'secret123', 'is_active' => true, 'status' => 'active',
+                ]),
+                'brand-manager' => BrandManager::create([
+                    'name' => 'Mobile brand manager', 'email' => uniqid().'@mobile.test',
+                    'password' => 'secret123', 'is_active' => true, 'status' => 'active',
+                ]),
+            };
+            $entity = match ($role) {
+                'branch-manager' => AsabIdentityMap::ENTITY_BRANCH_MANAGER,
+                'brand-owner' => AsabIdentityMap::ENTITY_BRAND_OWNER,
+                'brand-manager' => AsabIdentityMap::ENTITY_BRAND_MANAGER,
+            };
+            AsabIdentityMap::create([
+                'company_id' => $this->company->id,
+                'entity_type' => $entity,
+                'dashboard_type' => 'asab_user',
+                'dashboard_id' => $dashboardActor->id,
+                'legacy_type' => $entity,
+                'legacy_id' => $mobileActor->id,
+            ]);
+
+            $receipt = $this->receipt(10, OrderType::VIA_PURCHASING_OFFICER);
+            if ($role === 'branch-manager') {
+                // The branch manager is the approver for this under-tolerance case.
+                $this->invoice($receipt, 310.00);
+            }
+            $url = "/api/v1/purchase/receiving/{$receipt->id}/decisions/price";
+            $review = $this->actingAs($mobileActor, 'sanctum')->getJson($url)->assertOk()->json();
+            $this->assertContains($role, $review['actor_roles']);
+            $line = $receipt->items()->firstOrFail();
+            $approved = $this->actingAs($mobileActor, 'sanctum')->postJson($url.'/approve', [
+                'context_hash' => $review['context_hash'],
+                'receipt_item_ids' => [$line->id],
+                'reason' => 'Authorize the company-scoped standard purchase variance',
+            ]);
+            $this->assertSame(200, $approved->status(), $approved->getContent());
+            $this->assertSame($dashboardActor->id, $approved->json('approved_by_id'));
+        }
+    }
+
+    public function test_sealed_legacy_standard_procurement_approval_is_read_only_and_currently_scoped(): void
+    {
+        $receipt = $this->receipt(10, OrderType::VIA_PURCHASING_OFFICER);
+        $invoice = $receipt->fresh('invoice')->invoice;
+        $line = $receipt->items()->firstOrFail();
+        $service = app(\Modules\Purchase\Services\ReceiptPriceApprovalService::class);
+        $issuer = $this->procurement('branch', ['branch_ids' => [$this->branch->id]]);
+        $operation = $this->createSealedLegacyStandardApproval($receipt, $invoice, $line, $issuer);
+        $receipt->refresh();
+        $historicalMeta = $receipt->cost_adjustment_meta;
+        $historicalPayload = $operation->payload;
+        $historicalInvoiceValue = (int) round((float) $invoice->amount_before_tax * 100);
+        $historicalMovementValue = (int) InventoryStockMovement::where('source_type', 'goods_receipt')->where('source_id', $receipt->id)->sum('total_cost_halalas');
+
+        $this->assertSame([$line->id], $service->authorizedLines($receipt->fresh(['items', 'purchaseOrder.branch']), $invoice));
+        $this->assertSame([$line->id => $historicalInvoiceValue], $service->previousApprovedTargets($receipt->fresh(['items', 'purchaseOrder.branch']), $invoice));
+        $this->assertSame($historicalPayload, $operation->fresh()->payload);
+        $this->assertSame($historicalMeta, $receipt->fresh()->cost_adjustment_meta);
+
+        // A legacy procurement issuer remains read-only: it cannot mint a new decision.
+        $this->actingAs($issuer, 'sanctum')->postJson("/api/v1/purchase/receiving/{$receipt->id}/decisions/price/approve", [
+            'context_hash' => $historicalPayload['context_hash'], 'receipt_item_ids' => [$line->id], 'reason' => 'Must remain read-only',
+        ])->assertForbidden();
+        $this->assertSame(1, Operation::withoutGlobalScopes()->where('source_id', $receipt->id)->where('source_module', 'purchase_price_decision')->count());
+
+        // A later, separate scoped manager grant must not shadow the issuer's historical
+        // procurement contract when verifying this sealed Wave5 row.
+        AsabUserRole::create([
+            'user_id' => $issuer->id, 'role_key' => 'branch-manager', 'scope' => 'branch',
+            'branch_ids' => [$this->branch->id],
+        ]);
+        $this->assertSame(['branch-manager'], app(PurchaseTolerancePolicy::class)->actor($issuer, $this->branch)['roles']);
+        $this->assertSame([$line->id], $service->authorizedLines($receipt->fresh(['items', 'purchaseOrder.branch']), $invoice));
+
+        // Current authorization revocation invalidates the old approval without changing its value.
+        CompanyUser::where('company_id', $issuer->company_id)->where('user_id', $issuer->id)->update(['status' => 'inactive']);
+        $this->assertSame([], $service->authorizedLines($receipt->fresh(['items', 'purchaseOrder.branch']), $invoice));
+        $this->assertSame($historicalInvoiceValue, (int) round((float) $receipt->fresh('invoice')->invoice->amount_before_tax * 100));
+
+        // A valid signature from a procurement user in another tenant is still rejected.
+        $foreignCompany = AsabCompany::create(['name' => 'Foreign procurement company', 'plan' => 'Basic', 'status' => 'active']);
+        $foreignBrand = AsabBrand::create(['company_id' => $foreignCompany->id, 'name' => 'Foreign procurement brand', 'status' => 'active', 'sub_status' => 'active']);
+        $foreignBranch = Branch::factory()->create(['asab_company_id' => $foreignCompany->id, 'asab_brand_id' => $foreignBrand->id]);
+        $foreignIssuer = $this->procurement('branch', ['branch_ids' => [$foreignBranch->id]], $foreignCompany->id);
+        $foreignOperation = $this->createSealedLegacyStandardApproval($receipt, $invoice, $line, $foreignIssuer);
+        $receipt->refresh();
+        $this->assertSame([], $service->authorizedLines($receipt->fresh(['items', 'purchaseOrder.branch']), $invoice));
+        $this->assertSame($historicalInvoiceValue, (int) round((float) $receipt->fresh('invoice')->invoice->amount_before_tax * 100));
+        $this->assertSame($historicalMovementValue, (int) InventoryStockMovement::where('source_type', 'goods_receipt')->where('source_id', $receipt->id)->sum('total_cost_halalas'));
+        $this->assertSame($foreignOperation->payload, $foreignOperation->fresh()->payload);
+    }
+
+    private function createSealedLegacyStandardApproval(GoodsReceipt $receipt, $invoice, $receiptLine, AsabUser $actor): Operation
+    {
+        $receipt->loadMissing(['items', 'purchaseOrder.branch']);
+        $lines = $receipt->items->sortBy('id')->map(fn ($item) => [
+            (string) $item->id, (string) $item->item_id, (string) $item->quantity_received,
+            (string) $item->quantity_available_posted, (string) $item->quantity_excess_reserved,
+            (string) $item->unit_price, $item->excess_status,
+        ])->values()->all();
+        $receiptHash = hash('sha256', json_encode($lines, JSON_THROW_ON_ERROR));
+        $contextHash = hash('sha256', json_encode([
+            $receipt->id, $receipt->purchaseOrder->branch->asab_company_id, $receipt->purchaseOrder->branch_id,
+            OrderType::VIA_PURCHASING_OFFICER->value, ($receipt->cost_adjustment_meta ?? [])['invoice_price_revision'] ?? 0,
+            app(\Modules\Purchase\Services\ReceiptPriceApprovalService::class)->invoiceFacts($invoice), $receiptHash,
+        ], JSON_THROW_ON_ERROR));
+        $lineValue = (int) round((float) $invoice->amount_before_tax * 100);
+        $payload = [
+            'context_hash' => $contextHash, 'receipt_item_ids' => [$receiptLine->id],
+            'reason' => 'Historical Wave5 procurement approval', 'receipt_hash' => $receiptHash,
+            'approved_targets' => [$receiptLine->id => $lineValue],
+        ];
+        $operation = Operation::create([
+            'public_id' => 'PP-LEGACY-'.strtoupper(bin2hex(random_bytes(5))),
+            'company_id' => $receipt->purchaseOrder->branch->asab_company_id,
+            'branch_id' => $receipt->purchaseOrder->branch_id,
+            'module_key' => 'purchases', 'source_module' => 'purchase_price_decision', 'source_id' => $receipt->id,
+            'payload' => $payload, 'amount' => $lineValue, 'status' => Operation::STATUS_APPROVED,
+            'approved_by_id' => $actor->id, 'approved_at' => now(), 'operation_date' => today(),
+        ]);
+        $step = ApprovalStep::create([
+            'operation_id' => $operation->id, 'stage_id' => 'approved', 'action' => 'approve',
+            'actor_user_id' => $actor->id, 'actor_label' => $actor->name,
+            'note' => 'Wave5 sealed procurement approval', 'occurred_at' => now(),
+        ]);
+        $sealMethod = new \ReflectionMethod(\Modules\Purchase\Services\ReceiptPriceApprovalService::class, 'seal');
+        $step->update(['meta' => ['provenance_version' => 1, 'seal' => $sealMethod->invoke(
+            app(\Modules\Purchase\Services\ReceiptPriceApprovalService::class), $operation->fresh(), $step->fresh(),
+        )]]);
+        $meta = $receipt->cost_adjustment_meta ?? [];
+        $meta['price_approval_id'] = $operation->id;
+        $receipt->update(['cost_adjustment_meta' => $meta]);
+        return $operation->fresh();
     }
 
     public function test_direct_refund_and_credit_use_cumulative_line_limit_and_erp_waits_for_head(): void

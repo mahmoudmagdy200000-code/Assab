@@ -3,22 +3,22 @@
 namespace Modules\FixedAssets\Http\Controllers;
 
 use App\Http\Controllers\BaseController;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
-use Modules\Admin\Models\AsabBrand;
-use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\Asset;
 use Modules\Admin\Services\AssetSequence;
-use Modules\Branch\Models\Branch;
+use Modules\Admin\Support\AssetSerialConflict;
 use Modules\BranchManagers\Models\BranchManager;
 use Modules\FixedAssets\Enums\AssetStatus;
 use Modules\FixedAssets\Models\AssetType;
 use Modules\FixedAssets\Models\Attachment;
 use Modules\FixedAssets\Models\FixedAsset;
 use Modules\FixedAssets\Services\AssetZoneService;
+use Modules\FixedAssets\Services\FixedAssetCompanyResolver;
 
 /**
  * Mobile register of the DASHBOARD-owned assets of the manager's branch
@@ -110,7 +110,7 @@ class AssetRegisterController extends BaseController
             }
         }
 
-        $companyId = $this->resolveBranchCompanyId($manager->branch_id);
+        $companyId = FixedAssetCompanyResolver::forBranch($manager->branch_id);
         if ($companyId === null) {
             return $this->errorResponse('Branch is not linked to a company.', 422);
         }
@@ -139,6 +139,15 @@ class AssetRegisterController extends BaseController
         $storedPaths = [];
         try {
             $result = DB::transaction(function () use ($request, $data, $manager, $companyId, $serial, $costHalalas, $hasDocumentedCost, $quantity, $qtyExcellent, $qtyMaintenance, $qtyProblem, $fixedStatus, $zones, &$storedPaths) {
+                // Serialize same-company registrations, including the empty
+                // sequence case where no asset row exists yet to lock.
+                $company = DB::table('asab_companies')->where('id', $companyId)->lockForUpdate()->first(['id']);
+                if ($company === null) {
+                    throw ValidationException::withMessages([
+                        'branch' => 'The branch company is no longer available.',
+                    ]);
+                }
+
                 if (! empty($data['assignedZoneId']) && ! $zones->lockActiveZone($manager->branch_id, $data['assignedZoneId'])) {
                     abort(422, 'Selected zone is not valid for this branch.');
                 }
@@ -186,6 +195,7 @@ class AssetRegisterController extends BaseController
 
                 $fixedAsset = FixedAsset::create([
                     'asab_asset_id' => $asset->id,
+                    'company_id' => $companyId,
                     'name' => $asset->name,
                     'code' => $asset->public_id,
                     'image' => $assetPhotoPath,
@@ -241,6 +251,20 @@ class AssetRegisterController extends BaseController
                     ],
                 ];
             });
+        } catch (QueryException $e) {
+            foreach ($storedPaths as $p) {
+                if ($p) {
+                    Storage::disk('local')->delete($p);
+                }
+            }
+
+            if ($serial !== null && AssetSerialConflict::matches($e)) {
+                throw ValidationException::withMessages([
+                    'serial' => 'The serial number is already registered within this company.',
+                ]);
+            }
+
+            throw $e;
         } catch (\Throwable $e) {
             foreach ($storedPaths as $p) {
                 if ($p) {
@@ -253,26 +277,4 @@ class AssetRegisterController extends BaseController
         return $this->createdResponse($result, 'Branch asset submitted for accountant review');
     }
 
-    private function resolveBranchCompanyId(string $branchId): ?string
-    {
-        $branch = Branch::query()->find($branchId);
-        if (! $branch) {
-            return null;
-        }
-        if ($branch->asab_company_id) {
-            return (string) $branch->asab_company_id;
-        }
-        if ($branch->asab_restaurant_id) {
-            return AsabRestaurant::withoutGlobalScope('tenant')
-                ->whereKey($branch->asab_restaurant_id)
-                ->value('company_id');
-        }
-        if ($branch->asab_brand_id) {
-            return AsabBrand::withoutGlobalScope('tenant')
-                ->whereKey($branch->asab_brand_id)
-                ->value('company_id');
-        }
-
-        return null;
-    }
 }

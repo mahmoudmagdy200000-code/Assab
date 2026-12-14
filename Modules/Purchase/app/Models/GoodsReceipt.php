@@ -43,6 +43,7 @@ class GoodsReceipt extends Model
         'cost_adjustment_status',
         'pending_cost_delta_halalas',
         'cost_adjustment_meta',
+        'internal_transfer_idempotency_key',
         'inspection_started_at',
         'inspection_completed_at',
     ];

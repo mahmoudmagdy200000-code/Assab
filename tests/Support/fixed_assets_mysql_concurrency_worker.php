@@ -102,6 +102,25 @@ try {
         $response = $kernel->handle($request);
         $kernel->terminate($request, $response);
         $result = (string) $response->getStatusCode();
+    } elseif ($operation === 'asset_register') {
+        Sanctum::actingAs(BranchManager::findOrFail($actorId));
+        $kernel = app(Kernel::class);
+        $files = [
+            'assetImage' => new UploadedFile($payload['assetImagePath'], 'asset-race.png', 'image/png', null, true),
+            'invoiceImage' => new UploadedFile($payload['invoiceImagePath'], 'invoice-race.png', 'image/png', null, true),
+        ];
+        $request = Request::create('/api/v1/branch-manager/fixed-assets/register', 'POST', [
+            'name' => $payload['name'],
+            'costHalalas' => $payload['costHalalas'],
+            'serial' => $payload['serial'],
+        ], files: $files, server: ['HTTP_ACCEPT' => 'application/json']);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+        if (! in_array($response->getStatusCode(), [201, 422], true)) {
+            throw new RuntimeException('Unexpected asset registration response: '.$response->getContent());
+        }
+        $body = json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $result = $response->getStatusCode() === 201 ? '201:'.($body['data']['id'] ?? 'missing') : '422';
     } else {
         throw new RuntimeException('Unsupported worker operation.');
     }
