@@ -19,6 +19,7 @@ use Modules\Admin\Models\Shift;
 use Modules\Admin\Models\SupplierItem;
 use Modules\Admin\Support\AssetEnums;
 use Modules\Admin\Support\SalesChannels;
+use Modules\Purchase\Models\ReturnOrderItem;
 use Mpdf\Mpdf;
 use Mpdf\Output\Destination;
 use OpenSpout\Common\Entity\Row;
@@ -594,17 +595,33 @@ class ExportService
 
         if ($module === 'purchases') {
             $supplierNames = $this->supplierNames($ops->map(fn (Operation $o) => $o->payload['supplierId'] ?? null));
-            $headings = ['رقم الطلب', 'المورد', 'الفرع', 'الإجمالي (ر.س)', 'عدد الأصناف', 'حالة الاعتماد', 'حالة الإرسال', 'حالة دفعة التصدير في ASSAB', 'معرّف دفعة ASSAB'];
-            $rows = $ops->map(function (Operation $o) use ($branchNames, $supplierNames) {
+            $headings = [
+                'رقم الطلب', 'المورد', 'الفرع', 'الإجمالي (ر.س)', 'عدد الأصناف', 'حالة الاعتماد',
+                'حالة الإرسال', 'حالة دفعة التصدير في ASSAB', 'معرّف دفعة ASSAB',
+                'معرّف المصدر', 'نوع المستند', 'مرجع المستند', 'معرّف بند المصدر', 'الصنف',
+                'الوحدة', 'الكمية', 'تكلفة الوحدة (هللة)', 'قيمة المرتجع المصدر (هللة)',
+                'قيمة البند الموقعة (هللة)', 'حالة مطابقة تفاصيل المصدر',
+            ];
+            $creditLineIds = $ops
+                ->filter(fn (Operation $o) => $o->source_module === 'purchase_return')
+                ->flatMap(fn (Operation $o) => array_keys(is_array($o->payload['supplierCreditLineHalalas'] ?? null) ? $o->payload['supplierCreditLineHalalas'] : []))
+                ->filter()->unique()->values();
+            $returnItems = $creditLineIds->isEmpty()
+                ? collect()
+                : ReturnOrderItem::query()->whereIn('id', $creditLineIds)->get()->keyBy('id');
+
+            $rows = [];
+            foreach ($ops as $o) {
                 $payload = $o->payload ?? [];
                 $items = $payload['items'] ?? [];
-
-                return [
+                $lineHalalas = $payload['supplierCreditLineHalalas'] ?? [];
+                $isCreditReturn = $o->source_module === 'purchase_return';
+                $base = [
                     $o->public_id,
                     $supplierNames[$payload['supplierId'] ?? ''] ?? '—',
                     $branchNames[$o->branch_id] ?? '—',
                     $this->sar($o->amount),
-                    (string) (is_array($items) ? count($items) : 0),
+                    (string) ($isCreditReturn && is_array($lineHalalas) ? count($lineHalalas) : (is_array($items) ? count($items) : 0)),
                     $o->status,
                     ! empty($payload['sentAt']) ? 'مُرسل' : 'لم يُرسل',
                     $o->erp_posted
@@ -612,7 +629,52 @@ class ExportService
                         : 'لا توجد دفعة تصدير مسجلة',
                     $o->erp_batch_id ?: '—',
                 ];
-            })->all();
+                $detailBase = [
+                    $o->source_id ?: '—',
+                    $payload['documentType'] ?? ($isCreditReturn ? 'credit_note' : '—'),
+                    $payload['documentRef'] ?? '—',
+                ];
+
+                if ($isCreditReturn && is_array($lineHalalas) && $lineHalalas !== []) {
+                    $lineIndex = 0;
+                    foreach ($lineHalalas as $lineId => $lineHalalasValue) {
+                        $sourceItem = $returnItems->get((string) $lineId);
+                        $sourceReturnHalalas = $sourceItem === null
+                            ? null
+                            : (int) round((float) $sourceItem->return_amount * 100);
+                        $creditHalalas = abs((int) $lineHalalasValue);
+                        $signedCreditHalalas = (int) $o->amount < 0 ? -$creditHalalas : $creditHalalas;
+                        $detailStatus = $sourceItem === null
+                            ? 'SOURCE_LINE_MISSING'
+                            : ($sourceReturnHalalas === $creditHalalas ? 'MATCH' : 'SOURCE_CREDIT_VARIANCE');
+                        $lineBase = $base;
+                        if ($lineIndex > 0) {
+                            // Keep operation totals additive when one source
+                            // credit note expands to multiple item rows.
+                            $lineBase[3] = '0.00';
+                            $lineBase[4] = '0';
+                        }
+                        $rows[] = array_merge($lineBase, $detailBase, [
+                            (string) $lineId,
+                            $sourceItem?->item_name ?? 'بيانات بند المصدر مفقودة',
+                            $sourceItem?->unit_of_measurement ?? '—',
+                            $sourceItem === null ? '—' : number_format((float) $sourceItem->return_quantity, 3, '.', ''),
+                            $sourceItem === null ? '—' : (int) round((float) $sourceItem->unit_price * 100),
+                            $sourceReturnHalalas ?? '—',
+                            $signedCreditHalalas,
+                            $detailStatus,
+                        ]);
+                        $lineIndex++;
+                    }
+
+                    continue;
+                }
+
+                $rows[] = array_merge($base, $detailBase, [
+                    '—', '—', '—', '—', '—', '—', '—',
+                    $isCreditReturn ? 'SOURCE_LINES_MISSING' : 'NOT_APPLICABLE',
+                ]);
+            }
 
             return $this->make($format, 'operations-purchases', $headings, $rows);
         }

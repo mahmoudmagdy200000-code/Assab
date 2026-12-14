@@ -73,10 +73,41 @@ class ErpBatchService
             throw new AsabException('NO_ELIGIBLE_OPS', 'No final-approved operations to export', 'لا توجد عمليات معتمدة للتصدير', 422);
         }
 
-        $groups = $ops->groupBy(fn (Operation $o) => $this->dayOf($o).'|'.$o->module_key);
+        $selectedOperationIds = $ops->pluck('id')->map(fn ($id) => (string) $id)->values()->all();
         $batches = collect();
 
-        DB::transaction(function () use ($groups, $actor, $requireExactBatchMembership, &$batches) {
+        DB::transaction(function () use ($selectedOperationIds, $actor, $requireExactBatchMembership, &$batches) {
+            // Serialize competing exports by their source operations before
+            // choosing/creating a day×module batch. A caller can have selected
+            // an operation while it was eligible, then wait behind another
+            // export whose commit marks it posted and closes its old batch.
+            // Re-read eligibility as a locking read so the waiting caller does
+            // not create a fresh batch from that stale pre-transaction model.
+            $lockedOps = Operation::query()
+                ->whereIn('id', $selectedOperationIds)
+                ->where('status', Operation::STATUS_FINAL)
+                ->where('erp_posted', false)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($lockedOps->isEmpty()) {
+                throw new AsabException('NO_ELIGIBLE_OPS', 'No final-approved operations to export', 'لا توجد عمليات معتمدة للتصدير', 422);
+            }
+            if ($requireExactBatchMembership && $lockedOps->count() !== count($selectedOperationIds)) {
+                throw new AsabException(
+                    'BATCH_SELECTION_MISMATCH',
+                    'The selected operations changed while the export was being prepared',
+                    'تغيرت العمليات المحددة أثناء تجهيز التصدير',
+                    409,
+                    ['selectedOperationIds' => $selectedOperationIds, 'eligibleOperationIds' => $lockedOps->pluck('id')->map(fn ($id) => (string) $id)->values()->all()]
+                );
+            }
+
+            // Derive grouping from the locked, current operation rows, not from
+            // the pre-transaction eligibility snapshot.
+            $groups = $lockedOps->groupBy(fn (Operation $o) => $this->dayOf($o).'|'.$o->module_key);
+
             // Validate every selected group before mutating a batch or invoking
             // the ERP connector. A branch-filtered preview can be a strict
             // subset of an existing day × module batch; never silently widen it.
@@ -160,7 +191,7 @@ class ErpBatchService
 
         $ops = $this->batchOps($batch);
         DB::transaction(function () use ($batch, $ops, $actor) {
-            $this->postBatch($batch, $ops, $actor);
+            $this->postBatch($batch, $ops, $actor, 'failed');
         });
 
         $fresh = $batch->fresh();
@@ -178,8 +209,41 @@ class ErpBatchService
      *
      * @param  Collection<int, Operation>  $ops
      */
-    private function postBatch(ErpBatch $batch, Collection $ops, AsabUser $actor): void
+    private function postBatch(ErpBatch $batch, Collection $ops, AsabUser $actor, ?string $requiredStatus = null): void
     {
+        // The caller may have resolved this model before entering its
+        // transaction. Serialize on the persisted batch row and revalidate its
+        // state after acquiring the lock; request idempotency keys are not a
+        // batch-level mutex and distinct authorized callers can race here.
+        $lockedBatch = ErpBatch::query()
+            ->whereKey($batch->getKey())
+            ->lockForUpdate()
+            ->firstOrFail();
+        $allowedStatuses = $requiredStatus === 'failed' ? ['failed'] : ['ready', 'failed'];
+        if (! in_array($lockedBatch->status, $allowedStatuses, true)) {
+            if ($requiredStatus === 'failed') {
+                throw new AsabException(
+                    'BATCH_NOT_FAILED',
+                    'Only a failed batch can be retried',
+                    'لا يمكن إعادة المحاولة إلا لدفعة فاشلة',
+                    409,
+                    ['currentStatus' => $lockedBatch->status]
+                );
+            }
+            throw new AsabException(
+                'BATCH_NOT_EXPORTABLE',
+                'Only a ready or failed batch can be exported',
+                'لا يمكن تصدير إلا دفعة جاهزة أو فاشلة',
+                409,
+                ['currentStatus' => $lockedBatch->status]
+            );
+        }
+
+        // Re-read membership/operation posting flags only after the claim is
+        // held. This prevents a stale caller snapshot from deciding which
+        // financial operations receive an ERP approval step.
+        $batch = $lockedBatch;
+        $ops = $this->batchOps($lockedBatch);
         $batch->update(['started_at' => $batch->started_at ?? now()]);
         $response = $this->postToConnector($batch);
 
