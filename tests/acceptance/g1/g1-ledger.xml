@@ -1,0 +1,33 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites>
+  <testsuite name="Tests\Feature\T09EmployeeLedgerTest" file="tests/Feature/T09EmployeeLedgerTest.php" tests="14" assertions="90" errors="0" failures="1" skipped="0" time="8.210681">
+    <testcase name="test_list_returns_signed_balance_and_name_search" file="tests/Feature/T09EmployeeLedgerTest.php" line="92" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="6" time="2.567340">
+      <system-out />
+    </testcase>
+    <testcase name="test_search_by_formatted_emp_number_numeric_and_name_preserves_scope" file="tests/Feature/T09EmployeeLedgerTest.php" line="108" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="2" time="0.424713">
+      <failure type="PHPUnit\Framework\ExpectationFailedException">Tests\Feature\T09EmployeeLedgerTest::test_search_by_formatted_emp_number_numeric_and_name_preserves_scope
+Failed asserting that two arrays are identical.
+--- Expected
++++ Actual
+@@ @@
+-Array &amp;0 [
+-    0 =&gt; '01a2463e-4edb-7238-8206-1f9d5eaadf2e',
+-]
++Array &amp;0 []
+
+tests/Feature/T09EmployeeLedgerTest.php:114</failure>
+    </testcase>
+    <testcase name="test_role_denial_and_unauthenticated" file="tests/Feature/T09EmployeeLedgerTest.php" line="171" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="1" time="0.341734" />
+    <testcase name="test_unauthenticated_is_rejected" file="tests/Feature/T09EmployeeLedgerTest.php" line="176" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="1" time="0.371881" />
+    <testcase name="test_tenant_isolation_hides_other_company_employee" file="tests/Feature/T09EmployeeLedgerTest.php" line="183" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="1" time="0.399566" />
+    <testcase name="test_assigned_branch_scope_hides_other_branch" file="tests/Feature/T09EmployeeLedgerTest.php" line="193" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="3" time="0.538608" />
+    <testcase name="test_add_movement_validates_category" file="tests/Feature/T09EmployeeLedgerTest.php" line="203" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="9" time="0.668937" />
+    <testcase name="test_statement_running_balance_and_month_filter" file="tests/Feature/T09EmployeeLedgerTest.php" line="231" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="13" time="0.493746" />
+    <testcase name="test_negative_balance_flags_auto_deduct" file="tests/Feature/T09EmployeeLedgerTest.php" line="259" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="6" time="0.360193" />
+    <testcase name="test_settle_balance_zeroes_a_debtor_and_is_conflict_when_clear" file="tests/Feature/T09EmployeeLedgerTest.php" line="272" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="9" time="0.384084" />
+    <testcase name="test_settle_balance_partial" file="tests/Feature/T09EmployeeLedgerTest.php" line="298" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="5" time="0.500756" />
+    <testcase name="test_payroll_export_math_and_scope" file="tests/Feature/T09EmployeeLedgerTest.php" line="327" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="5" time="0.420011" />
+    <testcase name="test_emp02_statement_csv_reconciles_posted_movements_after_head_review" file="tests/Feature/T09EmployeeLedgerTest.php" line="349" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="28" time="0.389582" />
+    <testcase name="test_statement_export_streams" file="tests/Feature/T09EmployeeLedgerTest.php" line="409" class="Tests\Feature\T09EmployeeLedgerTest" classname="Tests.Feature.T09EmployeeLedgerTest" assertions="1" time="0.349530" />
+  </testsuite>
+</testsuites>
