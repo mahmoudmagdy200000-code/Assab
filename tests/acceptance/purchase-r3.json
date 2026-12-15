@@ -1,0 +1,205 @@
+[
+  {
+    "id": "SETUP-00",
+    "scope": "catalog and tenant setup",
+    "backend_methods": [
+      "tests/Feature/SupplierCatalogUploadTest.php::test_the_excel_import_creates_the_catalog"
+    ],
+    "remaining_journey": "UI creation of both catalogs and mobile branch price assignments"
+  },
+  {
+    "id": "PUR-E2E-01",
+    "scope": "direct order",
+    "backend_methods": [
+      "tests/Feature/PurchaseIdempotencyStage0Test.php::test_purchase_order_creation_enforces_replay_payload_conflict_cross_tenant_and_retry"
+    ],
+    "remaining_journey": "native creation of two lines, identity handoff to supplier"
+  },
+  {
+    "id": "PUR-E2E-02",
+    "scope": "branch orders",
+    "backend_methods": [
+      "tests/Feature/ProcurementPurchaseOrderBridgeTest.php::test_approve_confirms_all_lines_and_stamps_decision"
+    ],
+    "remaining_journey": "two separate native branch orders then procurement queue"
+  },
+  {
+    "id": "PUR-E2E-03",
+    "scope": "procurement grouping",
+    "backend_methods": [
+      "tests/Feature/ProcurementConsolidationTest.php::test_grouped_preview_aggregates_quantities_and_flags_exceeded_capacity",
+      "tests/Feature/PurchaseStage2ProcurementAndPortalTest.php::test_t2_2_and_t2_5_send_requires_eta_is_idempotent_and_sets_sent_awaiting_response",
+      "tests/Feature/PurchaseStage2ProcurementAndPortalTest.php::test_t2_5_manual_supplier_response_records_audit_for_external_and_rejects_subscribed_or_foreign"
+    ],
+    "remaining_journey": "dashboard send, supplier response and external response witness"
+  },
+  {
+    "id": "PUR-E2E-04",
+    "scope": "supplier response",
+    "backend_methods": [
+      "tests/Feature/AsabSupplierPortalTest.php::test_accept_pending_order_persists_supplier_response",
+      "tests/Feature/AsabSupplierPortalTest.php::test_reject_requires_reason_and_records_it"
+    ],
+    "remaining_journey": "accept with ETA and reject with reason in supplier UI"
+  },
+  {
+    "id": "PUR-E2E-05",
+    "scope": "supplier delivery",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage2ProcurementAndPortalTest.php::test_t2_3_supplier_portal_reads_direct_and_grouped_orders_and_mark_delivered_creates_no_inventory"
+    ],
+    "remaining_journey": "native prepare, dispatch, receive and observe balances"
+  },
+  {
+    "id": "PUR-E2E-06",
+    "scope": "invoice and approvals",
+    "backend_methods": [
+      "tests/Feature/GoodsReceivingInvoiceVatTest.php::test_create_invoice_supports_15_percent_vat",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_shortage_uses_actual_invoice_and_requires_accountant_then_head_for_erp"
+    ],
+    "remaining_journey": "full receipt from UI through separate financial approvers"
+  },
+  {
+    "id": "PUR-E2E-07",
+    "scope": "delivery note then invoice",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage1InvoiceAndDeductionTest.php::test_t1_4_later_invoice_upload_upgrades_delivery_note_and_updates_same_receipt_without_duplicate_stock"
+    ],
+    "remaining_journey": "same receipt in app and accountant dashboard"
+  },
+  {
+    "id": "PUR-E2E-08",
+    "scope": "provisional receipt",
+    "backend_methods": [
+      "tests/Feature/PurchaseUatBlockerRegressionsTest.php::test_generic_attachment_does_not_bypass_receipt_without_document_approval_guard",
+      "tests/Feature/PurchaseUatBlockerRegressionsTest.php::test_valid_invoice_attachment_unlocks_purchase_approval"
+    ],
+    "remaining_journey": "UI receipt without document, later attach and reconcile"
+  },
+  {
+    "id": "PUR-E2E-09",
+    "scope": "accept shortage",
+    "backend_methods": [
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_shortage_uses_actual_invoice_and_requires_accountant_then_head_for_erp"
+    ],
+    "remaining_journey": "8 of 10 and 4 of 4 accepted across UI and ledger"
+  },
+  {
+    "id": "PUR-E2E-10",
+    "scope": "replacement",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_compensatory_orders_populate_reorder_supplier_id_from_suppliers_table"
+    ],
+    "remaining_journey": "physical replacement of missing units and stock reconciliation"
+  },
+  {
+    "id": "PUR-E2E-11",
+    "scope": "deduction",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage1InvoiceAndDeductionTest.php::test_t1_4_start_receiving_creates_invoice_before_deduct_from_invoice_variance",
+      "tests/Feature/PurchaseStage1InvoiceAndDeductionTest.php::test_t1_4_deduction_accumulates_and_rejects_non_positive_or_over_total"
+    ],
+    "remaining_journey": "40 SAR pre-tax and 46 inclusive exercised from UI"
+  },
+  {
+    "id": "PUR-E2E-12-P",
+    "scope": "procurement decisions",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_excess_approval_releases_reserved_stock_once_and_is_idempotent",
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_excess_rejection_documents_return_without_touching_available_inventory",
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_price_rejection_retains_po_baseline_and_corrected_invoice_clears_flag",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_price_production_approval_revoke_replay_and_supersession",
+      "tests/Feature/PurchaseStage1ProvisionalCostTest.php::test_t1_7_reg_dec_13_closed_period_status_approved_is_immutable_and_records_pending_decision"
+    ],
+    "remaining_journey": "procurement accept and reject excess and price in real dashboard"
+  },
+  {
+    "id": "PUR-E2E-12-D",
+    "scope": "direct decisions",
+    "backend_methods": [
+      "tests/Unit/PurchaseToleranceHalalaBoundaryTest.php::test_pur_e2e_12_d_custom_tolerance_uses_payable_halala_and_exact_limit",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_pur_e2e_12_d_setting_change_preserves_approved_receipt_and_invalidates_open_review",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_price_approval_uses_pretax_line_threshold_and_immutable_supplier_evidence",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_excess_is_reserved_until_scoped_owner_decides_combined_price_and_quantity",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_purchase_split_and_mobile_mapping_are_scoped_and_notify_without_approving",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_monthly_cost_closure_requires_head_and_approved_inventory_and_replay_preserves_audit"
+    ],
+    "remaining_journey": "native direct order, approved role, held stock, ledger and signed export"
+  },
+  {
+    "id": "PUR-E2E-13",
+    "scope": "VAT 0 and halalas",
+    "backend_methods": [
+      "tests/Feature/GoodsReceivingInvoiceVatTest.php::test_create_invoice_supports_0_percent_vat",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_invoice_vat_rounds_aggregate_actual_supplier_lines_once",
+      "tests/Feature/PurchaseStage1TaxAndKpiTest.php::test_dec_03_invoice_rounds_half_up_and_applies_tax_to_the_aggregate_once"
+    ],
+    "remaining_journey": "bilingual display and downloaded tax-free invoice"
+  },
+  {
+    "id": "PUR-E2E-14",
+    "scope": "supplier catalog",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_accountant_creates_supplier_and_price_edit_permissions_isolated"
+    ],
+    "remaining_journey": "real supplier setup and permitted price edits"
+  },
+  {
+    "id": "PUR-E2E-15",
+    "scope": "returns and credit",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_confirm_handover_deducts_stock_idempotently",
+      "tests/Feature/PurchaseReceiptPriceApprovalTest.php::test_direct_refund_and_credit_use_cumulative_line_limit_and_erp_waits_for_head"
+    ],
+    "remaining_journey": "supplier accepts, physical handover then accounting and signed ERP export"
+  },
+  {
+    "id": "PUR-E2E-16",
+    "scope": "refused return",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_supplier_refuses_return_and_branch_accepts_refusal_without_ledger_or_stock_change",
+      "tests/Feature/PurchaseStage3VariancesAndReturnsTest.php::test_return_financial_review_sequence_and_real_brand_owner"
+    ],
+    "remaining_journey": "native supplier rejection and owner escalation, re-open both from UI"
+  },
+  {
+    "id": "PUR-E2E-17-S",
+    "scope": "supplier isolation",
+    "backend_methods": [
+      "tests/Feature/AsabSupplierPortalTest.php::test_supplier_b_cannot_touch_or_see_supplier_a_orders"
+    ],
+    "remaining_journey": "supplier pages, foreign order and attachment denial"
+  },
+  {
+    "id": "PUR-E2E-17-T",
+    "scope": "company isolation",
+    "backend_methods": [
+      "tests/Feature/AsabSupplierPortalTest.php::test_supplier_a_cannot_see_cross_tenant_op_even_with_colliding_supplier_id",
+      "tests/Feature/PurchaseStage4FiltersExportAndAttachmentSecurityTest.php::test_upload_controller_enforces_tenant_and_branch_isolation_and_blocks_unsafe_files"
+    ],
+    "remaining_journey": "two-company data and attachments in UI"
+  },
+  {
+    "id": "PUR-E2E-18",
+    "scope": "purchase export",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage4FiltersExportAndAttachmentSecurityTest.php::test_purchase_board_filters_and_filtered_csv_xlsx_export_preserve_halalas_and_receipt_id"
+    ],
+    "remaining_journey": "actual browser downloads workbook and reconciles its rows"
+  },
+  {
+    "id": "PUR-E2E-19",
+    "scope": "split receiving",
+    "backend_methods": [
+      "tests/Feature/PurchaseStage1ReceivingAndInventoryTest.php::test_t1_1_multi_batch_partial_receiving_tracks_cumulative_qty_and_closes_on_completion",
+      "tests/Feature/PurchaseStage1ProvisionalCostTest.php::test_t1_7_reg_dec_11_receiving_before_invoice_posts_provisional_weighted_cost"
+    ],
+    "remaining_journey": "native 4+6, same-key retry via UI and weighted cost"
+  },
+  {
+    "id": "PUR-E2E-20",
+    "scope": "language and network",
+    "backend_methods": [],
+    "remaining_journey": "bilingual responsive layout, empty and network states in browser/device"
+  }
+]
